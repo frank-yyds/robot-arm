@@ -36,6 +36,15 @@ class TraceSampler:
         self.hz = max(5.0, min(200.0, float(hz)))
         self.seconds = max(1.0, min(60.0, float(seconds)))
         self.path: Path | None = None
+        # 37.1 后查：路径在 start() 里生成，但 status() 在 start() 返回后马上被调，
+        # 那时线程可能还没跑起来、path 还是 None。放宽为“创建时就定”，
+        # 让调用方（G1 批处理脚本）能当场拿到这一段自己的 trace 文件。
+        try:
+            self.path = Path(self.ex.runs_dir) / (
+                f"trace_{time.strftime('%Y%m%d_%H%M%S')}_{int(time.time() * 1000) % 1000:03d}_"
+                f"{id(self) % 1000:03d}.csv")
+        except Exception:  # noqa: BLE001
+            self.path = None
         self.error = ""
         self.started = 0.0
         self.finished = 0.0
@@ -48,6 +57,11 @@ class TraceSampler:
         # 保持失效检测/保持力矩/围栏都用这一份）
         self.latest_states: dict[str, JointState] = {}
         self.latest_q: list[float | None] = []
+        # 37.1 后查（G1 脚本）：最近一次“可见变化”的时刻。只读状态/心跳不算变化，
+        # trace 每轮读数只有在运动状态（motion.busy）或位置真动过才刷新它；
+        # 空闲 10 分钟自动停机用它判“有人在盯”，否则长时间 trace 会让臂
+        # 一直空中保持、不自动停机。
+        self.latest_change_at = 0.0
         self.latest_at = 0.0
 
     def start(self):
@@ -65,10 +79,12 @@ class TraceSampler:
         self.actual_hz = 0.0
         self.started = time.time()
         self.finished = 0.0
-        stamp = time.strftime("%Y%m%d_%H%M%S")
         runs = Path(self.ex.runs_dir)
         runs.mkdir(parents=True, exist_ok=True)
-        self.path = runs / f"trace_{stamp}.csv"
+        # 路径在 __init__ 里就定了（带毫秒 + 序号），这里不再改名，避免同一秒里
+        # 两段 trace 撞同一个文件名；start() 时不覆盖。
+        self.path = Path(self.path) if self.path else \
+            runs / f"trace_{time.strftime('%Y%m%d_%H%M%S')}.csv"
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 

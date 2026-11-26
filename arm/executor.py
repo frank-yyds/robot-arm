@@ -88,6 +88,8 @@ class Executor:
         self.push_hz = max(10.0, float(self.cfg.get("state_push_hz", 20)))
         # 37.1 第 6 条：空闲自动停机秒数（真 ECB 不许 >600、不许关；mock 可更短）
         self.idle_park_s = float(self.cfg.get("idle_park_s", 600.0))
+        # 38.2 温度等待：停下来等降温时，空闲自动停机推迟到这么多秒再算（默认 0 = 不改）
+        self.idle_hold_max_s = float(self.cfg.get("idle_hold_max_s", 0.0) or 0.0)
         self.trace_hz = max(5.0, min(200.0, float(self.cfg.get("trace_hz", 100))))
         self.trace_seconds = max(1.0, min(60.0, float(self.cfg.get("trace_seconds", 10))))
         self.hb_timeout = float(self.cfg.get("heartbeat_timeout_s", 0.5))
@@ -760,9 +762,32 @@ class Executor:
             time.sleep(max(0.0, period - (time.monotonic() - t0)))
 
     def _on_trace_latest(self, tr, states):
-        """37.1 第 1 条：trace 每轮把读数交给执行器（poll_hold 期间用它跑保护）。"""
-        if self.trace is tr:
-            self._trace_latest_at = time.time()
+        """37.1 第 1 条：trace 每轮把读数交给执行器（poll_hold 期间用它跑保护）。
+
+        37.1 后查：trace 开着的时候，只有“运动/位置真变了”才刷新空闲计时。
+        以前 trace 每轮读数都算一次操作，空闲 10 分钟自动停机永远到不了点，
+        臂会一直空中保持（38.2 温度等待也靠这条自动停机）。
+        """
+        if self.trace is not tr:
+            return
+        self._trace_latest_at = time.time()
+        try:
+            busy = bool(self.motion and self.motion.status.get("busy"))
+        except Exception:  # noqa: BLE001
+            busy = False
+        if not busy:
+            try:
+                prev = getattr(self, "_trace_change_q", None)
+                q = [states[n].out_deg for n in self.robot.joint_names]
+                moved = (prev is None or any(
+                    a is not None and b is not None and abs(float(a) - float(b)) > 0.05
+                    for a, b in zip(prev, q)))
+                self._trace_change_q = q
+                if not moved:
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+        self._mark_operation("trace")
 
     def _on_trace_finished(self, tr):
         """37.1 第 1 条：trace 正常结束/出错/被停 → poll_hold 自动关。"""
@@ -1220,8 +1245,18 @@ class Executor:
             busy = False
         enabled = bool(self.connected and self.bus is not None and six_on and not busy)
         remain = max(0.0, limit - elapsed)
-        return {"enabled": enabled, "remaining_s": round(remain, 1),
-                "limit_s": round(limit, 1), "park_s": round(remain, 1),
+        # 38.2 温度等待用：停下来等电机降温（回零位保持）也算“有推进”，不停机；
+        # 同时给出两个数，网页上照常显示真实倒计时，PC 回报里能核对。
+        hold_s = float(getattr(self, "idle_hold_max_s", 0.0) or 0.0)
+        hold_ok = bool(enabled and hold_s > 0 and elapsed < hold_s)
+        hold_remain = max(0.0, hold_s - elapsed) if hold_ok else 0.0
+        eff = max(remain, hold_remain) if hold_ok else remain
+        return {"enabled": enabled, "remaining_s": round(eff, 1),
+                "limit_s": round(limit, 1), "park_s": round(eff, 1),
+                "park_remain_s": round(remain, 1),
+                "holding": hold_ok,
+                "hold_limit_s": round(hold_s, 1),
+                "hold_remain_s": round(hold_remain, 1),
                 "blocked": self._idle_blocked_reason,
                 "triggered": bool(self._idle_triggered)}
 
@@ -1274,7 +1309,12 @@ class Executor:
                 or getattr(self, "drag_active", False) or getattr(self.calib, "active", False):
             return
         limit = float(getattr(self, "idle_park_s", 600.0) or 600.0)
-        if time.monotonic() - getattr(self, "_last_op_at", time.monotonic()) < limit:
+        hold_s = float(getattr(self, "idle_hold_max_s", 0.0) or 0.0)
+        elapsed = time.monotonic() - getattr(self, "_last_op_at", time.monotonic())
+        if elapsed < limit:
+            return
+        # 38.2：温度等待（回零位等降温）超过 hold 上限就照常自动停机
+        if hold_s > 0 and elapsed < max(limit, hold_s):
             return
         why = self._idle_abnormal_reason()
         if why:
@@ -1761,7 +1801,8 @@ class Executor:
             except Exception:  # noqa: BLE001
                 val = None
             fs[nm] = {"raw_iq8": raw, "full_scale_a": val}
-        out = {"full_scales": fs, "compare": {}}
+        out = {"full_scales": fs, "compare": {}, "pos_vel": {}}
+        extra: dict[str, list] = {}
         for nm in joints:
             pairs = []
             t0 = time.monotonic()
@@ -1775,6 +1816,16 @@ class Executor:
                 a04 = None if st is None else st.current_a
                 if a94 is not None and a04 is not None:
                     pairs.append((a04, a94))
+                    # 37.4 / Y6：同一时刻 0x94 与分开读的位置、速度也一起记
+                    try:
+                        extra.setdefault(nm, []).append({
+                            "pos94": cvp.get("pos_deg"),
+                            "pos_split": None if st is None else st.out_deg,
+                            "vel94": cvp.get("vel_deg_s"),
+                            "vel_split": None if st is None else st.velocity_deg_s,
+                        })
+                    except Exception:  # noqa: BLE001
+                        pass
             if not pairs:
                 out["compare"][nm] = None
                 continue
@@ -1782,11 +1833,18 @@ class Executor:
             diffs = [abs(b - a) for a, b in pairs]
             ratios = [b / a for a, b in pairs if abs(a) > 0.2]
             diffs.sort()
+            ep = extra.get(nm) or []
+            pos_d = [abs(float(x["pos94"]) - float(x["pos_split"]))
+                     for x in ep if x["pos94"] is not None and x["pos_split"] is not None]
+            vel_d = [abs(float(x["vel94"]) - float(x["vel_split"]))
+                     for x in ep if x["vel94"] is not None and x["vel_split"] is not None]
             out["compare"][nm] = {
                 "n": len(pairs),
                 "max_diff_pct_fs": round(max(diffs) / scale * 100.0, 3),
                 "median_ratio": (None if not ratios else
                                  round(sorted(ratios)[len(ratios) // 2], 4)),
+                "pos_max_diff_deg": None if not pos_d else round(max(pos_d), 4),
+                "vel_max_diff_deg_s": None if not vel_d else round(max(vel_d), 4),
             }
         # 判据：差 ≤ 满量程 2%，比值中位 0.9–1.1
         ok = True
