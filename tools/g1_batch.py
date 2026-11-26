@@ -1022,7 +1022,14 @@ def main(argv=None) -> int:
     if args.mode == "mock":
         rep = run_mock(args)
     else:
-        rep = run_hw(args)
+        try:
+            rep = run_hw(args)
+        except SystemExit:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            print(f"[g1] 真机模式没开始：{exc}")
+            print("    先确认执行器（8770）连上真机、已启动并抬离，再跑本脚本。")
+            return 2
 
     out = Path(args.out) if args.out else Path(
         ROOT / "runs" / f"{time.strftime('%Y%m%d_%H%M%S')}_g1")
