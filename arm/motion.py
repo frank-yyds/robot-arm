@@ -62,6 +62,9 @@ LIFT_Z_MM = 150.0
 # J1、J3、腕都不动；第二步 J3 和腕到收拢点。搁架一直放在原处，臂在搁架上方的
 # 时候不许先动 J1（管子会横着扫过 V 槽槽壁）。
 UNPARK_J2_DEG = 30.0
+# 39.x：位置读数连续多久读不到才中止。真机 23:44 那次 0x06 丢包 0.5 s 就判"没应答"，
+# 结果两次"离开搁架"都被打断（位置一直没变、没报警）。0.5 s 对 UDP 重发来说太紧。
+POS_LOST_ABORT_S = 1.5
 SHELF_GUARD_Q2_DEG = 30.0
 # 搁架上方的判法：跑架采样点（前臂管、J4 电机、腕）的水平投影落在搁架外形
 # （含余量）里就算“在搁架上方”。外形用 park.json 的 shelf 正投影：
@@ -980,6 +983,8 @@ class Motion:
 
     def _abort(self, reason: str):
         """中止 = 原地保持；只有六颗全部读不到（通信完全断）才全部失能。"""
+        # 39.x：标记中止原因是不是“读位置丢包”，执行器据此自动恢复一次保持
+        self.last_abort_comms = ("没应答" in reason or "位置读数" in reason)
         self._trend_log("中止")
         # 22.3：先给记录钩子一个结束信号（不允许它影响中止流程）
         try:
@@ -1205,8 +1210,9 @@ class Motion:
                 if st.out_deg is None:
                     q.append(None)
                     errs[n] = None
-                    if now - last_ok[n] > 0.5:
-                        self._abort(f"{n} 0.5 s 没应答")
+                    if now - last_ok[n] > POS_LOST_ABORT_S:
+                        self._abort(f"{n} 位置读数 {POS_LOST_ABORT_S:g} s 没应答"
+                                    "（通信丢包，不是关节故障）")
                     continue
                 last_ok[n] = now
                 q.append(st.out_deg)
@@ -1510,8 +1516,9 @@ class Motion:
                 if st.out_deg is None:
                     q.append(None)
                     errs[n] = None
-                    if now - last_ok[n] > 0.5:
-                        self._abort(f"{n} 0.5 s 没应答")
+                    if now - last_ok[n] > POS_LOST_ABORT_S:
+                        self._abort(f"{n} 位置读数 {POS_LOST_ABORT_S:g} s 没应答"
+                                    "（通信丢包，不是关节故障）")
                     continue
                 last_ok[n] = now
                 q.append(st.out_deg)

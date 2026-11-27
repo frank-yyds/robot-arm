@@ -2622,6 +2622,13 @@ class Executor:
                         m.status.update({"busy": False, "phase": "aborted",
                                          "reason": str(exc)})
                 self.msg = f"{what}中止：{exc}"
+                # 39.x：只是“读位置丢包”造成的中止 → 自动重发一次保持并恢复，
+                # 不让人手点“恢复”（位置一直没变、也没报警，重发就够）
+                try:
+                    if getattr(m, "last_abort_comms", False) and not self._stop_requested():
+                        self._auto_recover_comms("读位置丢包") 
+                except Exception:  # noqa: BLE001
+                    pass
             except Exception as exc:  # noqa: BLE001
                 with m._lock:
                     if m.status.get("busy"):
@@ -3551,6 +3558,43 @@ class Executor:
             except Exception:  # noqa: BLE001
                 pass
         return {"ok": not bad, "bad": bad, "rows": rows}
+
+    def _stop_requested(self) -> bool:
+        try:
+            return bool(self.motion and self.motion._stop.is_set())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _auto_recover_comms(self, why: str) -> None:
+        """39.x：通信丢包造成的中止，自动 hold_all 一次并退出中止态。
+
+        只在中止原因是“读不到位置”时调用；这里再确认一次“六颗都读得到位置、
+        都没报警”，否则什么都不做（留给用户决定恢复/停机）。
+        """
+        if not self.bus or not self.motion:
+            return
+        try:
+            res = self.bus.hold_all()
+        except Exception:  # noqa: BLE001
+            return
+        un = (res or {}).get("unconfirmed") or []
+        if un:
+            return
+        st = self.bus.read_all(full=False)
+        missing = [n for n, v in st.items() if v is None or v.out_deg is None]
+        alarms = [n for n, v in st.items() if v is not None and v.error]
+        if missing or alarms:
+            return
+        with self.motion._lock:
+            if self.motion.status.get("phase") == "aborted":
+                self.motion.status.update({"phase": "idle", "reason": ""})
+        self.msg = f"{why}：已自动重发保持并恢复（位置和报警都正常），可以再点一次"
+        try:
+            if self.recorder:
+                self.recorder.command("auto_recover",
+                                      f"通信丢包中止 → 自动恢复：{why}")
+        except Exception:  # noqa: BLE001
+            pass
 
     def recover(self) -> dict:
         """16.4 第 7 条：中止后保持状态的出口“恢复”。"""

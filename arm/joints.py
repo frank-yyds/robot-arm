@@ -774,6 +774,17 @@ class JointBus:
                 return got
             # 位置 0x06 六颗并发很稳；其它指令 6 颗一起发会丢，按 2 颗一组
             pos = batch(R_POSITION, 4, size=6)
+            # 39.x（真机 23:44 那次 J5/J6 "0.5 s 没应答"）：0x06 丢包不等于关节不在。
+            # 丢的那几颗立刻再单独问一轮（每颗一次，限流），读到了就当正常读数。
+            missing = [mid for mid, _ in ids if (mid, R_POSITION) not in pos]
+            if missing:
+                self.pos_miss_count = getattr(self, "pos_miss_count", 0) + len(missing)
+                for mid in missing:
+                    d2 = self.link.read(mid, R_POSITION, 4, timeout=max(0.09, to),
+                                        retries=3)
+                    if d2 is not None and len(d2) >= 4:
+                        pos[(mid, R_POSITION)] = d2[:4]
+                        self.pos_repair_count = getattr(self, "pos_repair_count", 0) + 1
             err = batch(R_ERROR, 2, size=2)
             full_maps: dict[int, dict] = {}
             if full:
