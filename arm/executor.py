@@ -194,6 +194,9 @@ class Executor:
         # 执行器当场原地保持。网页（app.js 的 fetch 包装）也会打这两个端点。
         self._hb_pause_depth = 0
         self._hb_pause_since = 0.0
+        # 强制继续：用户看过环境、明确说“可以继续”时，一次性跳过下面这些拦
+        # （每一条只用一次，用完就清；物理能做的事只有这些，改不了“已失能”）
+        self.force_continue: dict = {}
         self._stop_ctx: dict = {}
         self._backlash_pending: dict | None = None
         self._backlash_last: dict = {}
@@ -1687,6 +1690,8 @@ class Executor:
                      "threshold": gravity.HOLD_WARN_RATIO},
             "idle": self._idle_state(),
             "shelf_guard": self._shelf_guard_state(),
+            "force_continue": self.force_state(),
+            "force_continue_options": dict(self.FORCE_KEYS),
             "cfg_external_notice": self.cfg_external_notice,
             "recorder_health": self.recorder_health(),
             "flow": {"phase": (self.motion.status.get("phase")
@@ -1734,11 +1739,65 @@ class Executor:
         return (not missing), missing
 
     # ---------------- 规划 ----------------
+    # ---------------- 强制继续（用户确认过环境安全） ----------------
+    FORCE_KEYS = {
+        "park_check": "启停比对（和 parked_q 差 >2°）",
+        "park_block": "启停比对拦截",
+        "aborted_hold": "中止保持状态",
+        "hold_failure": "保持失效",
+    }
+
+    def force_continue_ok(self, keys, note: str = "") -> dict:
+        """用户点“强制继续”：把这几条拦一次性放掉（用完即清）。
+
+        - keys 只能取 FORCE_KEYS 里的；"all" = 全部；
+        - 不碰物理状态（失能、报警、没使能、没设零这些照样拦，那是电和标定的事）；
+        - 记一条事件 + 写进 self.msg，事后能查到“这一次是强制继续过的”。
+        """
+        if isinstance(keys, str):
+            keys = [keys]
+        keys = [str(k) for k in (keys or [])]
+        if "all" in keys:
+            keys = list(self.FORCE_KEYS.keys())
+        bad = [k for k in keys if k not in self.FORCE_KEYS]
+        if bad:
+            raise MotionError("不认识的强制继续项：" + "、".join(bad))
+        if not keys:
+            raise MotionError("强制继续要指定放掉哪几条拦")
+        now = time.monotonic()
+        for k in keys:
+            self.force_continue[k] = {"at": now, "note": str(note or "")[:200]}
+        text = ("强制继续：放过 " + "、".join(self.FORCE_KEYS[k] for k in keys)
+                + ("；用户说明：" + note if note else ""))
+        self.msg = text
+        try:
+            if self.recorder:
+                self.recorder.command("force_continue", text)
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": True, "keys": keys, "until": "一次性（下一条动作前有效）",
+                "msg": text}
+
+    def _force(self, key: str) -> bool:
+        """取用一次强制令牌（取走就没了）。"""
+        if key in self.force_continue:
+            self.force_continue.pop(key, None)
+            return True
+        return False
+
+    def force_state(self) -> dict:
+        return {k: dict(v) for k, v in self.force_continue.items()}
+
     def _ready_for_motion(self, allow_hold: bool = False):
         if self.hold_failure:
-            raise MotionError(
-                "保持失效中，已停止接受新的运动命令：" + self.hold_failure.get("msg", "")
-                + "（其余关节照常保持；先决定单颗失能或拉空开/扶持停机）")
+            if self._force("hold_failure"):
+                self.hold_failure = None
+                self.hold_guard.update({"active": False, "hist": {}, "resent": {}})
+            else:
+                raise MotionError(
+                    "保持失效中，已停止接受新的运动命令：" + self.hold_failure.get("msg", "")
+                    + "（其余关节照常保持；先决定单颗失能或拉空开/扶持停机；"
+                    "确认过环境安全可以点“强制继续”）")
         if self.park_active or (self._park_thread and self._park_thread.is_alive()):
             raise MotionError("停机流程正在跑：先按停，等它停在保持状态")
         if self.config_stale:
@@ -1760,14 +1819,22 @@ class Executor:
                     "请拉空开断电后重上电")
             raise MotionError("还没完成启动/使能，不能执行")
         if self.park_block:
-            raise MotionError(
-                (str(self.park_block.get("reason")) + "：")
-                if self.park_block.get("reason") else
-                f"启停比对不过（和 parked_q 差 {self.park_block.get('max_diff_deg')}°）："
-                "看过实物、确认没问题后点“已确认”才解除")
+            if self._force("park_block"):
+                self.park_block = None
+            else:
+                raise MotionError(
+                    (str(self.park_block.get("reason")) + "：")
+                    if self.park_block.get("reason") else
+                    f"启停比对不过（和 parked_q 差 {self.park_block.get('max_diff_deg')}°）："
+                    "看过实物、确认没问题后点“已确认”才解除，或者点“强制继续”")
         phase = (self.motion.status or {}).get("phase")
         if phase in ("aborted", "error") and not allow_hold:
-            raise MotionError("臂在中止保持状态：先点“恢复”，或走“停机 / 扶持停机”")
+            if self._force("aborted_hold"):
+                with self.motion._lock:
+                    self.motion.status.update({"phase": "idle", "reason": ""})
+            else:
+                raise MotionError("臂在中止保持状态：先点“恢复”，或走“停机 / 扶持停机”；"
+                                  "确认过环境安全可以点“强制继续”")
         ok, missing = self.calibrated()
         if not ok:
             raise MotionError("还没完成设零/方向核对：缺 " + ", ".join(missing))
@@ -3393,9 +3460,14 @@ class Executor:
         q0 = m.read_q()
         chk = self._park_check(q0)
         if chk.get("has_parked") and chk.get("ok") is False and not confirmed:
-            raise MotionError(
-                f"当前姿态和 parked_q 差 {chk.get('max_diff_deg')}°（>2°），"
-                "停机后可能有人动过臂；请先确认再点“确认抬回”")
+            if not self._force("park_check"):
+                if chk.get("max_diff_deg") is None:
+                    raise MotionError(
+                        "上次不是正常停机，没法按角度比对；停机后臂可能被挪过——"
+                        "看过实物确认是安全的，就在确认框里点确定（网页会带“已确认”发出来）")
+                raise MotionError(
+                    f"当前姿态和上次停机位置差 {chk.get('max_diff_deg')}°（>2°），"
+                    "停机后可能有人动过臂；看过实物确认是安全的，就在确认框里点确定")
         # 39.1 第 1 条：J2 单独抬到 30° → J3 和腕到收拢点；停在收拢点
         segs = m.plan_unpark(q0, self.park_config())
         self.pending = segs
@@ -4483,6 +4555,10 @@ class Handler(BaseHTTPRequestHandler):
                                  str(body.get("config_version") or ""),
                                  str(body.get("token") or ""))
                 return self._json(200, {"ok": True, **r})
+            if p == "/api/force_continue":
+                EXEC.require_control(body)
+                return self._json(200, EXEC.force_continue_ok(
+                    body.get("keys") or "all", str(body.get("note") or "")))
             if p == "/api/ecb/takeover":
                 return self._json(200, EXEC.ecb_takeover(
                     bool(body.get("confirmed", False)),

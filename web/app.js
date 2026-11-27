@@ -3,7 +3,7 @@ import { OrbitControls } from './vendor/OrbitControls.js';
 import { TransformControls } from './vendor/TransformControls.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
-const WEB_VERSION = '2026-11-27.3';
+const WEB_VERSION = '2026-11-27.4';
 const webverEl = document.getElementById('pill-webver');
 if (webverEl) webverEl.textContent = `网页 v${WEB_VERSION}`;
 
@@ -1012,6 +1012,12 @@ function updateUI(s) {
   if ($('btn-ecb-takeover')) {
     $('btn-ecb-takeover').disabled = false;
   }
+  if ($('btn-force')) {
+    $('btn-force').disabled = false;
+    const fs = s.force_continue || {};
+    const n = Object.keys(fs).length;
+    $('btn-force').textContent = n ? `强制继续（已放掉 ${n} 条，下一条动作用掉）` : '强制继续（我确认过环境安全）';
+  }
   $('btn-exec').disabled = !s.has_plan || busy || !owner || unsafe || stale;
   $('btn-stop').disabled = !s.connected && !busy;
   if ($('btn-mark')) $('btn-mark').disabled = !s.connected;
@@ -1433,6 +1439,30 @@ $('btn-takeover').addEventListener('click', async () => {
   } catch (e) { log('夺取控制权失败：' + e.message, 'b'); alert('夺取失败：' + e.message); }
 });
 
+// 强制继续：我看过环境、确认安全 → 一次性放掉这些“只能下电重来”的拦
+$('btn-force').addEventListener('click', async () => {
+  const opts = (STATE && STATE.force_continue_options) || {
+    park_check: '启停比对（和上次停机位置差太多）',
+    park_block: '启停比对拦截',
+    aborted_hold: '中止保持状态',
+    hold_failure: '保持失效',
+  };
+  const lines = Object.entries(opts).map(([k, v]) => `  ${v}`).join('\n');
+  const note = prompt('强制继续：这一次要放掉哪些拦？\n（全部 / ' + Object.keys(opts).join(' / ')
+    + '）\n\n会放掉：\n' + lines + '\n\n为什么可以继续（一句话，会记进事件）：', '看过实物，环境安全');
+  if (note === null) return;
+  const pick = (note.match(/^(all|全部|[a-z_, ]+)$/i) ? note.trim().toLowerCase() : 'all');
+  const keys = (pick === 'all' || pick === '全部') ? 'all'
+    : pick.split(/[,\s]+/).filter((k) => opts[k]);
+  if (!confirm(`确认强制继续？\n\n放掉：${keys === 'all' ? '全部' : keys.join('、')}\n`
+    + '只对下一条动作有效（用完自动恢复拦截）。\n'
+    + '物理上做不到的事照样拦：已经失能、报警没清、没使能、没设零。')) return;
+  try {
+    const r = await apiPost('/api/force_continue', { keys, note });
+    log(r.msg || '已强制继续', 'w');
+  } catch (e) { log('强制继续失败：' + e.message, 'b'); alert('强制继续失败：' + e.message); }
+});
+
 // 接管 ECB 锁：死进程留下的残留锁直接清；活着的执行器占着要二次确认强制
 $('btn-ecb-takeover').addEventListener('click', async () => {
   const c = (STATE && STATE.ecb_lock) || {};
@@ -1656,11 +1686,15 @@ $('btn-park').addEventListener('click', async () => {
 
 $('btn-unpark').addEventListener('click', async () => {
   if (!confirm('离开搁架：先只把 J2 抬到 30°（J1、J3、腕都不动），再收 J3 和腕到收拢点。\n'
-    + '搁架留在原处；确认人可以扶住。')) return;
+    + '搁架留在原处；确认人可以扶住。\n\n'
+    + '如果提示“和上次停机位置差太多/上次不是正常停机”，说明停机后臂可能被挪过——\n'
+    + '你看过实物确认是安全的，这里点确定就算“已确认”。')) return;
   try {
-    await apiPost('/api/park/unpark', { preview: false });
+    await apiPost('/api/park/unpark', { preview: false, confirmed: true });
     log('离开搁架已开始：J2 先单独抬到 30°，再到收拢点', 'w');
-  } catch (e) { log('抬回失败：' + e.message, 'b'); }
+  } catch (e) {
+    log('离开搁架被拒：' + e.message, 'b');
+  }
 });
 
 $('btn-park-ack').addEventListener('click', async () => {
