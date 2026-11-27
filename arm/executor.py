@@ -58,7 +58,7 @@ from .fence import Fence
 from .joints import JointBus, StartupRefused, load_joint_configs
 from .kinematics import RobotModel
 from .mock import MockJointBus, VirtualJointBus
-from .motion import Motion, MotionError
+from .motion import Motion, MotionError, PRE_PARK_Z_MM, UNPARK_J2_DEG
 from .sca import MODE_CURRENT, MODE_PROFILE_POSITION, describe_error
 from .recorder import Recorder
 from .session import Session
@@ -88,8 +88,8 @@ class Executor:
         self.push_hz = max(10.0, float(self.cfg.get("state_push_hz", 20)))
         # 37.1 第 6 条：空闲自动停机秒数（真 ECB 不许 >600、不许关；mock 可更短）
         self.idle_park_s = float(self.cfg.get("idle_park_s", 600.0))
-        # 38.2 温度等待：停下来等降温时，空闲自动停机推迟到这么多秒再算（默认 0 = 不改）
-        self.idle_hold_max_s = float(self.cfg.get("idle_hold_max_s", 0.0) or 0.0)
+        # 39.3 第 4 条：idle_hold_max_s 去掉了。10 分钟是用户定的（37.1 第 6 条），
+        # 要改先问用户；回零位等降温也照 38.2：等过 10 分钟就让空闲自动停机送回搁架。
         self.trace_hz = max(5.0, min(200.0, float(self.cfg.get("trace_hz", 100))))
         self.trace_seconds = max(1.0, min(60.0, float(self.cfg.get("trace_seconds", 10))))
         self.hb_timeout = float(self.cfg.get("heartbeat_timeout_s", 0.5))
@@ -184,6 +184,19 @@ class Executor:
 
         # 18.1/18.2/18.3：搁架、末端配置、力矩预检、停机状态
         self.park_cfg = cfgmod.load_park()
+        # 39.2 第 3 条：配置改动留痕
+        self.cfg_audit: list[dict] = []
+        self.cfg_external_notice: dict | None = None
+        self._cfg_sha_last: dict = {}
+        self._cfg_watch_at = 0.0
+        # 39.3 第 1 条：外部命令（G1 脚本）一次 POST 的往返期间，控制方心跳暂停计时。
+        # 原来 G1 那几处等 5 s 的 POST（写目标/按停/恢复/预演）会被当成“网页心跳断了”，
+        # 执行器当场原地保持。网页（app.js 的 fetch 包装）也会打这两个端点。
+        self._hb_pause_depth = 0
+        self._hb_pause_since = 0.0
+        self._stop_ctx: dict = {}
+        self._backlash_pending: dict | None = None
+        self._backlash_last: dict = {}
         self.park_state = cfgmod.load_park_state()
         self.end_effector = "flange"
         self.payload_kg = 0.0
@@ -359,6 +372,30 @@ class Executor:
         self.clients[self.owner] = self.last_hb
         return token
 
+    def hb_pause_begin(self) -> dict:
+        self._hb_pause_depth = int(getattr(self, "_hb_pause_depth", 0)) + 1
+        self._hb_pause_since = time.monotonic()
+        return {"ok": True, "depth": self._hb_pause_depth}
+
+    def hb_pause_end(self) -> dict:
+        self._hb_pause_depth = max(0, int(getattr(self, "_hb_pause_depth", 0)) - 1)
+        # 命令返回时把“心跳年龄”清零：调用方下一拍就续心跳
+        if self.owner:
+            self.last_hb = time.monotonic()
+            self.clients[self.owner] = self.last_hb
+        return {"ok": True, "depth": self._hb_pause_depth,
+                "paused": self._hb_paused()}
+
+    def _hb_paused(self) -> bool:
+        """正在执行一条外部命令（命令返回前不算心跳断）。
+
+        暂停上限 5 s：命令的调用方（G1 脚本 / 网页）都是同步等到返回的，
+        超过 5 s 说明客户端卡死，照常按心跳断处理，不会让“暂停”变成刹车。
+        """
+        if int(getattr(self, "_hb_pause_depth", 0)) <= 0:
+            return False
+        return (time.monotonic() - getattr(self, "_hb_pause_since", 0.0)) <= 5.0
+
     def heartbeat(self, token: str) -> dict:
         if not self.token or token != self.token:
             raise AuthError("token 无效或控制权已释放")
@@ -397,6 +434,24 @@ class Executor:
             label = "按停（来源没写）"
         if reason == "用户按停":
             reason = label
+        # 39.3 第 2 条：记下按停这一刻和当时的运动方向（回拉要用）
+        try:
+            seg = None
+            if self.motion:
+                segs = (self.motion.status or {}).get("segments") or []
+                idx = int((self.motion.status or {}).get("index") or 0)
+                if 0 <= idx < len(segs):
+                    seg = segs[idx]
+        except Exception:  # noqa: BLE001
+            seg = None
+        direction = None
+        if seg is not None:
+            try:
+                direction = {n: (float(b) - float(a)) for n, a, b in
+                             zip(self.robot.joint_names, seg["q_from"], seg["q_target"])}
+            except Exception:  # noqa: BLE001
+                direction = None
+        self._stop_ctx = {"since": time.monotonic(), "direction": direction}
         self._mark_operation("stop")
         self._park_stop.set()
         if self.calib.active:
@@ -428,6 +483,16 @@ class Executor:
                 except Exception:  # noqa: BLE001
                     pass
             self.msg = f"已按停：{text}"
+            # 39.3 第 2 条：回拉（38.2 定义）要等 trace 停住再算，放到后台补记一条事件
+            try:
+                ctx = dict(self._stop_ctx or {})
+                if ctx.get("since"):
+                    self._backlash_pending = {"since": ctx["since"],
+                                              "direction": ctx.get("direction"),
+                                              "where": reason}
+                    threading.Thread(target=self._backlash_log, daemon=True).start()
+            except Exception:  # noqa: BLE001
+                pass
             # 29.2：按停要自动存快照；37.1 第 3 条记来源
             if self.session:
                 try:
@@ -436,6 +501,27 @@ class Executor:
                 except Exception:  # noqa: BLE001
                     pass
         return {"ok": True}
+
+    def _backlash_log(self):
+        """按停以后等 1.5 s，用 trace 算 38.2 定义的回拉，记一条事件 + 存起来。"""
+        pend = getattr(self, "_backlash_pending", None)
+        if not pend:
+            return
+        time.sleep(1.5)
+        try:
+            q = self.bus.read_all(full=False) if self.bus else {}
+            hold_q = {n: (None if q.get(n) is None else q[n].out_deg)
+                      for n in self.robot.joint_names} if q else None
+            res = self.stop_backlash(pend["since"], hold_q, pend.get("direction"))
+            self._backlash_last = res
+            txt = "；".join(f"{n}={v['backlash_deg']}" for n, v in res.items())
+            if self.recorder:
+                self.recorder.command(
+                    "stop_backlash", "按停回拉（38.2：沿原方向最远点 − 保持位置）：" + txt)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self._backlash_pending = None
 
     def release(self, token: str) -> dict:
         if self.token and token == self.token:
@@ -470,6 +556,8 @@ class Executor:
                     self.msg = "拖动时控制方心跳断了，已切回位置保持"
                 elif self.owner:
                     busy = self.is_busy()
+                    if self._hb_paused():
+                        continue
                     if busy and now - hb > self.hb_timeout:
                         reason = (f"控制方心跳断了 {now-hb:.2f}s"
                                   f"（>{self.hb_timeout}s），已按中止处理：原地保持")
@@ -618,6 +706,12 @@ class Executor:
                                  daemon=True).start()
             except Exception:  # noqa: BLE001
                 pass
+        # 39.2 第 3 条：会话开始时的 config/ sha 基线（外部改动靠它比出来）
+        try:
+            self._cfg_sha_last = self._cfg_sha_snapshot()
+        except Exception:  # noqa: BLE001
+            self._cfg_sha_last = {}
+        self.cfg_external_notice = None
         self.hold_failure = None
         self.hold_guard = {"active": False, "hist": {}, "resent": {},
                            "resend_dist": {}, "since": None}
@@ -722,7 +816,22 @@ class Executor:
                 pass
             self._packet_tee = None
         if self.recorder:
+            # 39.4：先写一条 note 说明“正在断开、记录收尾”，再关；关的时候把收尾结果留痕
+            try:
+                self.recorder.command("disconnect", "断开连接：记录收尾")
+            except Exception:  # noqa: BLE001
+                pass
+            r_sess = self.session
+            r_rec = self.recorder
             self.recorder.close()
+            try:
+                hw = r_sess.health() if r_sess is not None else {}
+                if hw and hw.get("write_error"):
+                    print(f"[disconnect] 记录收尾时出错：{hw.get('write_error')}")
+                if r_rec.write_error:
+                    print(f"[disconnect] run.csv 收尾出错：{r_rec.write_error}")
+            except Exception:  # noqa: BLE001
+                pass
         self.session = None
         self.bus = None
         self.motion = None
@@ -764,30 +873,13 @@ class Executor:
     def _on_trace_latest(self, tr, states):
         """37.1 第 1 条：trace 每轮把读数交给执行器（poll_hold 期间用它跑保护）。
 
-        37.1 后查：trace 开着的时候，只有“运动/位置真变了”才刷新空闲计时。
-        以前 trace 每轮读数都算一次操作，空闲 10 分钟自动停机永远到不了点，
-        臂会一直空中保持（38.2 温度等待也靠这条自动停机）。
+        39.3 第 5 条：空闲计时**只认“会改变臂状态的操作”**（37.1 第 6 条的定义）。
+        trace 读数和位置变化都不算：保持中被慢慢带着走，位置也会变，
+        不能因为这个推迟自动停机；执行器自己在执行动作的时候本来就不计时
+        （_idle_tick 里 motion.busy / 停机 / 拖动 / 校准时直接返回）。
         """
-        if self.trace is not tr:
-            return
-        self._trace_latest_at = time.time()
-        try:
-            busy = bool(self.motion and self.motion.status.get("busy"))
-        except Exception:  # noqa: BLE001
-            busy = False
-        if not busy:
-            try:
-                prev = getattr(self, "_trace_change_q", None)
-                q = [states[n].out_deg for n in self.robot.joint_names]
-                moved = (prev is None or any(
-                    a is not None and b is not None and abs(float(a) - float(b)) > 0.05
-                    for a, b in zip(prev, q)))
-                self._trace_change_q = q
-                if not moved:
-                    return
-            except Exception:  # noqa: BLE001
-                pass
-        self._mark_operation("trace")
+        if self.trace is tr:
+            self._trace_latest_at = time.time()
 
     def _on_trace_finished(self, tr):
         """37.1 第 1 条：trace 正常结束/出错/被停 → poll_hold 自动关。"""
@@ -863,6 +955,10 @@ class Executor:
         self._hold_tick(q)
         self._hold_guard_tick(states, q)
         self._status_tick(states)
+        try:
+            self._cfg_watch_tick()
+        except Exception:  # noqa: BLE001
+            pass
         if q is not None:
             try:
                 self.cache["scene"] = self.fence.scene(q, self.tcp_preset, self.yaw_deg)
@@ -1245,20 +1341,83 @@ class Executor:
             busy = False
         enabled = bool(self.connected and self.bus is not None and six_on and not busy)
         remain = max(0.0, limit - elapsed)
-        # 38.2 温度等待用：停下来等电机降温（回零位保持）也算“有推进”，不停机；
-        # 同时给出两个数，网页上照常显示真实倒计时，PC 回报里能核对。
-        hold_s = float(getattr(self, "idle_hold_max_s", 0.0) or 0.0)
-        hold_ok = bool(enabled and hold_s > 0 and elapsed < hold_s)
-        hold_remain = max(0.0, hold_s - elapsed) if hold_ok else 0.0
-        eff = max(remain, hold_remain) if hold_ok else remain
-        return {"enabled": enabled, "remaining_s": round(eff, 1),
-                "limit_s": round(limit, 1), "park_s": round(eff, 1),
-                "park_remain_s": round(remain, 1),
-                "holding": hold_ok,
-                "hold_limit_s": round(hold_s, 1),
-                "hold_remain_s": round(hold_remain, 1),
+        return {"enabled": enabled, "remaining_s": round(remain, 1),
+                "limit_s": round(limit, 1), "park_s": round(remain, 1),
                 "blocked": self._idle_blocked_reason,
                 "triggered": bool(self._idle_triggered)}
+
+    # ---------------- 39.3 第 2 条：按停回拉（38.2 的定义） ----------------
+    def _trace_position(self, joint_name: str, t_since: float) -> list[tuple[float, float]]:
+        """从本会话最近几段 trace 里取指定关节的 (t_rel 绝对值, pos_deg)。
+
+        t_since 是 time.monotonic() 基准的起点（按停那一刻）；
+        trace 里只有 t_rel（相对它自己那段 trace 的起点），这里用文件修改时间
+        反推每段 trace 的起点时刻，再换算成 monotonic 相对时间。
+        """
+        out: list[tuple[float, float]] = []
+        try:
+            runs = Path(getattr(self, "runs_dir", "") or cfgmod.RUNS_DIR)
+        except Exception:  # noqa: BLE001
+            return out
+        try:
+            files = sorted(runs.glob("trace_*.csv"), key=lambda f: f.stat().st_mtime,
+                           reverse=True)[:4]
+        except Exception:  # noqa: BLE001
+            return out
+        now_wall, now_mono = time.time(), time.monotonic()
+        for f in files:
+            try:
+                rows = []
+                with f.open("r", encoding="utf-8", errors="replace") as fh:
+                    for ln in fh:
+                        parts = ln.rstrip("\n").split(",")
+                        if len(parts) < 5 or parts[3] != joint_name:
+                            continue
+                        try:
+                            rows.append((float(parts[1]), float(parts[4])))
+                        except Exception:  # noqa: BLE001
+                            continue
+                if not rows:
+                    continue
+                span = float(rows[-1][0] or 0.0)
+                start_mono = f.stat().st_mtime - now_wall + now_mono - span
+                for tr, pos in rows:
+                    out.append((start_mono + tr, pos))
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+
+    def stop_backlash(self, since_mono: float, hold_q: dict | None,
+                      direction: dict | None, names=None) -> dict:
+        """38.2 的定义：按停以后沿原来运动方向走得最远的那一点，减去最后的保持位置。
+
+        - 方向取按停前那一段每个关节的运动方向（sign）；
+        - 用 trace 里这段时间的位置；取不到就退回“按停那一刻的位置”当最远点；
+        - 和“按停那一刻 → 保持位置”（刹车距离）分开报。
+        """
+        out: dict = {}
+        for n in (names or self.robot.joint_names):
+            sgn = 1.0
+            if direction and direction.get(n) is not None:
+                sgn = 1.0 if float(direction[n]) >= 0 else -1.0
+            pts = [(t, p) for t, p in self._trace_position(n, since_mono)
+                   if t >= since_mono - 0.05]
+            hold = None
+            if hold_q and hold_q.get(n) is not None:
+                hold = float(hold_q[n])
+            far = None
+            for _, p in pts:
+                if far is None or (p - far[0]) * sgn > 0:
+                    far = (p, _)
+            back = None
+            if far is not None and hold is not None:
+                back = round(max(0.0, (far[0] - hold) * sgn), 3)
+            out[n] = {"backlash_deg": back,
+                      "farthest_deg": None if far is None else round(far[0], 3),
+                      "hold_deg": hold,
+                      "n_samples": len(pts),
+                      "sign": sgn}
+        return out
 
     def _idle_abnormal_reason(self) -> str | None:
         """空闲到点时如果状态异常，返回原因；正常返回 None（不停机）。"""
@@ -1309,12 +1468,8 @@ class Executor:
                 or getattr(self, "drag_active", False) or getattr(self.calib, "active", False):
             return
         limit = float(getattr(self, "idle_park_s", 600.0) or 600.0)
-        hold_s = float(getattr(self, "idle_hold_max_s", 0.0) or 0.0)
         elapsed = time.monotonic() - getattr(self, "_last_op_at", time.monotonic())
         if elapsed < limit:
-            return
-        # 38.2：温度等待（回零位等降温）超过 hold 上限就照常自动停机
-        if hold_s > 0 and elapsed < max(limit, hold_s):
             return
         why = self._idle_abnormal_reason()
         if why:
@@ -1489,6 +1644,9 @@ class Executor:
                      "warn": self.hold.get("warn", ""),
                      "threshold": gravity.HOLD_WARN_RATIO},
             "idle": self._idle_state(),
+            "shelf_guard": self._shelf_guard_state(),
+            "cfg_external_notice": self.cfg_external_notice,
+            "recorder_health": self.recorder_health(),
             "flow": {"phase": (self.motion.status.get("phase")
                                if self.motion else ""),
                      "label": (self.motion.status.get("label")
@@ -1518,7 +1676,9 @@ class Executor:
                 "age_s": None if not self.owner else round(now - self.last_hb, 2),
                 "stale_s": self.control_stale,
                 "timeout_s": self.hb_timeout,
+                "hb_paused": self._hb_paused(),
             },
+            "stop_backlash": self._backlash_last,
             "config_stale": bool(self.config_stale),
             "config_stale_msg": self.config_stale_msg,
             "limits_used": self.limit_used(),
@@ -1603,8 +1763,9 @@ class Executor:
                 problems.append(
                     f"配置里另存的 park_side={int(stored)} 和教的停机位置 q1={q1:.2f}°"
                     f"（{'+y' if side > 0 else '−y'} 侧）相反")
-            # 收拢点、预停机点的 q1 必须和教的 q1 对得上（容差 2°）
-            for key in ("tuck", "pre"):
+            # 收拢点的 q1 必须和教的 q1 对得上（容差 2°）；预停机点由执行器现算
+            # （39.2 第 1 条：q1 和腕都取教的停机位置），不再读 poses.pre
+            for key in ("tuck",):
                 q = list(raw_poses.get(key) or [0] * 6)
                 if abs(float(q[0]) - q1) > 2.0:
                     problems.append(
@@ -1622,12 +1783,24 @@ class Executor:
         poses = {}
         for key in ("tuck", "pre", "park"):
             q = list(raw_poses.get(key) or [0] * 6)
-            if taught:
-                q[0] = q1
-            else:
-                q[0] = q1
+            q[0] = q1
             poses[key] = q
+        # 39.2 第 1 条：预停机点的腕（q4p–q6p）由执行器现算（plan_park 里做），
+        # poses.pre 里原来另存的那份腕不再起作用：这里把它的腕同步成 park 的腕
+        # （q2/q3 仍按 z=168 现算），网页和记录里看到的就是实际会用的值；
+        # 原文件值不同时标 pre_wrist_ignored，网页提示一次。
+        park_q = list(poses["park"])
+        pre_q = list(poses["pre"])
+        c0 = max(-1.0, min(1.0, (PRE_PARK_Z_MM - 120.5) / 203.5))
+        pre_q[1] = math.degrees(math.acos(c0))
+        pre_q[2] = 90.0 - pre_q[1]
+        old_pre = raw_poses.get("pre")
+        changed = bool(old_pre) and any(
+            abs(float(old_pre[k]) - park_q[k]) > 1e-6 for k in (3, 4, 5))
+        pre_q[3], pre_q[4], pre_q[5] = park_q[3], park_q[4], park_q[5]
+        poses["pre"] = pre_q
         pk["poses"] = poses
+        pk["pre_wrist_ignored"] = changed
         pk["park_consistency"] = {"ok": not problems, "problems": problems}
         pk["contact_j4_z"] = pk.get("contact_j4_z")
         pk["contact_j4_z_at"] = pk.get("contact_j4_z_at")
@@ -1639,6 +1812,100 @@ class Executor:
                      f"{z_min:.1f}，每 {step:g} mm 一步"),
         }
         return pk
+
+    # ---------------- 39.2 第 3 条：配置改动留痕 ----------------
+    # ---------------- 39.4 第 4 条：记录停了要报警 ----------------
+    def recorder_health(self) -> dict:
+        """事件/状态记录是不是还在写（写失败、线程退出、事件 120 s 没新的都算停）。"""
+        out = {"ok": True, "stalled": False, "problems": []}
+        try:
+            if self.session is not None and hasattr(self.session, "health"):
+                h = self.session.health()
+                out.update(h)
+        except Exception as exc:  # noqa: BLE001
+            out = {"ok": False, "stalled": True, "problems": [f"查记录状态失败：{exc}"]}
+        try:
+            if self.recorder is not None and getattr(self.recorder, "write_error", ""):
+                out["stalled"] = True
+                out["ok"] = False
+                out["problems"] = list(out.get("problems") or []) + [
+                    str(self.recorder.write_error)]
+                out["write_error"] = self.recorder.write_error
+                out["write_error_at"] = self.recorder.write_error_at
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
+    def _recorder_notice(self) -> str:
+        h = self.recorder_health()
+        if not h.get("stalled"):
+            return ""
+        return "记录已停：" + "；".join(h.get("problems") or [])
+
+    def _cfg_sha_snapshot(self) -> dict:
+        return cfgmod.config_dir_shas()
+
+    def _log_cfg_write(self, file: str, key: str, old, new, by: str,
+                       extra: str = "") -> None:
+        """执行器自己写配置：记一条事件（哪个文件、哪个键、旧值 → 新值、哪个功能写的）。"""
+        text = f"配置写入：{file} 的 {key}：{old} → {new}（由“{by}”写）"
+        if extra:
+            text += "；" + extra
+        try:
+            if self.recorder:
+                self.recorder.command("config_write", text)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.cfg_audit.append({"wall": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                   "file": file, "key": key,
+                                   "old": old, "new": new, "by": by, "note": extra})
+        except Exception:  # noqa: BLE001
+            pass
+        self._cfg_sha_last = self._cfg_sha_snapshot()
+
+    def _cfg_diff(self, a: dict, b: dict) -> list[str]:
+        out = []
+        for k in sorted(set(a) | set(b)):
+            if a.get(k) != b.get(k):
+                out.append(k)
+        return out
+
+    def _cfg_watch_tick(self) -> None:
+        """会话中途 config/ 下有文件 sha 变了、又不是执行器自己写的：记一条、网页提示一次。"""
+        if self.session is None:
+            return
+        now = time.monotonic()
+        if now - getattr(self, "_cfg_watch_at", 0.0) < 2.0:
+            return
+        self._cfg_watch_at = now
+        try:
+            cur = self._cfg_sha_snapshot()
+        except Exception:  # noqa: BLE001
+            return
+        last = getattr(self, "_cfg_sha_last", None) or {}
+        changed = self._cfg_diff(last, cur)
+        self._cfg_sha_last = cur
+        if not changed:
+            return
+        # 执行器自己刚写过的文件会被 _log_cfg_write 提前更新 _cfg_sha_last，
+        # 这里剩下的就是外部改的
+        text = "配置被外部改动：" + "、".join(changed)
+        if "park.json" in changed:
+            try:
+                text += "；park.json.poses=" + json.dumps(
+                    (cfgmod.load_park() or {}).get("poses"), ensure_ascii=False)
+            except Exception:  # noqa: BLE001
+                pass
+        self.cfg_external_notice = {"text": text,
+                                    "files": changed,
+                                    "wall": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        try:
+            if self.recorder:
+                self.recorder.command("config_change", text)
+        except Exception:  # noqa: BLE001
+            pass
+        self.msg = text + "（已记一条事件；请确认是谁改的）"
 
     def _session_busy(self) -> bool:
         """运动中由运动层写逐拍行；空闲态才由状态线程补写，避免混进缓存旧值。"""
@@ -2280,6 +2547,61 @@ class Executor:
         return self._start_exec(segs, False, f"点动 {joint}", motion=self.motion,
                                 already_begun=True)
 
+    # ---------------- 39.1 第 2 条：搁架上方先抬 J2 ----------------
+    def _apply_shelf_guard(self, m, segs: list[dict], q0, target,
+                           label: str) -> tuple[list[dict], dict | None]:
+        """臂在搁架上方、这条命令又要动 J1：前面插一段“J2 单独抬到 30°”。
+
+        - 只有 J1 要动（|Δq1| > 0.05°）才插；
+        - 插的那段走同一条 _plan_move（围栏 + 力矩预检），被拒就抛出，
+          整个动作不执行（网页写明原因）——见 move_joints / home 的调用处；
+        - 停机流程（park）和“离开搁架”（unpark）不经过这里：它们本来就先动 J2/J3。
+        """
+        try:
+            g = m.guard_j1_move(q0, target, park=self.park_config(), label=label)
+        except MotionError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise MotionError(f"搁架上方检查失败：{exc}") from None
+        if not g.get("inserted"):
+            return segs, None
+        guard = g["seg"]
+        first = list(guard[0]["q_from"])
+        # 每个后续段的起点接着这一段的终点（原来是接着 q0）
+        out: list[dict] = []
+        cur = list(guard[-1]["q_target"])
+        for k, seg in enumerate(segs):
+            if k == 0 or max(abs(a - b) for a, b in
+                             zip(seg["q_from"], cur)) > 0.05:
+                # 只有第一段需要重排起点；后面的段原来就是接着上一段的终点
+                if k == 0:
+                    fixed = dict(seg)
+                    fixed["q_from"] = [round(float(v), 4) for v in cur]
+                    out.append(fixed)
+                    cur = list(fixed["q_target"])
+                    continue
+            out.append(seg)
+            cur = list(seg["q_target"])
+        info = {"inserted": True, "reason": g.get("reason"),
+                "q2": UNPARK_J2_DEG, "hit": g.get("hit"),
+                "q2_before": g.get("q2_before"), "j1_delta_deg": g.get("j1_delta_deg"),
+                "label": guard[-1]["label"], "T": guard[-1]["T"],
+                "points_after": g.get("over_after")}
+        return list(guard) + out, info
+
+    def _shelf_guard_state(self) -> dict:
+        """给网页用：当前姿态在不在搁架上方（每次 state() 都算一遍）。"""
+        try:
+            m = self.motion if self.use_actual() else self.preview_motion
+            q = self.cache.get("q") if self.use_actual() else None
+            if q is None:
+                return {"over": False, "known": False}
+            info = m.shelf_overhead(q, self.park_config())
+            return {"over": bool(info["over"]), "known": True,
+                    "q2": info["q2"], "hit": info["hit"]}
+        except Exception:  # noqa: BLE001
+            return {"over": False, "known": False}
+
     def home(self, preview: bool = False) -> dict:
         self._reject_if_parking()
         if not preview:
@@ -2300,6 +2622,11 @@ class Executor:
         else:
             q_home = list(m.read_q())
         segs = m.plan_home()
+        # 39.1 第 2 条：臂在搁架上方时，回零（要动 J1）前面先插“J2 单独抬到 30°”
+        guard = None
+        if segs:
+            q_start = [float(v) for v in segs[0]["q_from"]]
+            segs, guard = self._apply_shelf_guard(m, segs, q_start, [0.0] * 6, "回零")
         if preview and q_home is not None:
             self._home_preview = {"q": q_home, "t": time.time()}
         self.pending = segs
@@ -2308,8 +2635,12 @@ class Executor:
         self.preview["offline"] = not self.use_actual()
         if preview:
             # 回零可能是“抬高 → 回零位”两段；把完整分段一并给网页显示
-            return {"ok": True, "preview": self.preview,
-                    "segments": brief_segments(segs), "started": False}
+            out = {"ok": True, "preview": self.preview,
+                   "segments": brief_segments(segs), "started": False}
+            if guard:
+                out["shelf_guard"] = guard
+                self.preview["shelf_guard"] = guard
+            return out
         return self._start_exec(segs, False, "回零", motion=self.motion)
 
     def move_joints(self, q, preview: bool = False, descend: bool = False) -> dict:
@@ -2327,13 +2658,32 @@ class Executor:
             self._mark_operation("move_joints")
             self._on_shelf = False
         segs = m.plan_joint_move(q, descend=descend, label="move_joints")
+        guard = None
+        if segs:
+            q_start = [float(v) for v in segs[0]["q_from"]]
+            segs, guard = self._apply_shelf_guard(m, segs, q_start,
+                                                 [float(v) for v in q], "move_joints")
         self.pending = segs
         self.preview = preview_payload(segs[-1], self.robot, self.fence,
                                        self.tcp_preset, self.yaw_deg)
         self.preview["offline"] = not self.use_actual()
+        if guard:
+            self.preview["shelf_guard"] = guard
         if preview:
-            return {"ok": True, "preview": self.preview, "started": False}
+            out = {"ok": True, "preview": self.preview, "started": False}
+            if guard:
+                out["shelf_guard"] = guard
+            return out
         return self._start_exec(segs, False, "move_joints", motion=self.motion)
+
+    def jog_joint(self, joint: str, delta: float, preview: bool = False) -> dict:
+        """39.3 第 3 条：网页点动和 G1 脚本走同一个接口、同样的参数。
+
+        实现就是 `jog(joint, delta, preview)`（单关节、默认预演/直接执行按网页的
+        exec_mode 走同一套），只是名字明确一点，脚本可以照着调；
+        网页上的点动按钮本来就打到 /api/jog → 同一个函数。
+        """
+        return self.jog(joint, delta, preview=preview)
 
     def move_tcp(self, target, axis=(0, 0, -1), yaw=None, preview: bool = False,
                  descend: bool = False, preset: str | None = None,
@@ -2358,6 +2708,12 @@ class Executor:
                                preset=preset, descend=descend,
                                label="move_tcp", free_yaw=free_yaw,
                                fast=preview)
+        guard = None
+        if segs:
+            q_start = [float(v) for v in segs[0]["q_from"]]
+            segs, guard = self._apply_shelf_guard(
+                m, segs, q_start, [float(v) for v in segs[-1]["q_target"]],
+                "move_tcp")
         self.pending = segs
         self.preview = preview_payload(segs[-1], self.robot, self.fence,
                                        self.tcp_preset, self.yaw_deg)
@@ -2365,8 +2721,13 @@ class Executor:
         self.preview["source"] = "tcp"
         self.preview["free_yaw"] = bool(free_yaw)
         self.preview["offline"] = not self.use_actual()
+        if guard:
+            self.preview["shelf_guard"] = guard
         if preview:
-            return {"ok": True, "preview": self.preview, "started": False}
+            out = {"ok": True, "preview": self.preview, "started": False}
+            if guard:
+                out["shelf_guard"] = guard
+            return out
         return self._start_exec(segs, False, "move_tcp", motion=self.motion)
 
     def move_through(self, waypoints, descend_flags=None, labels=None,
@@ -2383,12 +2744,23 @@ class Executor:
         if m.status.get("busy"):
             raise MotionError("正在运动")
         segs = m.plan_through(waypoints, descend_flags, labels)
+        guard = None
+        if segs:
+            q_start = [float(v) for v in segs[0]["q_from"]]
+            segs, guard = self._apply_shelf_guard(
+                m, segs, q_start, [float(v) for v in segs[-1]["q_target"]],
+                "move_through")
         self.pending = segs
         self.preview = preview_payload(segs[-1], self.robot, self.fence,
                                        self.tcp_preset, self.yaw_deg)
         self.preview["offline"] = not self.use_actual()
+        if guard:
+            self.preview["shelf_guard"] = guard
         if preview:
-            return {"ok": True, "preview": self.preview, "started": False}
+            out = {"ok": True, "preview": self.preview, "started": False}
+            if guard:
+                out["shelf_guard"] = guard
+            return out
         return self._start_exec(segs, False, "move_through", motion=self.motion)
 
     # ---------------- 18.3 停机 / 从停机启动 ----------------
@@ -2539,7 +2911,14 @@ class Executor:
         if not pk.get("version"):
             pk["version"] = "2026-11-12.1"
         if not getattr(self.bus, "is_mock", False):
+            old_park = cfgmod.load_park()
             cfgmod.save_park(pk)
+            for key in ("poses.park", "park_taught", "park_taught_at", "park_side"):
+                old_v = old_park.get("poses", {}).get("park") if key == "poses.park" \
+                    else old_park.get(key)
+                new_v = pk.get("poses", {}).get("park") if key == "poses.park" \
+                    else pk.get(key)
+                self._log_cfg_write("park.json", key, old_v, new_v, "教停机位置")
         self.park_cfg = pk
         self.msg = ("停机位置已记录（教的点：J1 决定左右侧、J4–J6 决定腕姿；下降高度按公式）："
                     + " ".join(f"{n}{v:+.1f}" for n, v in zip(self.robot.joint_names, q)))
@@ -2791,9 +3170,13 @@ class Executor:
                             if getattr(self.bus, "is_mock", False):
                                 raise RuntimeError("mock：不写真实 config/park.json")
                             pk2 = json.loads(json.dumps(self.park_cfg))
+                            old_cz = (self.park_cfg or {}).get("contact_j4_z")
                             pk2["contact_j4_z"] = round(float(z), 2)
                             pk2["contact_j4_z_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
                             cfgmod.save_park(pk2)
+                            self._log_cfg_write("park.json", "contact_j4_z",
+                                                old_cz, pk2["contact_j4_z"],
+                                                "接触高度记录")
                             self.park_cfg = pk2
                         except Exception as exc:  # noqa: BLE001
                             self.msg = f"接触高度记录失败（不影响停机）：{exc}"
@@ -2926,7 +3309,7 @@ class Executor:
         thread.start()
 
     def unpark(self, preview: bool = False, confirmed: bool = False) -> dict:
-        """从停机启动：J2/J3 同步抬回预停机点（离开搁架）。"""
+        """39.1：离开搁架（J2 单独抬到 30° → J3 和腕到收拢点）。"""
         if not preview:
             self._mark_operation("unpark")
             self._on_shelf = False
@@ -2943,16 +3326,19 @@ class Executor:
             raise MotionError(
                 f"当前姿态和 parked_q 差 {chk.get('max_diff_deg')}°（>2°），"
                 "停机后可能有人动过臂；请先确认再点“确认抬回”")
+        # 39.1 第 1 条：J2 单独抬到 30° → J3 和腕到收拢点；停在收拢点
         segs = m.plan_unpark(q0, self.park_config())
         self.pending = segs
         self.preview = preview_payload(segs[-1], self.robot, self.fence,
                                        self.tcp_preset, self.yaw_deg)
         self.preview["offline"] = not self.use_actual()
+        self.preview["segments"] = brief_segments(segs)
         if preview:
-            return {"ok": True, "preview": self.preview, "started": False}
-        self._start_exec(segs, False, "抬回预停机点", motion=self.motion)
+            return {"ok": True, "preview": self.preview,
+                    "segments": brief_segments(segs), "started": False}
+        self._start_exec(segs, False, "离开搁架", motion=self.motion)
         return {"ok": True, "started": True,
-                "msg": "抬回预停机点；离开搁架后可以把搁架拿走"}
+                "msg": "已离开搁架：J2 先单独抬到 30°，再收到收拢点；搁架留在原处"}
 
     def set_speed_scale(self, scale: float) -> dict:
         """21.4.4：全局速度倍率（0.05…1.0）；只影响之后的规划。"""
@@ -4032,6 +4418,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, r)
             if p == "/api/release":
                 return self._json(200, EXEC.release(str(body.get("token") or "")))
+            if p == "/api/hb_pause":
+                on = bool(body.get("on", True))
+                r = EXEC.hb_pause_begin() if on else EXEC.hb_pause_end()
+                return self._json(200, {"ok": True, **r})
             if p == "/api/stop":
                 # 停是安全动作：不要求控制权，任何客户端都能停
                 return self._json(200, EXEC.stop_all(

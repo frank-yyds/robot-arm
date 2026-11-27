@@ -1,4 +1,4 @@
 {
-  "version": "2026-11-23.1",
-  "note": "27.3/30.3 真机准备：/api/test/write_profile|write_targets|skip_resend|read_profiles|cvp_crosscheck|poll_hold；trace 加 0x94(cvp) 子集采样（>=100Hz）；抓包脚本 -U/固定环形文件名/sudo 缓存；修 try_takeover/_enable_with_retry 的 @staticmethod；真机会话后 contact_j4_z=160.0 记进 park.json"
+ "version": "2026-11-27.1",
+ "note": "第三十九节：离开搁架改成 J2 先单独抬到 30° 再到收拢点；臂在搁架上方时带 J1 的动作先插这一段（预演可见）；配置外部改动提示、记录已停报警、搁架上方提示；网页命令往返期间暂停心跳判定（/api/hb_pause）"
 }

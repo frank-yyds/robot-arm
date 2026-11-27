@@ -95,6 +95,15 @@ class Session:
         self.incidents_dir = self.dir / "incidents"
         self._lock = threading.Lock()
         self._q: queue.Queue = queue.Queue(maxsize=20000)
+        # 39.4 第 4 条：记录线程自己出错/停了要能被看见
+        self.write_error: str = ""
+        self.write_error_at: str = ""
+        self.events_stalled: bool = False
+        self.state_stalled: bool = False
+        self._writer_started: float = 0.0
+        self._writer_exited: bool = False
+        self._last_event_wall: float = 0.0
+        self._last_state_wall: float = 0.0
         self._stop = threading.Event()
         self._drop = 0
         self._round = 0
@@ -145,6 +154,10 @@ class Session:
                 "python": platform.python_version(),
                 "config_version": config_version,
                 "config_shas": config.config_versions(),
+                # 39.2 第 3 条：config/ 下每个文件的 sha（会话开始时）
+                "config_dir": config.config_dir_shas(),
+                # park.json 的 poses 原样抄一份，以后查“谁改过”不用翻历史文件
+                "park_poses": (config.load_park() or {}).get("poses"),
                 "web_version": web_version,
                 "iface": iface,
                 "git": _git_info(config.ROOT),
@@ -209,6 +222,7 @@ class Session:
                "wall": _iso(), "kind": kind, "joint": joint, "text": text}
         rec.update({k: v for k, v in fields.items() if v is not None})
         line = json.dumps(rec, ensure_ascii=False, default=str)
+        self._last_event_wall = time.time()
         self._ring_event.append(line)
         self._push(("event", line))
         if self._incident_post is not None:
@@ -242,6 +256,8 @@ class Session:
         if flow or phase:
             self.event("state_mark", f"{flow}.{step}".strip("."),
                        phase=phase, step=step, flow=flow)
+        if lines:
+            self._last_state_wall = time.time()
         for ln in lines:
             self._ring_state.append(ln)
             self._push(("state", ln))
@@ -251,6 +267,31 @@ class Session:
                 (time.monotonic() - self._incident_post["t0"]) >= INCIDENT_POST_S:
             self._finalize_incident()
 
+    def health(self) -> dict:
+        """39.4 第 4 条：记录是不是还在写。执行器每次刷新状态时看它。"""
+        now = time.time()
+        problems = []
+        if self.write_error:
+            problems.append(self.write_error)
+        if self._writer_exited and not self._stop.is_set():
+            problems.append("记录线程已经退出")
+        th = getattr(self, "_thread", None)
+        if th is not None and not th.is_alive() and not self._stop.is_set():
+            problems.append("记录线程不在了")
+        ev_age = (now - self._last_event_wall) if self._last_event_wall else None
+        if ev_age is not None and ev_age > 120.0:
+            problems.append(f"事件 {ev_age:.0f} s 没写新的")
+        return {"ok": not problems, "stalled": bool(problems),
+                "problems": problems,
+                "events_stalled": bool(self.events_stalled),
+                "state_stalled": bool(self.state_stalled),
+                "write_error": self.write_error,
+                "write_error_at": self.write_error_at,
+                "queue": self._q.qsize(), "dropped": getattr(self, "_drop", 0),
+                "last_event_age_s": None if ev_age is None else round(ev_age, 1),
+                "last_state_age_s": (None if not self._last_state_wall else
+                                     round(now - self._last_state_wall, 1))}
+
     def _push(self, item):
         try:
             self._q.put_nowait(item)
@@ -258,24 +299,40 @@ class Session:
             self._drop += 1
 
     def _writer(self):
-        while not self._stop.is_set() or not self._q.empty():
-            try:
-                kind, line = self._q.get(timeout=0.2)
-            except queue.Empty:
-                continue
-            try:
-                if getattr(self, "_fh_closed", False):
+        """写记录的线程。39.4 第 4 条：出异常或线程自己退出都要留痕，网页要能提示“记录已停”。"""
+        self._writer_started = time.time()
+        try:
+            while not self._stop.is_set() or not self._q.empty():
+                try:
+                    kind, line = self._q.get(timeout=0.2)
+                except queue.Empty:
                     continue
-                if kind == "state":
-                    self._state_fh.write(line + "\n")
-                    if self._q.qsize() < 8:
-                        self._state_fh.flush()
-                else:
-                    self._events_fh.write(line + "\n")
-                    if self._q.qsize() < 8:
-                        self._events_fh.flush()
-            except Exception:  # noqa: BLE001
-                pass
+                try:
+                    if getattr(self, "_fh_closed", False):
+                        continue
+                    if kind == "state":
+                        self._state_fh.write(line + "\n")
+                        if self._q.qsize() < 8:
+                            self._state_fh.flush()
+                    else:
+                        self._events_fh.write(line + "\n")
+                        if self._q.qsize() < 8:
+                            self._events_fh.flush()
+                except Exception as exc:  # noqa: BLE001
+                    self.write_error = f"写记录失败：{exc}"
+                    self.write_error_at = _iso()
+                    if "events" in str(exc) or kind != "state":
+                        self.events_stalled = True
+                    else:
+                        self.state_stalled = True
+        except BaseException as exc:  # noqa: BLE001
+            self.write_error = f"记录线程退出：{exc}"
+            self.write_error_at = _iso()
+            self.events_stalled = True
+            self.state_stalled = True
+            raise
+        finally:
+            self._writer_exited = True
 
     # ---------------- 29.2 事故快照 ----------------
     def incident(self, reason: str, phase: str = "", step: str = "",
@@ -454,26 +511,47 @@ class Session:
         return res
 
     def close(self):
+        """收尾。39.4：结尾要把没写进去的队列刷完（以前写线程 join 2 s 不齐就直接关文件，
+        22:55 那场 events 在 23:15:48 断掉、meta 里也没有 ended，就是这种半截收尾）。"""
         try:
             if self._incident_post is not None:
                 self._finalize_incident()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            self.write_error = f"收尾存快照失败：{exc}"
         self._stop.set()
+        th = getattr(self, "_thread", None)
         try:
-            self._thread.join(timeout=2.0)
+            if th is not None:
+                th.join(timeout=5.0)
         except Exception:  # noqa: BLE001
             pass
+        # 队列里还剩的行：同步补写，写得进去就别丢
+        left = 0
+        while True:
+            try:
+                kind, line = self._q.get_nowait()
+            except queue.Empty:
+                break
+            left += 1
+            try:
+                fh = self._state_fh if kind == "state" else self._events_fh
+                fh.write(line + "\n")
+            except Exception as exc:  # noqa: BLE001
+                self.write_error = f"收尾补写失败：{exc}"
+                break
         self._fh_closed = True
         for fh in (self._state_fh, self._events_fh):
             try:
                 fh.flush()
                 fh.close()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                self.write_error = self.write_error or f"关记录文件失败：{exc}"
         with self._lock:
             self.meta["ended"] = _iso()
             self.meta["dropped_lines"] = self._drop
+            self.meta["drained_on_close"] = left
+            if self.write_error:
+                self.meta["close_error"] = self.write_error
             self._write_meta()
 
 

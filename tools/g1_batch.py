@@ -161,9 +161,13 @@ class Batcher:
 
     # ---- 控制权 ----
     def acquire(self) -> dict:
-        """HTTP 模式下先拿控制权（真机由用户事先关掉网页里的执行器/或直接让本脚本控制）。
+        """拿控制权（39.3 第 1 条：网页**不用**关，它会自动变成“只看”）。
 
-        网页也会占控制权：先把网页标签关掉，或者等它 30 s 没心跳（control_stale）。
+        - 网页已经持有控制权时，这里不去抢：打一条提示，等网页标签关掉
+          （或者用户点“只查看”）以后脚本再 acquire；
+        - token 存在 `runs/.g1_token.json`，断线重连复用同一个 client_id + token
+          （执行器约定：同一个 client_id 再 acquire 必须带原 token）；
+        - 连接时不再 acquire（等要动臂的时候才拿），这样网页没关也不影响只读准备。
         """
         if self.e is not None:
             return {"ok": True, "token": ""}
@@ -172,11 +176,46 @@ class Batcher:
         s = self.state()
         version = str(s.get("config_version") or "")
         self.config_version = version
-        j = self._post("/api/acquire", {"client_id": self.client_id,
-                                        "config_version": version, "token": ""})
-        self.token = str(j.get("token") or "")
-        self._hb_at = now_s()
-        return j
+        # 上次的 token（执行器重启过就作废，acquire 会报错 → 清掉重来）
+        old = self._load_token()
+        for tok in ([old] if old else []) + [""]:
+            try:
+                j = self._post("/api/acquire", {"client_id": self.client_id,
+                                                "config_version": version,
+                                                "token": tok})
+            except RuntimeError as exc:
+                if "控制权在" in str(exc) or "被占用" in str(exc):
+                    raise RuntimeError(
+                        "控制权在别人手里（通常是还开着的网页）：先把网页标签关掉，"
+                        "等 30 s，或者让用户在网页上点“只查看”再重试") from None
+                if tok:
+                    self._save_token("")
+                    continue
+                raise
+            self.token = str(j.get("token") or "")
+            self._save_token(self.token)
+            self._hb_at = now_s()
+            return j
+        return {"ok": False}
+
+    def _token_path(self) -> Path:
+        return ROOT / "runs" / ".g1_token.json"
+
+    def _load_token(self) -> str:
+        try:
+            d = json.loads(self._token_path().read_text(encoding="utf-8"))
+            return str(d.get("token") or "") if d.get("client_id") == self.client_id else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _save_token(self, tok: str) -> None:
+        try:
+            self._token_path().parent.mkdir(parents=True, exist_ok=True)
+            self._token_path().write_text(
+                json.dumps({"client_id": self.client_id, "token": tok}),
+                encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
 
     def heartbeat(self) -> None:
         """每隔 10 s 续一次；执行器心跳超时（0.5 s）会当场原地保持，这一段就算中止。"""
@@ -191,7 +230,19 @@ class Batcher:
                 data=json.dumps({"token": self.token}).encode("utf-8"),
                 headers={"Content-Type": "application/json"}), timeout=5.0).read()
         except Exception:  # noqa: BLE001
-            pass
+            # 丢掉旧 token，每拍再试着 acquire 一次（执行器重启/控制权被释放）
+            old, self.token = self.token, ""
+            self._save_token("")
+            try:
+                s = self._state_once()
+                self.config_version = str(s.get("config_version") or self.config_version)
+                jwt = self._post("/api/acquire", {"client_id": self.client_id,
+                                                  "config_version": self.config_version,
+                                                  "token": old})
+                self.token = str(jwt.get("token") or "")
+                self._save_token(self.token)
+            except Exception:  # noqa: BLE001
+                self.token = ""
 
     # ---- 状态 ----
     def q_actual(self) -> list[float] | None:
@@ -338,10 +389,27 @@ class Batcher:
                 time.sleep(0.5)
         raise last  # type: ignore[misc]
 
+    def jog(self, joint: str, delta: float) -> None:
+        """39.3 第 3 条：点动和网页点动走同一个接口、同样的参数（/api/jog → jog()）。
+
+        网页上的点动按钮就是这个接口；“直接执行”模式下它立即动臂。
+        """
+        if self.e is not None:
+            self.e.jog_joint(joint, float(delta), preview=False)
+        else:
+            self._post("/api/jog", {"joint": joint, "delta": float(delta),
+                                    "preview": False})
+
     def stop(self, source: str = "agent") -> dict:
         if self.e is not None:
             return self.e.stop_all("用户按停", source=source)
         return self._post("/api/stop", {"source": source})
+
+    def unpark(self) -> dict:
+        """39.1：离开搁架（J2 单独抬到 30° → J3 和腕到收拢点）。"""
+        if self.e is not None:
+            return self.e.unpark(preview=False, confirmed=True)
+        return self._post("/api/park/unpark", {"preview": False, "confirmed": True})
 
     def recover(self) -> dict:
         if self.e is not None:
@@ -673,16 +741,55 @@ class G1Runner:
 
     # ---- 批次 0：摆位到零位 ----
     def go_zero(self):
+        """第 0 批：从搁架启动后的第一次摆位。
+
+        39.1：臂还在搁架上方时先走“离开搁架”（J2 单独抬到 30° → J3 和腕到收拢点，
+        执行器 unpark 一个动作），然后才摆位到零位；这样不会让 J1 带着管子在
+        V 槽里横着扫。臂已经在收拢点/零位时就不用 unpark。
+        """
         self.begin_batch("0 摆位到零位")
         q = self.b.q_actual()
         if q is None:
             raise StopByRule("读数异常", "摆位", "读不到位置")
+        on_shelf = bool((self.b.state().get("shelf_guard") or {}).get("over"))
         if max(abs(v) for v in q) <= ZERO_TOL_DEG:
             self.notes.append("摆位：六颗已经在零位（±0.5°），不用动")
         else:
+            if on_shelf:
+                self.seg_no += 1
+                t0 = time.time()
+                try:
+                    self.b.unpark()
+                except Exception as exc:  # noqa: BLE001
+                    raise StopByRule("离开搁架被拒", "第0批", str(exc)) from None
+                if not self.wait_until_idle(180.0, where="第0批 离开搁架"):
+                    raise StopByRule("执行器中止（原地保持）", "第0批 离开搁架",
+                                     self.b.phase_reason())
+                self.notes.append("摆位：臂还在搁架上方 → 先走“离开搁架”"
+                                  "（J2 单独抬到 30° → 收拢点）")
+                self.legs.append(LegResult(
+                    "0 摆位到零位", self.seg_no, "全部", q,
+                    [float(v) for v in (self.b.q_actual() or q)], 0.0,
+                    time.time() - t0, {}, end_q=self.b.q_actual(),
+                    notes="离开搁架（unpark，39.1）"))
+                q = self.b.q_actual() or q
             self.notes.append(f"摆位：{fmt_q(q)} → 零位（一次 move_joints）")
             self.do_seg("0 摆位到零位", "全部", ZERO, "摆位")
         self.end_batch()
+
+    def wait_until_idle(self, timeout: float, where: str = "") -> bool:
+        """等一段动作落定；中止/错误返回 False。"""
+        t0 = now_s()
+        while now_s() - t0 < timeout:
+            ph = self.b.phase()
+            if not self.b.busy():
+                return ph not in ("aborted", "error")
+            if ph in ("aborted", "error"):
+                return False
+            if where:
+                self.check_alarms(where)
+            time.sleep(0.05)
+        return False
 
     # ---- 第 1 批：单关节 ----
     def batch1(self):
@@ -811,6 +918,60 @@ class G1Runner:
                 raise StopByRule("恢复失败", where, str(exc)) from None
         self.do_seg("3 往返", "J1/J2/J3/J4", tuck_q, where + "（恢复后走完）")
 
+    def jog_seg(self, joint: str, delta: float, where: str, q_expect) -> None:
+        """第 4 批的一段：走网页点动同一个接口（/api/jog），记一行。"""
+        self.seg_no += 1
+        q_from = self.b.q_actual()
+        if q_from is None:
+            raise StopByRule("读数异常", where, "读不到完整六关节位置")
+        t_seg = time.time()
+        try:
+            self.b.start_trace(hz=200, seconds=20.0)
+            try:
+                self.b.poll_hold(True)
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception:  # noqa: BLE001
+            pass
+        t_exec = now_s()
+        try:
+            self.b.jog(joint, delta)
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self.b.stop_trace()
+            except Exception:  # noqa: BLE001
+                pass
+            raise StopByRule("执行器拒绝/中止", where, str(exc)) from None
+        state = "idle"
+        while True:
+            ph = self.b.phase()
+            if not self.b.busy():
+                break
+            if ph in ("aborted", "error"):
+                state = ph
+                break
+            time.sleep(0.05)
+        dur = now_s() - t_exec
+        time.sleep(SETTLE_S)
+        try:
+            self.b.stop_trace()
+        except Exception:  # noqa: BLE001
+            pass
+        q_end = self.b.q_actual() or list(q_expect)
+        leg = LegResult("4 点动", self.seg_no, joint, q_from,
+                        [float(v) for v in q_expect], 0.0, dur,
+                        collect_errs(self.b, q_from, list(q_expect), q_end),
+                        abort="" if state == "idle" else state,
+                        end_q=q_end, notes="网页点动接口 /api/jog")
+        self.legs.append(leg)
+        if state != "idle":
+            raise StopByRule("执行器中止（原地保持）", where,
+                             f"{state}：{self.b.phase_reason()}")
+        self.check_alarms(where + " 段后")
+        gap = SEG_GAP_S - (time.time() - t_seg)
+        if gap > 0:
+            time.sleep(gap)
+
     def _trace_start(self, seconds: float = 45.0) -> bool:
         """按停那一趟先单独起一段 trace（≤60 s），保证按停那一刻有记录。"""
         try:
@@ -848,7 +1009,10 @@ class G1Runner:
             for d in (+5.0, -5.0):
                 q = list(q0)
                 q[i] += d
-                self.do_seg("4 点动", f"J{i+1}", q, f"第4批 J{i+1}{d:+.0f}°")
+                if self.args.jog_api:
+                    self.jog_seg(f"J{i+1}", d, f"第4批 J{i+1}{d:+.0f}°", q)
+                else:
+                    self.do_seg("4 点动", f"J{i+1}", q, f"第4批 J{i+1}{d:+.0f}°")
         print("\n>>> 第 4 批点动走完：请用户看表现是否和以前一样（24 节 B3 第 4 条）")
         self.end_batch()
 
@@ -1013,6 +1177,10 @@ def main(argv=None) -> int:
     ap.add_argument("--runs-dir", default="")
     ap.add_argument("--scale", default="", help="mock 用：速度倍率，默认 0.5")
     ap.add_argument("--out", default="")
+    ap.add_argument("--jog-api", dest="jog_api", action="store_true", default=True,
+                    help="第 4 批点动走和网页同一个接口 /api/jog（默认）")
+    ap.add_argument("--jog-manual", dest="jog_api", action="store_false",
+                    help="第 4 批改成用户手点：脚本跳过，等用户点完再收尾")
     ap.add_argument("--press-at", default="0.5",
                     help="mock 用：按停触发在 J1 走完多少比例（默认 0.5）")
     ap.add_argument("--press-sim", action="store_true",

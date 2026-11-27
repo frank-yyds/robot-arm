@@ -73,6 +73,24 @@ def save_park(data: dict) -> None:
     os.replace(tmp, path)
 
 
+def config_dir_shas() -> dict:
+    """39.2 第 3 条：config/ 下每个文件的 sha256（前 12 位），文件名做键。
+
+    每次会话开始写进 meta.json；会话中途变了、又不是执行器自己写的，就记一条事件。
+    """
+    out: dict[str, str] = {}
+    try:
+        for f in sorted(Path(CONFIG_DIR).glob("*")):
+            if f.is_file() and not f.name.endswith((".tmp",)):
+                try:
+                    out[f.name] = _sha(f)
+                except Exception:  # noqa: BLE001
+                    out[f.name] = "?"
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()[:12]
 

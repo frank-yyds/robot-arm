@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 import datetime as _dt
+import time
 import threading
 from pathlib import Path
 
@@ -53,6 +54,8 @@ class Recorder:
         self._w.writerow(HEADER)
         self._t0 = _dt.datetime.now()
         self._closed = False
+        self.write_error: str = ""
+        self.write_error_at: str = ""
         # 第二十九节：同一份记录同时写进会话目录（三层记录）
         self.session = session
         if note:
@@ -76,6 +79,11 @@ class Recorder:
             except (ValueError, OSError):
                 # 已经 close()（比如 disconnect 时别的线程还在写）：静默丢掉
                 self._closed = True
+            except Exception as exc:  # noqa: BLE001
+                # 39.4 第 4 条：以前写失败一律吞掉，网页看不出来“记录已停”。
+                # 现在记下原因，执行器下一次刷新状态时显示“记录已停”。
+                self.write_error = f"写记录失败：{exc}"
+                self.write_error_at = time.strftime("%Y-%m-%dT%H:%M:%S")
 
     def note(self, text: str):
         self._row("note", note=text)
@@ -170,14 +178,24 @@ class Recorder:
             self._fh.flush()
 
     def close(self):
+        """收尾。39.4 查因：22:55 那场 events 在 23:15:48 以后一条没写、会话也没写 ended，
+        而 `_closed` 已经置真——说明 close 走了、session 的 writer 却没正常收尾。
+        这里把“关会话”放在后面单独重试，失败不再吞掉，记进 write_error（网页会报“记录已停”）。"""
         with self._lock:
             self._closed = True
-        if self.session:
-            try:
-                self.session.close()
-            except Exception:  # noqa: BLE001
-                pass
         try:
             self._fh.close()
         except Exception:  # noqa: BLE001
             pass
+        if not self.session:
+            return
+        last = None
+        for _ in range(3):
+            try:
+                self.session.close()
+                return
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                time.sleep(0.2)
+        self.write_error = f"关会话失败：{last}"
+        self.write_error_at = _dt.datetime.now().isoformat(timespec="seconds")

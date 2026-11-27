@@ -191,7 +191,7 @@
           <label class="check"><input type="checkbox" id="pk-shelf"><span>搁架已放好、垫片调好</span></label>
         </div>
         <div class="row two">
-          <button id="btn-unpark" class="btn" disabled>抬回预停机点</button>
+          <button id="btn-unpark" class="btn" disabled>离开搁架（J2 先抬到 30°）</button>
           <button id="btn-recover" class="btn" disabled>恢复（中止保持后）</button>
         </div>
         <div class="row">
@@ -298,6 +298,9 @@
         <div id="torque-info" class="kv"><span class="muted">—</span></div>
         <div id="park-info" class="kv" style="margin-top:4px"></div>
         <div id="park-block" class="hint" style="display:none;color:#ff8a8a;margin-top:4px"></div>
+        <div id="recorder-block" class="hint" style="display:none;color:#ff4d4d;margin-top:4px;font-weight:600"></div>
+        <div id="cfg-notice" class="hint" style="display:none;color:#ffd166;margin-top:4px"></div>
+        <div id="shelf-guard-note" class="hint" style="display:none;color:#8ecbff;margin-top:4px"></div>
         <button id="btn-park-ack" class="btn danger" style="width:100%;display:none;margin-top:4px">已确认（看过实物，解除运动拦截）</button>
       </section>
 

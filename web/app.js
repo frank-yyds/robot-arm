@@ -3,7 +3,7 @@ import { OrbitControls } from './vendor/OrbitControls.js';
 import { TransformControls } from './vendor/TransformControls.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
-const WEB_VERSION = '2026-11-23.1';
+const WEB_VERSION = '2026-11-27.1';
 const webverEl = document.getElementById('pill-webver');
 if (webverEl) webverEl.textContent = `网页 v${WEB_VERSION}`;
 
@@ -561,15 +561,33 @@ async function getJSON(url) {
   return j;
 }
 
+// 39.3 第 1 条：命令（可能等几秒的那种）往返期间，执行器暂停“控制方心跳断了”的判定，
+// 否则网页自己发一个等 5 s 的 POST 就会被当成心跳断、原地保持。
+// 只对会动臂/要等的命令打暂停；心跳和状态轮询不打。
+const HB_PAUSE_SKIP = new Set(['/api/heartbeat', '/api/acquire', '/api/release',
+  '/api/stop', '/api/hb_pause', '/api/touch', '/api/mark']);
+function hbPause(path, on) {
+  const body = JSON.stringify({ on: !!on });
+  // keepalive：即使页面正在忙也要发出去；失败就算了，不阻塞主命令
+  fetch('/api/hb_pause', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true })
+    .catch(() => {});
+}
+
 async function postRaw(url, body) {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body || {}),
-  });
-  const j = await res.json().catch(() => ({}));
-  if (!res.ok || j.ok === false) throw new Error(j.error || `HTTP ${res.status}`);
-  return j;
+  const paused = !HB_PAUSE_SKIP.has(url);
+  if (paused) hbPause(url, true);
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok || j.ok === false) throw new Error(j.error || `HTTP ${res.status}`);
+    return j;
+  } finally {
+    if (paused) hbPause(url, false);
+  }
 }
 
 async function apiPost(url, body = {}) {
@@ -951,6 +969,9 @@ function updateUI(s) {
   $('btn-unpark').disabled = !s.connected || !owner || busy || dragActive || unsafe || stale;
   $('btn-support-park').disabled = !s.connected || !owner || busy || dragActive || unsafe || stale;
   updateLatchBanner(s);
+  updateRecorderBanner(s);
+  updateCfgNotice(s);
+  updateShelfGuardNote(s);
   // 27.2 第 4 条：停机中途停在搁架上方时，就地失能落到搁架上
   const dropBtn = $('btn-park-drop');
   if (dropBtn) {
@@ -1145,6 +1166,45 @@ function beepHoldFailure() {
     o.stop(ctx.currentTime + 0.45);
     setTimeout(() => ctx.close && ctx.close(), 700);
   } catch (e) { /* 浏览器不给声音就算了 */ }
+}
+
+// 39.4 第 4 条：记录停了要报警（事件/状态写不进去、线程退出、事件 120 s 没新的）
+function updateRecorderBanner(s) {
+  const el = document.getElementById('recorder-block');
+  if (!el) return;
+  const h = s.recorder_health || null;
+  if (!h || !h.stalled) { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  el.textContent = '记录已停：' + ((h.problems || []).join('；') || '记录线程没有在写')
+    + '——这一场的记录可能不全，先按停、把现象记下来。';
+}
+
+// 39.2 第 3 条：配置被外部改动，提示一次（直到页面刷新或执行器重新连接）
+function updateCfgNotice(s) {
+  const el = document.getElementById('cfg-notice');
+  if (!el) return;
+  const n = s.cfg_external_notice || null;
+  if (!n || !n.text) { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  el.textContent = n.text + `（${n.wall || ''}）`;
+}
+
+// 39.1 第 2 条：臂在搁架上方时，带 J1 的动作会先插“J2 单独抬到 30°”
+function updateShelfGuardNote(s) {
+  const el = document.getElementById('shelf-guard-note');
+  if (!el) return;
+  const g = s.shelf_guard || null;
+  const pre = s.preview && s.preview.shelf_guard;
+  if (g && g.over) {
+    el.style.display = 'block';
+    el.textContent = `臂在搁架上方（${(g.hit || []).join('、')}，q2=${g.q2}°）：`
+      + '接下来任何要动 J1 的动作，都会先在前面插一段“J2 单独抬到 30°”。';
+  } else if (pre && pre.inserted) {
+    el.style.display = 'block';
+    el.textContent = '这条预演先插了一段“J2 单独抬到 30°（臂在搁架上方）”，这一段走完才动 J1。';
+  } else {
+    el.style.display = 'none';
+  }
 }
 
 function updateLatchBanner(s) {
@@ -1540,10 +1600,11 @@ $('btn-park').addEventListener('click', async () => {
 });
 
 $('btn-unpark').addEventListener('click', async () => {
-  if (!confirm('把 J2/J3 同步抬回预停机点、离开搁架？\n确认搁架在下面、人可以扶住。')) return;
+  if (!confirm('离开搁架：先只把 J2 抬到 30°（J1、J3、腕都不动），再收 J3 和腕到收拢点。\n'
+    + '搁架留在原处；确认人可以扶住。')) return;
   try {
     await apiPost('/api/park/unpark', { preview: false });
-    log('抬回预停机点已开始（离开搁架后可以把搁架拿走）', 'w');
+    log('离开搁架已开始：J2 先单独抬到 30°，再到收拢点', 'w');
   } catch (e) { log('抬回失败：' + e.message, 'b'); }
 });
 

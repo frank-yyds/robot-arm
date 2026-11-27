@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 16.4a 回归全套（20 个自检程序）跑一遍，每个程序一行用时、退出码。
+# 16.4a 回归全套（21 个自检程序；39 节加了 task39_selfcheck.py）跑一遍，每个程序一行用时、退出码。
 # 用法：cd arm-control && tools/reg16_4a_run.sh [--timeout 900] [--only pat1,pat2]
 # 默认 timeout=900 s/程序；trend_guard_check 单独按 1800 s（笔记本上更慢）。
 set -u
@@ -21,7 +21,7 @@ PROGS=(
   a7_enable_check.py park_side_check.py hold_fail_check.py
   write_confirm_check.py read_path_check.py readback_tick_check.py
   cvp_check.py park_272_check.py lock_takeover_check.py rec29_check.py
-  trend_guard_check.py
+  trend_guard_check.py task39_selfcheck.py
 )
 TALL=0
 echo "16.4a runner start $(date +%Y-%m-%dT%H:%M:%S) timeout=${TIMEOUT}s log=$LOG"

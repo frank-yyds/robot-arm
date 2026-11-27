@@ -58,6 +58,17 @@ MAX_TARGET_STEP_DEG = 5.0
 # 同一 XY 抬到 150 超出可达范围时，先向底座方向收一点（最多 10%），
 # 再允许工具轴朝 -z 倾斜；最后才降低抬高高度。
 LIFT_Z_MM = 150.0
+# 39.1（2026-11-27）：离开搁架分两步。第一步只让 J2 单独抬到收拢点的 q2（30°），
+# J1、J3、腕都不动；第二步 J3 和腕到收拢点。搁架一直放在原处，臂在搁架上方的
+# 时候不许先动 J1（管子会横着扫过 V 槽槽壁）。
+UNPARK_J2_DEG = 30.0
+SHELF_GUARD_Q2_DEG = 30.0
+# 搁架上方的判法：跑架采样点（前臂管、J4 电机、腕）的水平投影落在搁架外形
+# （含余量）里就算“在搁架上方”。外形用 park.json 的 shelf 正投影：
+# 沿管方向半长 = max(base_x, top_x)/2，横向半宽 = max(base_y, top_y)/2。
+SHELF_GUARD_MARGIN_MM = 10.0
+# 39.2：预停机点的 J4 轴高度（18.3 第 3 步定值）
+PRE_PARK_Z_MM = 168.0
 LIFT_GOOD_JUMP_DEG = 45.0
 LIFT_MAX_JUMP_DEG = 75.0
 LIFT_SCALES = (1.0, 0.99, 0.98, 0.96, 0.94, 0.92, 0.90, 0.88, 0.85, 0.80)
@@ -645,11 +656,15 @@ class Motion:
         self.park_side = int(pk.get("park_side", getattr(self, "park_side", -1)))
         poses = dict(pk.get("poses") or {})
         q4, q5, q6 = self._park_wrist(pk, poses)
-        pre_pose = list(poses["pre"])
-        pre_pose[3] = q4
-        pre_pose[4] = q5
-        pre_pose[5] = q6
+        # 39.2 第 1 条：预停机点由执行器现算，不再读 poses.pre 里另存的那份：
+        #   (q1p, 按 z=168 算出的 q2, 90°−q2, q4p, q5p, q6p)
+        #   下降时的腕也取 q4p–q6p（descent_q4/j5/j6_deg 覆盖项仍然优先）。
+        q1p = float(poses["park"][0])
+        c = max(-1.0, min(1.0, (PRE_PARK_Z_MM - 120.5) / 203.5))
+        q2p = math.degrees(math.acos(c))
+        pre_pose = [q1p, q2p, 90.0 - q2p, q4, q5, q6]
         park_pose = list(poses["park"])
+        park_pose[0] = q1p
         park_pose[3] = q4
         park_pose[4] = q5
         park_pose[5] = q6
@@ -706,22 +721,149 @@ class Motion:
                 float(p[5]) if q6 is None else float(q6))
 
     def plan_unpark(self, q_from=None, park: dict | None = None) -> list[dict]:
-        """18.3 从停机启动：J2/J3 同步抬回预停机点（离开搁架）。"""
+        """39.1 第 1 条：离开搁架 = J2 单独抬到 30° → J3 和腕到收拢点。
+
+        第一步只动 J2：J1、J3、腕都不动，管子/腕在 V 槽横截面里没有横向位移，
+        只往上走（沿槽方向朝 J1 挪一点点）；J2 落后只会抬得慢，不会往下压。
+        第二步 J3 和腕一起到收拢点（q3=30、q4–q6=90/0/0）。走完停在收拢点，
+        不再停在预停机点（那里 J4 轴只比接触高度高 5–7 mm，管子还在 V 槽里）。
+        """
         q0 = self.read_q() if q_from is None else list(q_from)
         pk = park or self.default_park()
         self.park_side = int(pk.get("park_side", getattr(self, "park_side", -1)))
-        poses = dict(pk.get("poses") or {})
-        q4, q5, q6 = self._park_wrist(pk, poses)
-        pre = list(poses["pre"])
-        pre[3] = q4
-        pre[4] = q5
-        pre[5] = q6
-        # 27.2 第 1 条反序：先 J2 单独到预停机点的 q2（远端离开 V 槽），再 J3 单独到 q3
+        tuck = [float(v) for v in (pk.get("poses") or {}).get("tuck") or
+                [q0[0], 30.0, 30.0, 90.0, 0.0, 0.0]]
         mid = list(q0)
-        mid[1] = float(pre[1])
-        up_j2 = self._plan_move(list(q0), mid, "抬离搁架：先 J2 到预停机点")
-        up_j3 = self._plan_move(mid, pre, "抬离搁架：再 J3 到预停机点")
-        return up_j2 + up_j3
+        mid[1] = float(tuck[1]) if abs(float(tuck[1]) - UNPARK_J2_DEG) < 15.0 \
+            else UNPARK_J2_DEG
+        mid[2], mid[3], mid[4], mid[5] = q0[2], q0[3], q0[4], q0[5]
+        up_j2 = self._plan_move(list(q0), mid, "离开搁架：J2 单独抬到 30°")
+        up_tuck = self._plan_move(mid, tuck, "离开搁架：J3 和腕到收拢点")
+        return up_j2 + up_tuck
+
+    # ---------------- 39.1 第 2 条：搁架上方先抬 J2 ----------------
+    def shelf_guard_points(self, q_deg) -> list[dict]:
+        """跑架采样点（前臂铝管两端 + 中点、J4 电机两端、J5/J6 壳体、腕）。
+
+        返回 B 系下的点，带名字和半径；只有这些点参与“搁架上方”判断
+        （上臂很短，不会压在槽外；V 槽长 80 mm，盖子盖不住长上臂）。
+        """
+        frames = self.robot.fk_frames(q_deg)
+        picked = []
+        for b in self.fence.bodies:
+            if b.name in ("前臂铝管", "J4_NE30", "J5_NE30", "J6_NE30"):
+                picked.append(b)
+        pts = []
+        for b in picked:
+            T = frames[b.link]
+            for t in (0.0, 0.5, 1.0):
+                p = (T[:3, :3] @ (b.p0_local + (b.p1_local - b.p0_local) * t)
+                     + T[:3, 3])
+                pts.append({"name": b.name, "t": t,
+                            "xyz": [float(v) for v in p],
+                            "r": float(b.radius)})
+        pts.append({"name": "腕", "t": 0.0,
+                    "xyz": [float(v) for v in frames["link6"][:3, 3]],
+                    "r": 26.0})
+        return pts
+
+    @staticmethod
+    def shelf_footprint(park: dict | None) -> dict:
+        """搁架正投影外形（B 系，水平面）：中心、沿管半长、横向半宽、转角。
+
+        park.json 的 shelf 里：base_x / base_y / top_x / top_y（沿管 / 横向），
+        center 是搁架中心，rotate_deg 是绕 z 转的角度（−90° = 沿 −y 那条）。
+        """
+        sh = (park or {}).get("shelf") or {}
+        cx, cy = (sh.get("center") or [0.0, 0.0])[:2]
+        base_x = float(sh.get("base_x") or 100.0)     # 沿管方向
+        base_y = float(sh.get("base_y") or 122.0)     # 横向（含脚耳）
+        top_x = float(sh.get("top_x") or 80.0)
+        top_y = float(sh.get("top_y") or 44.0)
+        return {"cx": float(cx), "cy": float(cy),
+                "half_along": max(base_x, top_x) / 2.0 + SHELF_GUARD_MARGIN_MM,
+                "half_side": max(base_y, top_y) / 2.0 + SHELF_GUARD_MARGIN_MM,
+                "rotate_deg": float(sh.get("rotate_deg") or 0.0)}
+
+    @staticmethod
+    def _inside_footprint(p, fp: dict) -> bool:
+        th = math.radians(-fp["rotate_deg"])
+        dx, dy = p[0] - fp["cx"], p[1] - fp["cy"]
+        u = dx * math.cos(th) - dy * math.sin(th)
+        v = dx * math.sin(th) + dy * math.cos(th)
+        return abs(u) <= fp["half_along"] and abs(v) <= fp["half_side"]
+
+    def shelf_overhead(self, q_deg, park: dict | None = None) -> dict:
+        """臂在搁架上方吗（39.1 第 2 条）：q2 > 30° 且有一个采样点的水平投影
+        落在搁架外形里（含 10 mm 余量）就算。
+
+        返回 {"over": bool, "q2": float, "points": [...], "hit": [名字…]}，
+        让预演和网页能看出是哪几个点压在上面。
+        """
+        fp = self.shelf_footprint(park)
+        q2 = float(q_deg[1])
+        top = float(((park or {}).get("shelf") or {}).get("height") or 127.0)
+        z_max = top + 100.0     # 跑架上方的点要“压在”搁架上：z 低于 顶面+100
+        hits, rows = [], []
+        for p in self.shelf_guard_points(q_deg):
+            r = p["r"]
+            inside = (p["xyz"][2] <= z_max) and (
+                self._inside_footprint(p["xyz"], fp)
+                or self._inside_footprint(
+                    [p["xyz"][0] + r, p["xyz"][1], p["xyz"][2]], fp)
+                or self._inside_footprint(
+                    [p["xyz"][0] - r, p["xyz"][1], p["xyz"][2]], fp)
+                or self._inside_footprint(
+                    [p["xyz"][0], p["xyz"][1] + r, p["xyz"][2]], fp)
+                or self._inside_footprint(
+                    [p["xyz"][0], p["xyz"][1] - r, p["xyz"][2]], fp))
+            rows.append({"name": p["name"], "t": p["t"],
+                         "xyz": [round(v, 1) for v in p["xyz"]],
+                         "inside": bool(inside),
+                         "z": round(p["xyz"][2], 1)})
+            if inside:
+                hits.append(p["name"])
+        return {"over": bool(hits) and q2 > SHELF_GUARD_Q2_DEG,
+                "q2": round(q2, 3), "hit": sorted(set(hits)), "points": rows,
+                "footprint": fp}
+
+    def guard_j1_move(self, q0, target, q_from=None, park: dict | None = None,
+                      label: str = "") -> dict:
+        """39.1 第 2 条：臂在搁架上方时，任何带 J1 的动作前面插一段“J2 单独抬到 30°”。
+
+        q0 是这条命令关心的“臂在哪”的姿态（实际执行用刚读到的位置；
+        预演用预演起点）。返回 {"inserted", "reason", "seg", "over_before",
+        "over_after", "j1_delta"}；没有插就 inserted=False，seg=None。
+        插的那一段用同一条 _plan_move 走围栏 + 力矩预检；被拒就抛出，
+        调用方把整条命令拒掉（网页写明原因）。
+        """
+        q0 = [float(v) for v in q0]
+        tgt = [float(v) for v in target]
+        info = self.shelf_overhead(q0, park)
+        j1_delta = abs(tgt[0] - q0[0])
+        out = {"inserted": False, "reason": "", "seg": None,
+               "over_before": info["over"], "over_after": False,
+               "hit": info["hit"], "q2_before": info["q2"],
+               "j1_delta_deg": round(j1_delta, 3)}
+        if j1_delta <= 0.05:
+            out["reason"] = "J1 不动，不需要先抬"
+            return out
+        if not info["over"]:
+            out["reason"] = "臂不在搁架上方"
+            return out
+        mid = list(q0)
+        mid[1] = UNPARK_J2_DEG
+        seg = self._plan_move(list(q0), mid,
+                             (label + "：先 J2 单独抬到 30°（臂在搁架上方）").strip("："))
+        after = self.shelf_overhead(mid, park)
+        out.update({"inserted": True, "seg": seg,
+                    "reason": ("臂在搁架上方（" + "、".join(info["hit"])
+                               + " 压在搁架外形里，q2="
+                               + f"{info['q2']:.2f}°），这条命令要动 J1 "
+                               + f"{j1_delta:.1f}°：先 J2 单独抬到 30°，其余不动"),
+                    "over_after": after["over"],
+                    "hit_after": after["hit"]})
+        return out
 
     # ---------------- 执行 ----------------
     def begin_command(self):
@@ -737,6 +879,15 @@ class Motion:
                 "busy": True, "phase": "starting", "reason": "",
                 "started": time.time(), "finished": None, "progress": 0.0,
             })
+
+    def holding(self) -> bool:
+        """39.4 第 4 条：是不是处在“位置保持”里（没在运动、没在预演）。
+
+        用否定式判：只要不是 busy 就算在保持里——系统在保持状态下才允许机器人
+        “站着不动”，所以“保持”是要验证的结论；读不到状态时报 True，
+        让上下层去查（宁可按“在保持”处理，把问题交给读位置的那一步）。
+        """
+        return not bool(self.status.get("busy"))
 
     def stop(self, reason: str = "用户按停"):
         # 20.3/20.7：停止标志无条件置位；不忙时也不能把 aborted/error 洗成 idle
