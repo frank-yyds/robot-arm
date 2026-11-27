@@ -62,6 +62,14 @@
           <button id="btn-acquire" class="btn" style="width:100%" disabled>重新取得控制权</button>
         </div>
         <div class="row">
+          <button id="btn-takeover" class="btn danger" style="width:100%"
+                  title="不验证 token，直接把控制权拿到这个页面（臂在动的时候会拒绝）">强制夺取控制权</button>
+        </div>
+        <div class="row">
+          <button id="btn-ecb-takeover" class="btn" style="width:100%"
+                  title="ECB 锁被死掉的进程占着时，清掉残留锁；有活着的执行器连着 ECB 时要二次确认强制">接管 ECB 锁</button>
+        </div>
+        <div class="row">
           <button id="btn-enable" class="btn primary" disabled>使能（J6→J1）</button>
         </div>
         <div class="row">

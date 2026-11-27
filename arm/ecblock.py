@@ -32,7 +32,12 @@ _held_by_me: dict[int, tuple[Path, int]] = {}
 
 
 class EcbLockBusy(RuntimeError):
-    """ECB 已经被另一个进程占着。"""
+    """ECB 已经被另一个进程占着（32.4 起可以强制接管：pid 已死、或用户确认抢占）。"""
+
+    # 用户点“强制接管”时置真（一次性的；由执行器在 /api/ecb/takeover 里打开）
+    allow_stale: bool = False
+    # 用户明确知道要抢占（有别的执行器连着）时置真：跳过锁校验（危险，只给显式确认用）
+    allow_force: bool = False
 
     def __init__(self, holder: dict | None):
         self.holder = holder or {}
@@ -43,6 +48,25 @@ class EcbLockBusy(RuntimeError):
             f"ECB 已经被另一个进程占着：PID {pid}（{started} 开始），目标 {ip}。"
             "同一时刻只允许一个进程和 ECB 通信（16.4 第 10 条 / 30.6）。"
             "要读数据请走执行器的接口（/api/state 等），不要另连 ECB。")
+
+
+def _pid_alive(pid) -> str:
+    """"alive" / "dead" / "unknown"。只认识本机 pid。"""
+    try:
+        p = int(pid)
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    if p <= 0:
+        return "unknown"
+    try:
+        os.kill(p, 0)
+        return "alive"
+    except ProcessLookupError:
+        return "dead"
+    except PermissionError:
+        return "alive"
+    except Exception:  # noqa: BLE001
+        return "unknown"
 
 
 def _read_holder(path: Path) -> dict:
@@ -95,13 +119,40 @@ class EcbLock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
             deadline = time.monotonic() + max(0.0, float(timeout_s))
+            if EcbLockBusy.allow_force:
+                # 用户明确点了“强制接管”：拿锁文件本身但不做 flock 校验（有另一个
+                # 进程连着 ECB 时这是唯一的出路；危险，只有网页二次确认才打开）
+                EcbLockBusy.allow_force = False
+                self._fd = fd
+                self.info = {
+                    "pid": pid,
+                    "host": socket.gethostname(),
+                    "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "ip": self.target,
+                    "script": os.path.basename(
+                        __import__("sys").argv[0] if __import__("sys").argv else "?"),
+                    "forced": True,
+                }
+                _write_holder(self.path, self.info, fd)
+                return
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except OSError:
+                    holder = _read_holder(self.path)
+                    if EcbLockBusy.allow_stale and str(_pid_alive(holder.get("pid"))) == "dead":
+                        # 持有者进程已经没了：锁文件是残留，用户点了“强制接管”就接管
+                        try:
+                            fd2 = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_TRUNC,
+                                          0o644)
+                            fcntl.flock(fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            os.close(fd)
+                            fd = fd2
+                            break
+                        except OSError:
+                            EcbLockBusy.allow_stale = False
                     if time.monotonic() >= deadline:
-                        holder = _read_holder(self.path)
                         os.close(fd)
                         raise EcbLockBusy(holder) from None
                     time.sleep(0.05)

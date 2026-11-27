@@ -3,7 +3,7 @@ import { OrbitControls } from './vendor/OrbitControls.js';
 import { TransformControls } from './vendor/TransformControls.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
-const WEB_VERSION = '2026-11-27.1';
+const WEB_VERSION = '2026-11-27.2';
 const webverEl = document.getElementById('pill-webver');
 if (webverEl) webverEl.textContent = `网页 v${WEB_VERSION}`;
 
@@ -996,9 +996,22 @@ function updateUI(s) {
   if (roNote) {
     const other = c.owner;
     roNote.style.display = (!owner && other) ? 'block' : 'none';
-    if (other) roNote.textContent = `只读：控制权在 ${other}（另一个页面还在心跳）。关掉其他机器人页面，或点“重新取得控制权”。`;
+    if (other) {
+      const age = c && c.age_s != null ? `，最后一次心跳 ${c.age_s}s 前` : '';
+      roNote.textContent = `只读：控制权在 ${other}${age}。`
+        + '关掉那个页面（会自动释放），或者点左侧“强制夺取控制权”直接拿过来。';
+    }
   }
+  // 控制权按钮：别人占着才可以点（点它本来也不会成功，提示用）；
+  // 真的想抢就点下面的“强制夺取控制权”
   $('btn-acquire').disabled = !s.connected || owner || busy || dragActive;
+  if ($('btn-takeover')) {
+    $('btn-takeover').disabled = !s.connected || busy || dragActive;
+    $('btn-takeover').style.display = owner ? 'none' : 'block';
+  }
+  if ($('btn-ecb-takeover')) {
+    $('btn-ecb-takeover').disabled = !s.connected || busy || dragActive;
+  }
   $('btn-exec').disabled = !s.has_plan || busy || !owner || unsafe || stale;
   $('btn-stop').disabled = !s.connected && !busy;
   if ($('btn-mark')) $('btn-mark').disabled = !s.connected;
@@ -1394,6 +1407,47 @@ $('btn-prog-replay')?.addEventListener('click', () => replayProgram(false));
 $('btn-acquire').addEventListener('click', async () => {
   await tryAcquire();
   if (!READONLY) log('已取得控制权', 'g');
+});
+
+// 强制夺取控制权：不验证 token，点两次确认后无条件拿到（臂在动时会拒绝）
+$('btn-takeover').addEventListener('click', async () => {
+  const st = STATE || {};
+  const c = st.control || {};
+  const other = c.owner || '（没有）';
+  if (!confirm(`强制夺取控制权？\n\n现在控制权在：${other}\n`
+    + '点了以后这个页面立刻拿到控制权，原来那个页面会变成“只读”。\n'
+    + '臂正在运动/停机/校准时会拒绝（先按停）。')) return;
+  try {
+    const r = await postRaw('/api/takeover', {
+      client_id: CLIENT_ID, config_version: CONFIG_VERSION, confirmed: true,
+    });
+    TOKEN = r.token;
+    RECOVER_TOKEN = '';
+    sessionStorage.setItem('arm-token', TOKEN);
+    READONLY = false;
+    EXEC_MODE = r.exec_mode || EXEC_MODE;
+    if (acquireTimer) { clearInterval(acquireTimer); acquireTimer = null; }
+    log(`已强制夺取控制权（原控制方：${r.old_owner || '无'}）`, 'g');
+    updateModeUI();
+  } catch (e) { log('夺取控制权失败：' + e.message, 'b'); alert('夺取失败：' + e.message); }
+});
+
+// 接管 ECB 锁：死进程留下的残留锁直接清；活着的执行器占着要二次确认强制
+$('btn-ecb-takeover').addEventListener('click', async () => {
+  const c = (STATE && STATE.ecb_lock) || {};
+  const h = c.holder || {};
+  const held = !!c.held;
+  let force = false;
+  if (held) {
+    if (!confirm(`ECB 锁被 PID ${h.pid}（${h.started || '?'}，${h.script || '?'}）占着。\n\n`
+      + '如果那是一个还活着的执行器，强制接管会让两个进程同时连 ECB，可能打架。\n'
+      + '确认那个进程已经停掉了再继续？')) return;
+    force = true;
+  }
+  try {
+    const r = await postRaw('/api/ecb/takeover', { confirmed: true, force });
+    log(r.msg || '已接管 ECB 锁', 'g');
+  } catch (e) { log('接管 ECB 失败：' + e.message, 'b'); alert('接管 ECB 失败：' + e.message); }
 });
 
 $('btn-connect').addEventListener('click', async () => {

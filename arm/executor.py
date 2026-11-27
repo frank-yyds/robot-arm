@@ -353,6 +353,48 @@ class Executor:
         return {"token": self.token, "client_id": client_id,
                 "config_version": self.config_version, "exec_mode": self.exec_mode}
 
+    def takeover(self, client_id: str, version: str,
+                 confirmed: bool = False) -> dict:
+        """用户点“强制夺取控制权”：无条件把控制权拿到点击的这个页面。
+
+        - 不做 token 校验（就是要抢）；但**不打断正在动的臂**：正在运动/停机/
+          拖动/校准时拒绝（先按停或等这一段走完）；
+        - 抢之前给旧持有者留一条记录（网页提示/会话事件），旧页面下一次心跳
+          会失败、自动退回只读；
+        - 只在前端带二次确认（confirmed=true）时执行，防止误点。
+        """
+        if not client_id:
+            raise AuthError("缺 client_id")
+        if version != self.config_version:
+            raise AuthError(f"配置版本不一致：客户端 {version}，执行器 {self.config_version}；"
+                            "拒绝一切运动命令，请刷新/重新拉配置")
+        if not confirmed:
+            raise MotionError("夺取控制权需要二次确认（confirmed=true）")
+        if self.is_busy() or self.drag_active or self.calib.active:
+            raise MotionError("臂正在运动/停机/拖动/校准：先按停或等这一段走完，再夺取控制权")
+        old_owner, old_age = self.owner, (
+            None if not self.owner else round(time.monotonic() - self.last_hb, 1))
+        now = time.monotonic()
+        self.owner = client_id
+        self.token = secrets.token_hex(12)
+        self.owner_since = now
+        self.last_hb = now
+        self.clients[client_id] = now
+        text = (f"{client_id} 强制夺取控制权"
+                + ("" if not old_owner else
+                   f"（原控制方 {old_owner}，心跳 {old_age}s 前）"))
+        self.msg = text
+        try:
+            if self.session:
+                self.session.event("takeover_control", text,
+                                   old_owner=old_owner, old_hb_age_s=old_age)
+        except Exception:  # noqa: BLE001
+            pass
+        return {"token": self.token, "client_id": client_id,
+                "old_owner": old_owner, "old_hb_age_s": old_age,
+                "config_version": self.config_version,
+                "exec_mode": self.exec_mode, "msg": text}
+
     def require_token(self, body: dict) -> str:
         token = str(body.get("token") or "")
         if not self.owner or not self.token or token != self.token:
@@ -2178,6 +2220,34 @@ class Executor:
             return ecblock.status()
         except Exception as exc:  # noqa: BLE001
             return {"held": None, "error": str(exc)}
+
+    def ecb_takeover(self, confirmed: bool = False, force: bool = False) -> dict:
+        """33/39：用户点“强制接管 ECB”：锁的持有者进程已经死了（残留锁）就自动接管。
+
+        force=True（网页二次确认“有别的执行器连着 ECB”才给）时会跳过锁校验直接连，
+        用之前必须确保另一个执行器已经停掉（同一时刻两个进程连 ECB 会打架）。
+        """
+        from . import ecblock
+        if not confirmed:
+            raise MotionError("接管 ECB 需要二次确认")
+        st = ecblock.status()
+        holder = (st or {}).get("holder") or {}
+        alive = ecblock._pid_alive(holder.get("pid")) if holder else "unknown"
+        if st.get("held") and alive != "dead" and not force:
+            raise MotionError(
+                f"ECB 锁还在一个活着的进程手里（PID {holder.get('pid')}，"
+                f"{holder.get('started')}，{holder.get('script')}）。"
+                "先把那个进程停掉；确实要抢占就勾确认再点一次")
+        if alive == "dead":
+            try:
+                ecblock.LOCK_PATH.unlink()   # 残留锁文件（进程已经没了）
+            except FileNotFoundError:
+                pass
+        ecblock.EcbLockBusy.allow_force = bool(force)
+        return {"ok": True, "holder": holder, "alive": alive,
+                "removed_stale": alive == "dead", "force": bool(force),
+                "msg": ("已清掉残留锁（进程不在了）" if alive == "dead"
+                        else ("已按“强制接管”准备连接 ECB" if force else "锁没被占"))}
 
     def _param_stats(self) -> dict:
         """29.4：会话头里要的六颗可读参数（读不到就留空，不猜）。"""
@@ -4413,6 +4483,16 @@ class Handler(BaseHTTPRequestHandler):
                                  str(body.get("config_version") or ""),
                                  str(body.get("token") or ""))
                 return self._json(200, {"ok": True, **r})
+            if p == "/api/ecb/takeover":
+                return self._json(200, EXEC.ecb_takeover(
+                    bool(body.get("confirmed", False)),
+                    bool(body.get("force", False))))
+            if p == "/api/takeover":
+                return self._json(200, {
+                    "ok": True,
+                    **EXEC.takeover(str(body.get("client_id") or ""),
+                                    str(body.get("config_version") or ""),
+                                    bool(body.get("confirmed", False)))})
             if p == "/api/heartbeat":
                 r = EXEC.heartbeat(str(body.get("token") or ""))
                 return self._json(200, r)
