@@ -175,9 +175,12 @@ def main() -> int:
            and sorted(drop.get("disabled") or []) == sorted(
                ["J1", "J2", "J3", "J4", "J5", "J6"])
            and ex.bus.enable_calls == n_enable_before
-           and ex.bus.latch_status().get("disabled_latch"))
+           # 39.x：就地失能（park_drop）属于 18.3 受控停机，记 park_stop、不置真锁存；
+           # 真锁存放给报警/自检失败（④⑩ 仍然验着）
+           and ex.bus.latch_status().get("park_stop")
+           and not ex.bus.latch_status().get("disabled_latch"))
     checks.append((
-        "⑤就地失能 J6→J1 全失能；期间其余关节动 5° 也不重新使能",
+        "⑤就地失能 J6→J1 全失能；期间其余关节动 5° 也不重新使能（记 park_stop，不算真锁存）",
         bool(ok5),
         f"disabled={drop.get('disabled')} enable_calls {n_enable_before}"
         f"→{ex.bus.enable_calls} z={drop.get('j4_axis_z')}"))

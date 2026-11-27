@@ -206,6 +206,10 @@ class JointBus:
             self.disabled_latch = True
             self.disabled_latch_at = _lat.get("at")
             self.disabled_latch_reason = _lat.get("reason") or ""
+        # 39.x：正常停机（受控失能）单独记一份，不算真锁存
+        self.park_stop_latch = bool(_lat.get("park_stop"))
+        self.park_stop_at = _lat.get("park_stop_at")
+        self.park_stop_reason = _lat.get("park_stop_reason") or ""
         self.startup_done = False
         self.startup_report: dict = {}
         self._lock = threading.RLock()
@@ -710,6 +714,8 @@ class JointBus:
 
     def latch_status(self) -> dict:
         return {"disabled_latch": bool(self.disabled_latch),
+                "park_stop": bool(getattr(self, "park_stop_latch", False)),
+                "park_stop_at": getattr(self, "park_stop_at", None),
                 "at": self.disabled_latch_at,
                 "reason": self.disabled_latch_reason,
                 "msg": ("已经失能过：这一次上电里不再使能任何关节，请拉空开断电后重上电"
@@ -720,6 +726,9 @@ class JointBus:
         self.disabled_latch = False
         self.disabled_latch_at = None
         self.disabled_latch_reason = ""
+        self.park_stop_latch = False
+        self.park_stop_at = None
+        self.park_stop_reason = ""
         self._ever_enabled = False
         if not self.is_mock:
             try:
@@ -1130,9 +1139,29 @@ class JointBus:
                 out[n] = p
         return out
 
-    def disable_one(self, name: str) -> bool:
+    def disable_one(self, name: str, park_stop: bool = False) -> bool:
+        """失能一颗。
+
+        park_stop=True：这是 18.3 停机流程里的受控失能（J6→J1 落到搁架）。
+        这种情况**不置 27.2 第 3 条的真锁存**，只记“这次上电正常停机过”，
+        允许之后重新走启动序列（停机→离开搁架→干活不用再断电）。
+        出事（报警、保持失效、自检失败）走的还是 latch_disabled，照样要断电。
+        """
         ok = bool(self.motors[name].disable())
         self._enabled_cache[name] = False
+        if park_stop:
+            self.park_stop_latch = True
+            self.park_stop_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+            self.park_stop_reason = f"停机流程失能 {name}"
+            if not self.is_mock:
+                try:
+                    d = cfgmod.load_disabled_latch() or {}
+                    d.update({"park_stop": True, "park_stop_at": self.park_stop_at,
+                              "park_stop_reason": self.park_stop_reason})
+                    cfgmod.save_disabled_latch(d)
+                except Exception:  # noqa: BLE001
+                    pass
+            return ok
         self.latch_disabled(f"{name} 失能")
         return ok
 

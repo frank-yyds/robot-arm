@@ -203,6 +203,8 @@ class MockJointBus:
 
     def latch_status(self):
         return {"disabled_latch": bool(self.disabled_latch),
+                "park_stop": bool(getattr(self, "park_stop_latch", False)),
+                "park_stop_at": getattr(self, "park_stop_at", None),
                 "at": self.disabled_latch_at,
                 "reason": self.disabled_latch_reason,
                 "msg": ("已经失能过：这一次上电里不再使能任何关节，请拉空开断电后重上电"
@@ -212,6 +214,9 @@ class MockJointBus:
         self.disabled_latch = False
         self.disabled_latch_at = None
         self.disabled_latch_reason = ""
+        self.park_stop_latch = False
+        self.park_stop_at = None
+        self.park_stop_reason = ""
         self._ever_enabled = False
 
     # ---------------- 生命周期 ----------------
@@ -701,13 +706,19 @@ class MockJointBus:
                 out[n] = self.cfg[n].turns(self.q[n])
             return out
 
-    def disable_one(self, name):
+    def disable_one(self, name, park_stop: bool = False):
         with self._lock:
             self.off.add(name)
             self.target[name] = self.q[name]
             self.v[name] = 0.0
             self.disable_calls += 1
-            self.latch_disabled(f"{name} 失能")
+            if park_stop:
+                # 18.3 受控停机：只记“这次上电正常停机过”，不置真锁存
+                self.park_stop_latch = True
+                self.park_stop_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+                self.park_stop_reason = f"停机流程失能 {name}"
+            else:
+                self.latch_disabled(f"{name} 失能")
             return True
 
     def enable_one_hold(self, name, pos_turns):

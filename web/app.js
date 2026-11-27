@@ -3,7 +3,7 @@ import { OrbitControls } from './vendor/OrbitControls.js';
 import { TransformControls } from './vendor/TransformControls.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
-const WEB_VERSION = '2026-11-27.4';
+const WEB_VERSION = '2026-11-27.5';
 const webverEl = document.getElementById('pill-webver');
 if (webverEl) webverEl.textContent = `网页 v${WEB_VERSION}`;
 
@@ -942,7 +942,20 @@ function updateUI(s) {
   const busy = s.motion && s.motion.busy;
   const dragActive = !!(s.drag && s.drag.active);
   const stale = !!s.config_stale;
+  // 39.x：正常停机（park_stop）之后可以直接“使能”重走启动序列，不用断电
+  const latS = s.disabled_latch || {};
+  const parkStopOnly = !!latS.park_stop && !latS.disabled_latch;
   $('btn-enable').disabled = !s.connected || !owner || s.startup_done || busy || dragActive || stale;
+  const psNote = document.getElementById('parkstop-note');
+  if (psNote) {
+    if (parkStopOnly && !s.startup_done) {
+      psNote.style.display = 'block';
+      psNote.textContent = '刚才是正常停机：可以直接点“使能”重新走一遍启动序列（不用断电），'
+        + '或者点“离开搁架”后继续。';
+    } else {
+      psNote.style.display = 'none';
+    }
+  }
   $('btn-reenable').disabled = !s.connected || !owner || busy || dragActive || unsafe || stale;
   $('btn-clear-errors').disabled = !s.connected || !owner || busy || dragActive;
   $('btn-park').disabled = !s.connected || !owner || busy || dragActive || unsafe ||

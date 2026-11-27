@@ -1813,10 +1813,14 @@ class Executor:
         if not self.motion or not self.connected:
             raise MotionError("还没连接")
         if not getattr(self.bus, "startup_done", False):
-            if hasattr(self.bus, "latch_status") and self.bus.latch_status().get("disabled_latch"):
+            lat = self.bus.latch_status() if hasattr(self.bus, "latch_status") else {}
+            if lat.get("disabled_latch"):
                 raise MotionError(
                     "已经失能过：按 27.2 第 3 条这一次上电里不再使能。"
                     "请拉空开断电后重上电")
+            if lat.get("park_stop"):
+                raise MotionError("上一步是正常停机（臂在搁架上）：先点“离开搁架”，"
+                                  "或者点“使能”重新走一遍启动序列")
             raise MotionError("还没完成启动/使能，不能执行")
         if self.park_block:
             if self._force("park_block"):
@@ -3113,7 +3117,8 @@ class Executor:
                      ["J6", "J5", "J4", "J3", "J2", "J1"])
         for name in order:
             try:
-                self.bus.disable_one(name)
+                # 这是 18.3 的受控停机：不算真锁存，允许之后重新启动（不用断电）
+                self.bus.disable_one(name, park_stop=True)
             except Exception as exc:  # noqa: BLE001
                 raise MotionError(f"失能 {name} 失败：{exc}") from exc
             disabled.append(name)
@@ -3374,7 +3379,7 @@ class Executor:
                         if disabled:
                             self.bus.startup_done = False
                         return
-                    self.bus.disable_one(name)
+                    self.bus.disable_one(name, park_stop=True)   # 受控停机，不置真锁存
                     disabled.append(name)
                     time.sleep(gap)
                     check_stop()
@@ -4746,9 +4751,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise MotionError("正在运动/停机流程/预演，先按停")
                 if EXEC.drag_active:
                     raise MotionError("零扭矩拖动中，先锁定保持")
+                # 39.x：正常停机（park_stop）之后允许直接重走启动序列，不用断电
+                allow_restart = bool((EXEC.bus.latch_status() or {}).get("park_stop"))
                 rep = EXEC.bus.enable_all(
                     bool(body.get("confirmed_supported")),
-                    bool(body.get("power_cycle_confirmed")))
+                    bool(body.get("power_cycle_confirmed")),
+                    allow_restart=allow_restart)
                 # 35.2 第 4 条：启动前只读到的 0x1C/0x1D/0x1E 记进会话
                 try:
                     pb = (rep or {}).get("profile_before") or {}
