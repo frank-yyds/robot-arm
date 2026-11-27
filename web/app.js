@@ -3,7 +3,7 @@ import { OrbitControls } from './vendor/OrbitControls.js';
 import { TransformControls } from './vendor/TransformControls.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
-const WEB_VERSION = '2026-11-27.2';
+const WEB_VERSION = '2026-11-27.3';
 const webverEl = document.getElementById('pill-webver');
 if (webverEl) webverEl.textContent = `网页 v${WEB_VERSION}`;
 
@@ -1004,13 +1004,13 @@ function updateUI(s) {
   }
   // 控制权按钮：别人占着才可以点（点它本来也不会成功，提示用）；
   // 真的想抢就点下面的“强制夺取控制权”
-  $('btn-acquire').disabled = !s.connected || owner || busy || dragActive;
+  $('btn-acquire').disabled = !owner;
   if ($('btn-takeover')) {
-    $('btn-takeover').disabled = !s.connected || busy || dragActive;
+    $('btn-takeover').disabled = false;
     $('btn-takeover').style.display = owner ? 'none' : 'block';
   }
   if ($('btn-ecb-takeover')) {
-    $('btn-ecb-takeover').disabled = !s.connected || busy || dragActive;
+    $('btn-ecb-takeover').disabled = false;
   }
   $('btn-exec').disabled = !s.has_plan || busy || !owner || unsafe || stale;
   $('btn-stop').disabled = !s.connected && !busy;
@@ -1407,6 +1407,7 @@ $('btn-prog-replay')?.addEventListener('click', () => replayProgram(false));
 $('btn-acquire').addEventListener('click', async () => {
   await tryAcquire();
   if (!READONLY) log('已取得控制权', 'g');
+  else log('没拿到：控制权还在别人手里；要直接拿过来就点“强制夺取控制权”', 'w');
 });
 
 // 强制夺取控制权：不验证 token，点两次确认后无条件拿到（臂在动时会拒绝）
