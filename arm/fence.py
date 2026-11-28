@@ -30,6 +30,7 @@ class Body:
     radius: float
     ground: bool = True      # 参加离地 25 mm
     reach: bool = True       # 参加 480 mm
+    tool: bool = False       # 40.4：工具（探针 v2），只在装着探针时才加进来
 
 
 @dataclass
@@ -99,6 +100,32 @@ class Fence:
                             np.asarray(p1, float) - origin, r))
         return out
 
+    def _build_tool_bodies(self, preset: str) -> list[Body]:
+        """40.4：探针 v2 的碰撞体（只在 TCP 预设是 probe 时加，和"临时针""夹爪 v2"三选一）。
+
+        工具系：原点 = J6 法兰面中心，+Z 沿 J6 轴往外（= link6 的 +z）。
+          - 连接件：圆柱 Ø40，沿工具轴 0…12；
+          - 脚：盒 30 × 10，沿工具轴 10.5…14.5；
+          - 杆：盒 10 × 10，沿工具轴 14.5…L（L = 实测值，胶囊半径按对角 7.1）。
+        这里用胶囊近似：连接件 Ø40 → 半径 20 的一段；脚和杆按半径 7.1 的胶囊串起来。
+        """
+        if str(preset or "").lower() != "probe":
+            return []
+        base = np.asarray(self.robot.zero_origins["link6"], float)
+        L = float(((self.robot.tcp_presets or {}).get("probe") or {}).get("L_mm") or 89.0)
+        rows = [
+            ("探针v2_连接件", (0.0, 0.0, 0.0), (0.0, 0.0, 12.0), 20.0),
+            ("探针v2_脚", (0.0, 0.0, 10.5), (0.0, 0.0, 14.5), 7.1),
+            ("探针v2_杆", (0.0, 0.0, 14.5), (0.0, 0.0, L), 7.1),
+        ]
+        out = []
+        for name, p0, p1, r in rows:
+            out.append(Body(name, "link6",
+                            np.asarray(p0, float) - base,
+                            np.asarray(p1, float) - base, r,
+                            ground=False, reach=False, tool=True))
+        return out
+
     # ---------------- 检查 ----------------
     def check(self, q_deg, preset: str = "probe", yaw_deg: float = 0.0,
               descend: bool = False, limits: tuple | None = None,
@@ -111,7 +138,9 @@ class Fence:
         min_ground = 1e9
         max_reach = 0.0
 
-        for b in self.bodies:
+        bodies = list(self.bodies) + self._build_tool_bodies(preset)
+        tool_bodies = [b for b in bodies if getattr(b, "tool", False)]
+        for b in bodies:
             Tb = frames[b.link]
             p0 = Tb[:3, :3] @ b.p0_local + Tb[:3, 3]
             p1 = Tb[:3, :3] @ b.p1_local + Tb[:3, 3]
