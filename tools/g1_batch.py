@@ -294,14 +294,6 @@ class Batcher:
         会被误判成"断电"（15:28 那次就是这么把电机判成"只回枚举"的）。
         断电/上电这两步 G2 已经先断开执行器；别处不要拿它当"电机好不好"的判断。
         """
-        if self.e is None:
-            try:
-                st = self._state_once()
-                if st.get("connected"):
-                    # 执行器连着：这个探法不可靠，直接返回 None 的意思由调用方处理
-                    return True
-            except Exception:  # noqa: BLE001
-                pass
         # 不经过执行器（执行器自己也是这条 UDP 链路）；用独立的短超时 sock
         import socket
         import struct
