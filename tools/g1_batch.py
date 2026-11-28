@@ -286,6 +286,80 @@ class Batcher:
         except Exception:  # noqa: BLE001
             pass
 
+    def ecb_alive(self) -> bool:
+        """G2 断电/上电检测：直接打一帧 ECB 枚举（0x00/0x02），有应答 = 通电。
+
+        不经过执行器（执行器自己也是这条 UDP 链路）；用独立的短超时 sock，
+        断电时最多等 0.5 s。
+        """
+        import socket
+        import struct
+        ip = "192.168.1.30"
+        port = 2000
+        try:
+            cfg = json.loads((ROOT / "config" / "executor.json")
+                             .read_text(encoding="utf-8"))
+            ip = cfg.get("ecb_ip") or ip
+            port = int(cfg.get("ecb_udp_port") or port)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(0.5)
+            # 帧：addr=0x00, cmd=0x02, data=""（和 transport.make_frame 同格式）
+            hdr = bytes([0xAA, 0x55, 0x00, 0x02, 0x00, 0x00])
+            # 校验：transport 里用的是和；这里直接复用它的 make_frame
+            from arm.transport import make_frame
+            sock.sendto(make_frame(0x00, 0x02), (ip, port))
+            data, _ = sock.recvfrom(1024)
+            sock.close()
+            return len(data) > 0
+        except Exception:  # noqa: BLE001
+            try:
+                sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+
+    def connect_hw(self, ip: str = "192.168.1.30", port: int = 2000) -> dict:
+        """执行器连真机（和网页“连接（真机）”同一个接口）。"""
+        if self.e is not None:
+            return self.e.connect("hw", ip, port)
+        return self._post("/api/connect", {"mode": "hw", "ip": ip, "port": port})
+
+    def reconnect_after_power(self, ip: str = "192.168.1.30", port: int = 2000) -> dict:
+        """断电重上电以后：执行器要重新连接（配置/使能都重来）。"""
+        try:
+            self.connect_hw(ip, port)
+        except Exception:  # noqa: BLE001
+            pass
+        s = self._state_once()
+        if not s.get("connected"):
+            raise RuntimeError("重新连接真机失败")
+        return s
+
+    def enable(self, confirmed_supported: bool = True,
+               power_cycle_confirmed: bool = False) -> dict:
+        if self.e is not None:
+            return self.e.bus.enable_all(confirmed_supported, power_cycle_confirmed,
+                                         allow_restart=True)
+        return self._post("/api/enable", {"confirmed_supported": confirmed_supported,
+                                          "power_cycle_confirmed": power_cycle_confirmed})
+
+    def move_joints(self, q) -> None:
+        self.execute([float(v) for v in q])
+
+    def wait_idle(self, timeout: float = 120.0) -> str:
+        """等这一段落定（G2 用；和 G1Runner.wait_idle 同语义）。"""
+        t0 = now_s()
+        while now_s() - t0 < timeout:
+            if not self.busy():
+                return "idle" if self.phase() not in ("aborted", "error") else self.phase()
+            if self.phase() in ("aborted", "error"):
+                return self.phase()
+            time.sleep(0.05)
+        return "timeout"
+
     def release(self) -> None:
         """交还控制权（网页就能再点）。脚本被判定停止后一定要放。"""
         if self.e is not None or not self.token:
@@ -560,11 +634,15 @@ class Batcher:
             return self.e.stop_all("用户按停", source=source)
         return self._post("/api/stop", {"source": source})
 
-    def unpark(self) -> dict:
-        """39.1：离开搁架（J2 单独抬到 30° → J3 和腕到收拢点）。"""
+    def unpark(self, confirmed: bool = True) -> dict:
+        """39.1：离开搁架（J2 单独抬到 30° → J3 和腕到收拢点）。
+
+        confirmed=True 就是网页“确认抬回”：启动比对差 >2° 或上次不是正常停机时，
+        脚本这边已经确认实物在搁架上（G2 每轮刚停机完）。
+        """
         if self.e is not None:
-            return self.e.unpark(preview=False, confirmed=True)
-        return self._post("/api/park/unpark", {"preview": False, "confirmed": True})
+            return self.e.unpark(preview=False, confirmed=confirmed)
+        return self._post("/api/park/unpark", {"preview": False, "confirmed": confirmed})
 
     def recover(self) -> dict:
         if self.e is not None:
