@@ -345,15 +345,22 @@ class Batcher:
         return self._post("/api/connect", {"mode": "hw", "ip": ip, "port": port})
 
     def reconnect_after_power(self, ip: str = "192.168.1.30", port: int = 2000) -> dict:
-        """断电重上电以后：执行器要重新连接（配置/使能都重来）。"""
-        try:
-            self.connect_hw(ip, port)
-        except Exception:  # noqa: BLE001
-            pass
-        s = self._state_once()
-        if not s.get("connected"):
-            raise RuntimeError("重新连接真机失败")
-        return s
+        """断电重上电以后：执行器要重新连接（配置/使能都重来）。
+
+        刚上电时 ECB/电机可能还在初始化，连接失败要重试，不能一次就判死
+        （16:24 那次就是上电后 7 s 连了一次没成功）。
+        """
+        last = ""
+        for i in range(10):
+            try:
+                self.connect_hw(ip, port)
+            except Exception as exc:  # noqa: BLE001
+                last = str(exc)
+            s = self._state_once()
+            if s.get("connected"):
+                return s
+            time.sleep(2.0)
+        raise RuntimeError(f"重新连接真机失败（重试 10 次）：{last}")
 
     def disconnect_executor(self) -> dict:
         """断电后把执行器的连接断掉（它自己会在读不到 ECB 时一直重试，没必要）。"""
