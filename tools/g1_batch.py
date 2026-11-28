@@ -303,23 +303,37 @@ class Batcher:
             port = int(cfg.get("ecb_udp_port") or port)
         except Exception:  # noqa: BLE001
             pass
+        sock = None
         try:
+            # 自己起一个 sock、自己绑定，别和执行器的 socket 混（同一台机器上两个
+            # 不同源的 UDP 会互相抢回包，13:xx 那次"上电了却一直 False"就是这个）
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(0.5)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("", 0))
+            sock.settimeout(0.8)
             # 帧：addr=0x00, cmd=0x02, data=""（和 transport.make_frame 同格式）
             hdr = bytes([0xAA, 0x55, 0x00, 0x02, 0x00, 0x00])
             # 校验：transport 里用的是和；这里直接复用它的 make_frame
             from arm.transport import make_frame
+            # 发两次、收两拍，丢一帧不算断电
             sock.sendto(make_frame(0x00, 0x02), (ip, port))
-            data, _ = sock.recvfrom(1024)
-            sock.close()
-            return len(data) > 0
-        except Exception:  # noqa: BLE001
-            try:
-                sock.close()
-            except Exception:  # noqa: BLE001
-                pass
+            sock.sendto(make_frame(0x00, 0x02), (ip, port))
+            for _ in range(2):
+                try:
+                    data, _ = sock.recvfrom(1024)
+                except socket.timeout:
+                    continue
+                if data:
+                    return True
             return False
+        except Exception:  # noqa: BLE001
+            return False
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def connect_hw(self, ip: str = "192.168.1.30", port: int = 2000) -> dict:
         """执行器连真机（和网页“连接（真机）”同一个接口）。"""
