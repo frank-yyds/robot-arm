@@ -286,6 +286,20 @@ class Batcher:
         except Exception:  # noqa: BLE001
             pass
 
+    def release(self) -> None:
+        """交还控制权（网页就能再点）。脚本被判定停止后一定要放。"""
+        if self.e is not None or not self.token:
+            return
+        try:
+            self._post("/api/release", {"token": self.token})
+        except Exception:  # noqa: BLE001
+            pass
+        self.token = ""
+        try:
+            self._save_token("")
+        except Exception:  # noqa: BLE001
+            pass
+
     # ---- 状态 ----
     def q_actual(self) -> list[float] | None:
         # mock：state() 里的 out_deg 走得比 motion.read_q() 慢（缓存刷新节拍），
@@ -466,7 +480,12 @@ class Batcher:
 
     def stop_backlash_from_events(self) -> dict:
         """执行器在每次按停后 1.5 s 会记一条 stop_backlash 事件（38.2 定义的回拉 +
-        刹车距离，六颗都有）。这里把它取回来放进报告。"""
+        刹车距离，六颗都有）。这里把它取回来放进报告。mock 直连时直接读执行器对象。"""
+        if self.e is not None:
+            last = getattr(self.e, "_backlash_last", None) or {}
+            if last:
+                return {"backlash": {k: v.get("backlash_deg") for k, v in last.items()},
+                        "event": None}
         ev = self._recent_event("按停回拉（38.2")
         out: dict = {}
         if not ev:
@@ -948,31 +967,41 @@ class G1Runner:
             return
         self.seg_no += 1
         tuck_q = [float(v) for v in q_to]
+        # 起点：执行前重新读一次（不用缓存：上一趟的旧值会让“走了一半”判据一开始就成立）
+        self.wait_idle(5.0)
         start_q = self.b.q_actual() or [float(v) for v in q_from]
         segs, _vel = self.b.plan(tuck_q)
-        # 先起记录（trace 的线程在真机上要 10–100 ms 才起来，按停那一刻才有 trace）；
-        # 再确认机器真的在动（trace 起来前后几秒里 motion 可能还是 done），才等“走一半”
+        # 先起记录（trace 的线程在真机上要 10–100 ms 才起来，按停那一刻才有 trace）
         self._trace_start(seconds=45.0)
+        t_start = now_s()
         self.b.execute(tuck_q)
-        t_wait = now_s()
-        while now_s() - t_wait < 5.0 and not self.b.busy():
-            if self.b.phase() in ("aborted", "error"):
-                break
-            time.sleep(0.02)
         total_T = float(sum(float(sg.get("T") or 0) for sg in segs) or 30.0)
         frac_goal = float(self.args.press_at or 0.5)
+        # 按停时机：以“这一段真的开始动”为 t0，等到 T×frac_goal 再发停。
+        #   起步判据：busy 且 J1 已经离开起点 2°（或者除 J1 之外别的关节在动）；
+        #   最多等 15 s 判起步；再按时间走到一半，24 节 B3 的“按停”才有意义。
+        # 以前按“位移比例”判，起点和终点一样/读到旧值时第一拍就满足，10 s 就发停、
+        # 臂还没起步（12:31 那次 30 趟第 1 组第 5 趟）。
         t0 = now_s()
-        while now_s() - t0 < 3.0 * total_T + 10.0:
-            qq = self.b.q_actual() or start_q
-            done = abs(qq[0] - start_q[0]) / max(1e-6, abs(tuck_q[0] - start_q[0]))
-            if done >= frac_goal:
-                break
+        while now_s() - t0 < 15.0:
+            qq = self.b.q_actual()
+            if qq is not None:
+                d_j1 = abs(qq[0] - start_q[0])
+                others = max(abs(qq[i] - start_q[i]) for i in range(1, 6))
+                if self.b.busy() and (d_j1 >= 2.0 or others >= 2.0):
+                    t_start = now_s() - 0.05
+                    break
+            time.sleep(0.02)
+        target_t = t_start + max(0.3, total_T * frac_goal)
+        while now_s() < target_t:
             if self.b.phase() in ("done", "aborted", "error") and not self.b.busy():
                 break
-            time.sleep(0.02)
-        moved = qq[0] - start_q[0] if qq else 0.0
-        self.notes.append(f"{where}：J1 走到 {frac_goal * 100:.0f}% 时按停"
-                          f"（实际 {abs(moved):.2f}°）")
+            time.sleep(0.01)
+        qq = self.b.q_actual() or start_q
+        moved = qq[0] - start_q[0]
+        self.notes.append(f"{where}：段落总时长 {total_T:.1f} s，按停定在 "
+                          f"{frac_goal * 100:.0f}%（{now_s() - t_start:.1f} s），"
+                          f"J1 实际走了 {moved:+.2f}°（{start_q[0]:.1f}→{qq[0]:.1f}°）")
         self._stop_ctx = {"where": where, "q_start": list(start_q)}
         if press_no == "web":
             print(f"\n>>> 请用户在网页上点“停”：{where}", flush=True)
@@ -1021,11 +1050,17 @@ class G1Runner:
             self.b.stop_trace()
         except Exception:  # noqa: BLE001
             pass
+        # 执行器在按停后 1.5 s 才记 stop_backlash，最多等 3 s 把它取回来
         ev_back = {}
-        try:
-            ev_back = self.b.stop_backlash_from_events()
-        except Exception:  # noqa: BLE001
-            ev_back = {}
+        t_ev = now_s()
+        while now_s() - t_ev < 3.0:
+            try:
+                ev_back = self.b.stop_backlash_from_events()
+            except Exception:  # noqa: BLE001
+                ev_back = {}
+            if ev_back.get("backlash"):
+                break
+            time.sleep(0.2)
         self.stop_events.append({
             "where": where, "source": press_no, "pressed": pressed,
             "q_at_press": q_press, "q_hold": q_hold, "kept": kept,
@@ -1198,6 +1233,10 @@ class G1Runner:
             self.notes.append(f"停止规则：{rule}")
         finally:
             self.b.stop_heartbeat_thread()
+            try:
+                self.b.release()
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 if self.b.trace_active():
                     self.b.stop_trace()
