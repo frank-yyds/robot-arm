@@ -239,11 +239,19 @@ class Cycle:
             self.log("检测到断电")
         if not ok:
             raise RuntimeError(f"{POWER_OFF_WAIT_S:.0f} s 内没检测到断电")
-        self.log("检测到断电")
-        # 再等 3 s 确认真的没了（而不是一帧丢包）
+        self.log("检测到断电（下面等 3 s 再核一次；用户动作快的话可能已经合闸，就按上电处理）")
+        # 再等 3 s 确认真的没了（而不是一帧丢包）；如果这时已经回来了，说明用户
+        # 断电/合闸做得很快，直接进“等上电”那一步，不算失败（16:07 那次）。
         time.sleep(3.0)
         if b.ecb_alive():
-            raise RuntimeError("断电确认失败：ECB 又应答了")
+            self.log("断电(3 s 内恢复)：已合闸，直接进入上电确认")
+            lat = cfgmod.load_disabled_latch() or {}
+            try:
+                cfgmod.save_disabled_latch({})
+            except Exception:  # noqa: BLE001
+                pass
+            return {"power_off_s": round(now_s() - t0, 1),
+                    "latch_before": lat, "fast_cycle": True}
         try:
             b.disconnect_executor()
         except Exception:  # noqa: BLE001
