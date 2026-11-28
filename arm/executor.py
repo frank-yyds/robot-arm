@@ -497,7 +497,17 @@ class Executor:
                              zip(self.robot.joint_names, seg["q_from"], seg["q_target"])}
             except Exception:  # noqa: BLE001
                 direction = None
-        self._stop_ctx = {"since": time.monotonic(), "direction": direction}
+        # 按停那一刻的真实位置：motion.status["current_q"] 是运动循环每拍写的，
+        # state() 的缓存有 50 Hz 推送的延迟（G1 里读到 -0.00x° 就是这么来的）。
+        q_now = None
+        try:
+            qm = (self.motion.status or {}).get("current_q") if self.motion else None
+            if qm is not None and all(v is not None for v in qm):
+                q_now = [round(float(v), 3) for v in qm]
+        except Exception:  # noqa: BLE001
+            q_now = None
+        self._stop_ctx = {"since": time.monotonic(), "direction": direction,
+                          "q_at_stop": q_now}
         self._mark_operation("stop")
         self._park_stop.set()
         if self.calib.active:
@@ -1732,6 +1742,7 @@ class Executor:
             },
             "stop_backlash": self._backlash_last,
             "scripted_stop_log": list(self.scripted_stop_log),
+            "last_stop": dict(getattr(self, "_stop_ctx", {}) or {}),
             # 39.x：最近 60 条事件（G1 脚本按停后要取 stop_backlash 那条）
             "recent_events": self._recent_events(60),
             "config_stale": bool(self.config_stale),

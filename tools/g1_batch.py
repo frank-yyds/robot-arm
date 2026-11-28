@@ -301,6 +301,32 @@ class Batcher:
             pass
 
     # ---- 状态 ----
+    def q_at_stop(self) -> list[float] | None:
+        """按停那一刻的真实位置。
+
+        真机：执行器 stop_all 里从运动循环的 current_q 取的（state() 缓存有 50 Hz
+        推送延迟，G1 第一轮读到 -0.00x° 就是这个坑）；取不到再退回 q_actual()。
+        mock：直接用运动状态里的 current_q。
+        """
+        if self.e is not None:
+            try:
+                ms = self.e.motion.status or {}
+                q = ms.get("current_q")
+                if q and all(v is not None for v in q):
+                    return [round(float(v), 3) for v in q]
+            except Exception:  # noqa: BLE001
+                pass
+            return self.q_actual()
+        try:
+            st = self.state()
+            ls = st.get("last_stop") or {}
+            q = ls.get("q_at_stop")
+            if q and all(v is not None for v in q):
+                return [float(v) for v in q]
+        except Exception:  # noqa: BLE001
+            pass
+        return self.q_actual()
+
     def q_actual(self) -> list[float] | None:
         # mock：state() 里的 out_deg 走得比 motion.read_q() 慢（缓存刷新节拍），
         # 脚本判断“走完一半/到位”用总线刚读的值，够准；读不到再退回 state()
@@ -491,10 +517,15 @@ class Batcher:
         """执行器在每次按停后 1.5 s 会记一条 stop_backlash 事件（38.2 定义的回拉 +
         刹车距离，六颗都有）。这里把它取回来放进报告。mock 直连时直接读执行器对象。"""
         if self.e is not None:
-            last = getattr(self.e, "_backlash_last", None) or {}
-            if last:
-                return {"backlash": {k: v.get("backlash_deg") for k, v in last.items()},
-                        "event": None}
+            # mock 里 _backlash_last 是执行器后台线程过 1.5 s 才写的：等它
+            t0 = now_s()
+            while now_s() - t0 < 3.0:
+                last = getattr(self.e, "_backlash_last", None) or {}
+                if last:
+                    return {"backlash": {k: v.get("backlash_deg") for k, v in last.items()},
+                            "event": None}
+                time.sleep(0.2)
+            return {}
         ev = self._recent_event("按停回拉（38.2")
         out: dict = {}
         if not ev:
@@ -1024,7 +1055,7 @@ class G1Runner:
             self.notes.append(f"{where}：mock 里这一段直接走完（没留下中止保持），"
                               "回拉按 0 记、恢复跳过")
             pressed = True
-        q_press = self.b.q_actual()
+        q_press = self.b.q_at_stop()
         self.wait_idle(30.0)
         q_hold = self.b.q_actual()
         kept = self.hold_kept()
@@ -1421,6 +1452,11 @@ def repo_md(rep: dict) -> str:
                      f"{bls} | {x['within_1deg']} | {x['kept']} |")
         L.append("")
     tl = rep.get("temp_log") or []
+    if any(all((t.get("motor") or {}).get(n) is None for n in (f"J{i}" for i in range(1, 7)))
+           for t in tl):
+        L.append("> 温度读数不可用：ECB 的 0x1C/0x1D（温度）这次读不到，表中 None 就是这个原因；"
+                 "不是没测，是取不到。热状态请看同场的 state.csv 里 ρ 和电流。")
+        L.append("")
     if tl:
         L.append("## 温度")
         L.append("")
