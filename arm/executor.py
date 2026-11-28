@@ -4848,6 +4848,13 @@ class Handler(BaseHTTPRequestHandler):
                 EXEC.require_token(body)
                 r = EXEC.calib.abort(reason=str(body.get("reason") or "用户中止校准"))
                 return self._json(200, {"ok": True, "calib": r})
+            if p == "/api/disconnect":
+                # G2 断电后让执行器松手（它会在 ECB 没应答时一直重试读）
+                EXEC.require_control(body)
+                if EXEC.is_busy():
+                    raise MotionError("正在运动/停机流程/预演，先按停再断开")
+                EXEC.disconnect()
+                return self._json(200, {"ok": True, "msg": "已断开真机"})
             if p == "/api/connect":
                 EXEC.require_control(body)
                 if EXEC.is_busy():

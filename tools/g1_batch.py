@@ -338,6 +338,15 @@ class Batcher:
             raise RuntimeError("重新连接真机失败")
         return s
 
+    def disconnect_executor(self) -> dict:
+        """断电后把执行器的连接断掉（它自己会在读不到 ECB 时一直重试，没必要）。"""
+        if self.e is not None:
+            return {"ok": True}
+        try:
+            return self._post("/api/disconnect", {})
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)}
+
     def enable(self, confirmed_supported: bool = True,
                power_cycle_confirmed: bool = False) -> dict:
         if self.e is not None:

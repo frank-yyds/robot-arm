@@ -109,9 +109,19 @@ class Cycle:
         if max(abs(a - c) for a, c in zip(q, POSE_C)) < 1.0:
             return {"moved": False, "q": q}
         b.move_joints(POSE_C)
-        b.wait_idle(180.0)
-        q2 = b.q_actual() or POSE_C
-        err = max(abs(a - c) for a, c in zip(q2, POSE_C))
+        # state() 里的 q 有 50 Hz 推送延迟：要轮询到“自己到位”才算走完，
+        # 不能等 busy 一落就马上读（13:17 那次读到 J1=0 就判差 92°）。
+        t0 = now_s()
+        err = 999.0
+        q2 = q
+        while now_s() - t0 < 180.0:
+            q2 = b.q_actual() or q2
+            err = max(abs(a - c) for a, c in zip(q2, POSE_C))
+            if err <= 1.0:
+                break
+            if b.phase() in ("aborted", "error"):
+                raise RuntimeError(f"到姿态 C 被中止：{b.phase_reason()}")
+            time.sleep(0.2)
         if err > 1.0:
             raise RuntimeError(f"到姿态 C 误差 {err:.2f}° > 1°")
         return {"moved": True, "q": q2, "err_deg": round(err, 3)}
@@ -180,9 +190,8 @@ class Cycle:
             if q_b is not None:
                 rec["settle_drift_deg"] = [round(float(y) - float(x), 3)
                                            for x, y in zip(q_a, q_b)]
-        self.log("停机完成")
-        if not self.args.auto:
-            input("    请确认前臂落在 V 槽里、没有翘头，准备好断电后按回车继续……")
+        self.log(f"停机完成；请看一眼：前臂落在 V 槽里、没有翘头？"
+                 f"（脚本不停下来等，这一步由用户事后核对，写进报告）")
         return rec
 
     def step_power_off(self, b) -> dict:
@@ -205,6 +214,8 @@ class Cycle:
                 ok = True
                 break
             time.sleep(0.5)
+        if ok:
+            self.log("检测到断电")
         if not ok:
             raise RuntimeError(f"{POWER_OFF_WAIT_S:.0f} s 内没检测到断电")
         self.log("检测到断电")
@@ -212,6 +223,10 @@ class Cycle:
         time.sleep(3.0)
         if b.ecb_alive():
             raise RuntimeError("断电确认失败：ECB 又应答了")
+        try:
+            b.disconnect_executor()
+        except Exception:  # noqa: BLE001
+            pass
         lat = cfgmod.load_disabled_latch() or {}
         self.log(f"断电确认；清理锁存文件（原来 {lat.get('disabled_latch')} / "
                  f"park_stop={lat.get('park_stop')}）")
