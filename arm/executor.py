@@ -1450,6 +1450,10 @@ class Executor:
             hold = None
             if hold_q and hold_q.get(n) is not None:
                 hold = float(hold_q[n])
+            elif pts:
+                # 没有单独的保持读数时，用 trace 最后一个点当保持位置；
+                # 这样“按停那一刻的读数”兜底也能算出回拉，而不是 None
+                hold = float(pts[-1][1])
             far = None
             for _, p in pts:
                 if far is None or (p - far[0]) * sgn > 0:
@@ -1726,6 +1730,8 @@ class Executor:
                 "hb_paused": self._hb_paused(),
             },
             "stop_backlash": self._backlash_last,
+            # 39.x：最近 60 条事件（G1 脚本按停后要取 stop_backlash 那条）
+            "recent_events": self._recent_events(60),
             "config_stale": bool(self.config_stale),
             "config_stale_msg": self.config_stale_msg,
             "limits_used": self.limit_used(),
@@ -1948,6 +1954,19 @@ class Executor:
         except Exception:  # noqa: BLE001
             pass
         return out
+
+    def _recent_events(self, n: int = 60) -> list[dict]:
+        try:
+            ring = getattr(self.session, "_ring_event", None) or []
+            out = []
+            for line in list(ring)[-n:]:
+                try:
+                    out.append(json.loads(line))
+                except Exception:  # noqa: BLE001
+                    continue
+            return out
+        except Exception:  # noqa: BLE001
+            return []
 
     def _recorder_notice(self) -> str:
         h = self.recorder_health()

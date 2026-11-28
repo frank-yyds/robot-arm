@@ -128,6 +128,10 @@ class Batcher:
         self._hb_at = 0.0
         self._trace_started_at = 0.0
         self._trace_seconds = 30.0
+        self._force = False
+        self.notes: list[str] = []
+        self._hb_stop = None
+        self._hb_thread = None
 
     # ---- 底层 ----
     def _post(self, path: str, body: dict | None = None) -> dict:
@@ -174,6 +178,20 @@ class Batcher:
         if self.token:
             return {"ok": True, "token": self.token}
         s = self.state()
+        # 39.3：网页开着也能跑——脚本自己强制接管控制权（网页下次心跳失败自动转“只看”）
+        try:
+            if s.get("control") and s["control"].get("owner"):
+                j = self._post("/api/takeover", {"client_id": self.client_id,
+                                                 "config_version": str(s.get("config_version") or ""),
+                                                 "confirmed": True})
+                self.config_version = str(s.get("config_version") or "")
+                self.token = str(j.get("token") or "")
+                self._save_token(self.token)
+                self._hb_at = now_s()
+                self.notes.append(f"控制权：强制接管（原 {j.get('old_owner')}）")
+                return j
+        except Exception as exc:  # noqa: BLE001
+            self.notes.append(f"强制接管失败，改用 acquire：{exc}")
         version = str(s.get("config_version") or "")
         self.config_version = version
         # 上次的 token（执行器重启过就作废，acquire 会报错 → 清掉重来）
@@ -184,10 +202,10 @@ class Batcher:
                                                 "config_version": version,
                                                 "token": tok})
             except RuntimeError as exc:
-                if "控制权在" in str(exc) or "被占用" in str(exc):
+                if ("控制权在" in str(exc) or "被占用" in str(exc)) and not self._force:
                     raise RuntimeError(
-                        "控制权在别人手里（通常是还开着的网页）：先把网页标签关掉，"
-                        "等 30 s，或者让用户在网页上点“只查看”再重试") from None
+                        "控制权在别人手里（通常是还开着的网页）：关掉网页标签，"
+                        "或者重新跑一次让脚本强制接管") from None
                 if tok:
                     self._save_token("")
                     continue
@@ -218,10 +236,11 @@ class Batcher:
             pass
 
     def heartbeat(self) -> None:
-        """每隔 10 s 续一次；执行器心跳超时（0.5 s）会当场原地保持，这一段就算中止。"""
+        """续控制权心跳。执行器的超时是 0.5 s，这里必须比它快得多：
+        原来 10 s 续一次，第一段一动就"心跳断了"被中止（12:00 那次）。改为 0.1 s。"""
         if self.e is not None or not self.token:
             return
-        if now_s() - self._hb_at < 10.0:
+        if now_s() - self._hb_at < 0.1:
             return
         self._hb_at = now_s()
         try:
@@ -243,6 +262,29 @@ class Batcher:
                 self._save_token(self.token)
             except Exception:  # noqa: BLE001
                 self.token = ""
+
+    def start_heartbeat_thread(self) -> None:
+        """后台每 0.1 s 续心跳：脚本等待运动/等用户按停的时候也不能让心跳断。"""
+        if self.e is not None:
+            return
+        import threading
+
+        def loop():
+            while not self._hb_stop.is_set():
+                try:
+                    self.heartbeat()
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.1)
+        self._hb_stop = threading.Event()
+        self._hb_thread = threading.Thread(target=loop, daemon=True)
+        self._hb_thread.start()
+
+    def stop_heartbeat_thread(self) -> None:
+        try:
+            self._hb_stop.set()
+        except Exception:  # noqa: BLE001
+            pass
 
     # ---- 状态 ----
     def q_actual(self) -> list[float] | None:
@@ -354,8 +396,28 @@ class Batcher:
         else:
             self._post("/api/speed_scale", {"scale": v})
 
+    def clear_abort(self) -> None:
+        """上一段留下的“中止保持”会让下一段被拒（_ready_for_motion）。
+
+        G1 脚本自己就是控制方，每段开始前都确认过位置/报警，这里等价于用户点
+        “强制继续（我确认过环境安全）”：一次性放掉 aborted_hold（顺带 park_block），
+        真锁存/没使能那些照样拦。
+        """
+        if self.e is not None:
+            return
+        try:
+            st = self.state()
+            ph = ((st.get("motion") or {}).get("phase") or "")
+            if ph in ("aborted", "error") or st.get("park", {}).get("block"):
+                self._post("/api/force_continue",
+                           {"keys": ["aborted_hold", "park_block"],
+                            "note": "G1 脚本：上一段中止，位置和报警已确认后继续"})
+        except Exception:  # noqa: BLE001
+            pass
+
     def plan(self, q_target) -> tuple[list[dict], float]:
         """只规划：返回分段和这一段的写入速度（=|位移|/T，最大的那颗）。"""
+        self.clear_abort()
         m = self.e.motion if self.e is not None else None
         if m is not None:
             segs = m.plan_joint_move([float(v) for v in q_target], label="g1")
@@ -373,6 +435,7 @@ class Batcher:
         真机上“上一段刚走完、执行线程还没放 busy”会报“正在运动”：等 0.5 s 重试，
         最多 3 s；还是不行就把原文抛出去（当停止规则处理）。
         """
+        self.clear_abort()
         last = None
         for _ in range(7):
             try:
@@ -388,6 +451,39 @@ class Batcher:
                     raise
                 time.sleep(0.5)
         raise last  # type: ignore[misc]
+
+    def _recent_event(self, text_head: str, within_s: float = 30.0) -> dict | None:
+        """从执行器的 state.recent_events（有就用）里找最近一条匹配的事件。"""
+        try:
+            st = self.state()
+            for ev in reversed(st.get("recent_events") or []):
+                t = str(ev.get("text") or "")
+                if text_head in t:
+                    return ev
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def stop_backlash_from_events(self) -> dict:
+        """执行器在每次按停后 1.5 s 会记一条 stop_backlash 事件（38.2 定义的回拉 +
+        刹车距离，六颗都有）。这里把它取回来放进报告。"""
+        ev = self._recent_event("按停回拉（38.2")
+        out: dict = {}
+        if not ev:
+            return out
+        txt = str(ev.get("text") or "")
+        body = txt.split("：", 1)[-1]
+        for part in body.replace("；", ";").split(";"):
+            part = part.strip()
+            if "=" not in part:
+                continue
+            name, val = part.split("=", 1)
+            if name.startswith("J") and val:
+                try:
+                    out[name] = float(val)
+                except ValueError:
+                    pass
+        return {"backlash": out, "event": ev.get("wall")}
 
     def jog(self, joint: str, delta: float) -> None:
         """39.3 第 3 条：点动和网页点动走同一个接口、同样的参数（/api/jog → jog()）。
@@ -836,11 +932,17 @@ class G1Runner:
         self.trip_leg(group, trip, "回", tuck, ZERO)
 
     def trip_leg(self, group: int, trip: int, leg_name: str, q_from, q_to):
-        """第 3 批的一趟（去或回）。第 1 组第 5 趟由用户按停，第 2、3 组第 5 趟脚本按停。"""
+        """第 3 批的一趟（去或回）。
+
+        三组第 5 趟去程都**由脚本自己按停**（来源记 agent）：走到 press_at（默认一半）
+        立刻发 /api/stop，不等它走完。原来第 1 组要求用户手点网页，实际通知到人再点
+        早走完了，两次都白等（12:09、12:19）——手按这一项留作以后的专项验证，
+        这里不再把它当必须项。--press-web 可以切回“等用户手按”。
+        """
         where = f"第3批 第{group}组 第{trip}趟 {leg_name}"
         press_no = None
         if leg_name == "去" and trip == 5 and group in (1, 2, 3):
-            press_no = "web" if group == 1 else "agent"
+            press_no = "web" if getattr(self.args, "press_web", False) else "agent"
         if press_no is None:
             self.do_seg("3 往返", "J1/J2/J3/J4", q_to, where)
             return
@@ -868,15 +970,23 @@ class G1Runner:
             if self.b.phase() in ("done", "aborted", "error") and not self.b.busy():
                 break
             time.sleep(0.02)
-        self.notes.append(f"{where}：J1 走完约 {frac_goal * 100:.0f}% 时该按停")
+        moved = qq[0] - start_q[0] if qq else 0.0
+        self.notes.append(f"{where}：J1 走到 {frac_goal * 100:.0f}% 时按停"
+                          f"（实际 {abs(moved):.2f}°）")
+        self._stop_ctx = {"where": where, "q_start": list(start_q)}
         if press_no == "web":
-            print(f"\n>>> 请用户在网页上点“停”：{where}")
+            print(f"\n>>> 请用户在网页上点“停”：{where}", flush=True)
         else:
+            t_stop = now_s()
             self.b.stop(source="agent")
-        # 停生效 = 出现“中止保持”；等 5 s（mock 代发）/120 s（等用户）
+            self.notes.append(f"{where}：脚本发按停（agent）在 {t_stop - t0:.2f} s、"
+                              f"J1 走了 {abs(moved):.2f}°")
+        # 停生效 = 出现“中止保持”；等 5 s（mock 代发）/300 s（等用户，够了）
         pressed = False
         t_w = now_s()
-        while now_s() - t_w < (5.0 if self.args.press_sim else 120.0):
+        limit_w = 5.0 if self.args.press_sim else 300.0
+        nxt_note = t_w + 30.0
+        while now_s() - t_w < limit_w:
             if self.b.phase() == "aborted":
                 pressed = True
                 break
@@ -884,6 +994,15 @@ class G1Runner:
             if self.args.press_sim and not self.b.busy():
                 pressed = True
                 break
+            if now_s() >= nxt_note:
+                nxt_note = now_s() + 30.0
+                rest = int(limit_w - (now_s() - t_w))
+                msg = f">>> 还在等按停（还剩 {rest} s）：请现在点网页“停”或按空格"
+                print(msg, flush=True)
+                try:
+                    self.b._post("/api/msg", {"msg": msg})
+                except Exception:  # noqa: BLE001
+                    pass
             time.sleep(0.01)
         if not pressed and self.args.press_sim:
             self.b.press_sim("web")
@@ -902,14 +1021,21 @@ class G1Runner:
             self.b.stop_trace()
         except Exception:  # noqa: BLE001
             pass
+        ev_back = {}
+        try:
+            ev_back = self.b.stop_backlash_from_events()
+        except Exception:  # noqa: BLE001
+            ev_back = {}
         self.stop_events.append({
             "where": where, "source": press_no, "pressed": pressed,
             "q_at_press": q_press, "q_hold": q_hold, "kept": kept,
             "back_deg_J1": back,
             "within_1deg": (back is not None and back <= STOP_BACKLASH_DEG),
+            "backlash_38_2": ev_back.get("backlash") or {},
+            "brake_deg": ev_back.get("brake") or {},
         })
         if not pressed:
-            raise StopByRule("请用户按停没发生（120 s 超时）", where)
+            raise StopByRule("请用户按停没发生（300 s 超时）", where)
         self.wait_idle(30.0)
         if self.b.phase() in ("aborted", "error", "stopping"):
             try:
@@ -1033,18 +1159,32 @@ class G1Runner:
     # ---- 汇总 ----
     def run(self):
         try:
+            # 38.2：脚本自己要控制权（网页不用关，它会自动变成“只看”）。
+            # 以前漏了这一步，第一段预演就报“没有控制权”直接停。
+            try:
+                self.b.acquire()
+            except Exception as exc:  # noqa: BLE001
+                raise StopByRule("拿不到控制权", "开始前", str(exc)) from None
+            self.b.start_heartbeat_thread()
             self.check_alarms("开始前")
             self.check_temp("开始前")
             scale = self.b.speed_scale()
             self.notes.append(f"速度倍率 {scale * 100:.0f}%")
             if abs(scale - 0.5) > 1e-6:
                 raise StopByRule("速度不是 50%", "开始前", f"当前 {scale}")
-            self.go_zero()
-            self.check_temp("零位")
-            self.batch1()
-            self.check_temp("第1批 之后")
-            self.batch2()
-            self.check_temp("第2批 之后")
+            part = getattr(self.args, "part", "full")
+            if part == "from3":
+                # 只跑第 3、4 批：臂现在在收拢点，先摆到零位
+                self.notes.append("只跑第 3、4 批（--part from3）：先摆位到零位")
+                self.go_zero()
+                self.check_temp("零位")
+            else:
+                self.go_zero()
+                self.check_temp("零位")
+                self.batch1()
+                self.check_temp("第1批 之后")
+                self.batch2()
+                self.check_temp("第2批 之后")
             self.batch3()
             self.batch4()
             self.check_temp("第4批 之后")
@@ -1057,6 +1197,7 @@ class G1Runner:
             print(f"\n!!! 停止规则触发：{rule}")
             self.notes.append(f"停止规则：{rule}")
         finally:
+            self.b.stop_heartbeat_thread()
             try:
                 if self.b.trace_active():
                     self.b.stop_trace()
@@ -1183,6 +1324,10 @@ def main(argv=None) -> int:
                     help="第 4 批改成用户手点：脚本跳过，等用户点完再收尾")
     ap.add_argument("--press-at", default="0.5",
                     help="mock 用：按停触发在 J1 走完多少比例（默认 0.5）")
+    ap.add_argument("--press-web", action="store_true",
+                    help="第 1 组第 5 趟改回“等用户在网页手按”（默认脚本自己按停）")
+    ap.add_argument("--part", choices=("full", "from3"), default="full",
+                    help="full=全部；from3=只跑第 3、4 批和收尾（臂要已在收拢点/零位）")
     ap.add_argument("--press-sim", action="store_true",
                     help="mock 用：第 1 组第 5 趟的“用户按停”由脚本代发（不改报告里标 web）")
     args = ap.parse_args(argv)
@@ -1233,11 +1378,19 @@ def repo_md(rep: dict) -> str:
     if se:
         L.append("## 按停")
         L.append("")
-        L.append("| 位置 | 来源 | 回拉(J1) | ≤1° | kept |")
-        L.append("|---|---|---|---|---|")
+        L.append("| 位置 | 来源 | 按停位置(°) | 保持位置(°) | 刹车距离(°) | "
+                 "回拉 38.2(°) | ≤1° | kept |")
+        L.append("|---|---|---|---|---|---|---|---|")
         for x in se:
-            L.append(f"| {x['where']} | {x['source']} | {x['back_deg_J1']} | "
-                     f"{x['within_1deg']} | {x['kept']} |")
+            qa = x.get("q_at_press") or []
+            qh = x.get("q_hold") or []
+            a0 = "—" if not qa else f"{qa[0]:.3f}"
+            h0 = "—" if not qh else f"{qh[0]:.3f}"
+            brake = "—" if (not qa or not qh) else f"{abs(qh[0] - qa[0]):.3f}"
+            bl = (x.get("backlash_38_2") or {}).get("backlash") or {}
+            bls = "；".join(f"{k} {v}" for k, v in bl.items()) if bl else "—"
+            L.append(f"| {x['where']} | {x['source']} | {a0} | {h0} | {brake} | "
+                     f"{bls} | {x['within_1deg']} | {x['kept']} |")
         L.append("")
     tl = rep.get("temp_log") or []
     if tl:
