@@ -289,9 +289,20 @@ class Batcher:
     def ecb_alive(self) -> bool:
         """G2 断电/上电检测：直接打一帧 ECB 枚举（0x00/0x02），有应答 = 通电。
 
-        不经过执行器（执行器自己也是这条 UDP 链路）；用独立的短超时 sock，
-        断电时最多等 0.5 s。
+        **执行器连着 ECB 时必须先 disconnect_executor()**：ECB/can 的回包只发给
+        先建立的那个源端口，执行器占着它的时候别人发的请求收不到回包，
+        会被误判成"断电"（15:28 那次就是这么把电机判成"只回枚举"的）。
+        断电/上电这两步 G2 已经先断开执行器；别处不要拿它当"电机好不好"的判断。
         """
+        if self.e is None:
+            try:
+                st = self._state_once()
+                if st.get("connected"):
+                    # 执行器连着：这个探法不可靠，直接返回 None 的意思由调用方处理
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        # 不经过执行器（执行器自己也是这条 UDP 链路）；用独立的短超时 sock
         import socket
         import struct
         ip = "192.168.1.30"

@@ -196,6 +196,23 @@ class Cycle:
 
     def step_power_off(self, b) -> dict:
         """等用户拉空开；用轻量握手确认 ECB 没了。"""
+        # 断电检测期间执行器必须松手：它连着 ECB 时，别的进程发的请求收不到回包
+        # （15:28 那次就是这么误判"一直没断电"的）。
+        try:
+            b.disconnect_executor()
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(1.0)
+        try:
+            st = b._state_once()
+            if st.get("connected"):
+                raise RuntimeError("执行器没有真正断开，断电检测会误判")
+            st = b._state_once()
+            self.log(f"执行器已断开（connected={st.get('connected')}），开始等断电")
+        except RuntimeError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"确认执行器断开失败：{exc}") from None
         if self.args.mode == "mock":
             self.log("mock：模拟断电")
             lat = cfgmod.load_disabled_latch() or {}
