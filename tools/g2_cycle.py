@@ -40,8 +40,8 @@ from arm import config as cfgmod  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SETTLE_S = 30.0          # 全部失能后静置多少秒，看前臂翘不翘头
-POWER_OFF_WAIT_S = 120.0
-POWER_ON_WAIT_S = 300.0
+POWER_OFF_WAIT_S = 1800.0   # 断电/上电这两步等用户操作，最多等 30 分钟
+POWER_ON_WAIT_S = 1800.0
 POSE_C = [0.0, 60.0, 30.0, 0.0, -90.0, 0.0]
 
 
@@ -209,10 +209,14 @@ class Cycle:
         self.log("请现在拉直流空开断电（脚本在等 ECB 掉线）")
         t0 = now_s()
         ok = False
+        nxt = t0 + 30.0
         while now_s() - t0 < POWER_OFF_WAIT_S:
             if not b.ecb_alive():
                 ok = True
                 break
+            if now_s() >= nxt:
+                nxt = now_s() + 30.0
+                self.log("仍在等断电（脚本每 0.5 s 探一次 ECB）")
             time.sleep(0.5)
         if ok:
             self.log("检测到断电")
@@ -255,10 +259,14 @@ class Cycle:
             return {"power_on_s": 0.0, "mock": True}
         self.log("请合闸上电（脚本在等 ECB 回来）")
         t0 = now_s()
+        nxt = t0 + 30.0
         while now_s() - t0 < POWER_ON_WAIT_S:
             if b.ecb_alive():
                 self.log("检测到上电")
                 return {"power_on_s": round(now_s() - t0, 1)}
+            if now_s() >= nxt:
+                nxt = now_s() + 30.0
+                self.log("仍在等上电（脚本每 0.5 s 探一次 ECB）")
             time.sleep(0.5)
         raise RuntimeError(f"{POWER_ON_WAIT_S:.0f} s 内没检测到上电")
 
