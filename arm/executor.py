@@ -200,6 +200,7 @@ class Executor:
         self._stop_ctx: dict = {}
         self._backlash_pending: dict | None = None
         self._backlash_last: dict = {}
+        self.scripted_stop_log: list[dict] = []
         self.park_state = cfgmod.load_park_state()
         self.end_effector = "flange"
         self.payload_kg = 0.0
@@ -1730,6 +1731,7 @@ class Executor:
                 "hb_paused": self._hb_paused(),
             },
             "stop_backlash": self._backlash_last,
+            "scripted_stop_log": list(self.scripted_stop_log),
             # 39.x：最近 60 条事件（G1 脚本按停后要取 stop_backlash 那条）
             "recent_events": self._recent_events(60),
             "config_stale": bool(self.config_stale),
@@ -2810,7 +2812,14 @@ class Executor:
             return out
         return self._start_exec(segs, False, "回零", motion=self.motion)
 
-    def move_joints(self, q, preview: bool = False, descend: bool = False) -> dict:
+    def move_joints(self, q, preview: bool = False, descend: bool = False,
+                    stop_after_s: float | None = None) -> dict:
+        """关节空间移动。
+
+        stop_after_s（38.2 按停用，可选）：执行时从**真正开始发目标**起计时，
+        到点由执行器自己发一次按停（source="agent_script"）。由执行器掌握时机，
+        不受脚本读状态的延迟影响；不传就和以前完全一样。
+        """
         self._reject_if_parking()
         if not preview:
             self._ready_for_motion()
@@ -2841,7 +2850,41 @@ class Executor:
             if guard:
                 out["shelf_guard"] = guard
             return out
-        return self._start_exec(segs, False, "move_joints", motion=self.motion)
+        res = self._start_exec(segs, False, "move_joints", motion=self.motion)
+        if stop_after_s is not None and float(stop_after_s) > 0:
+            self._schedule_scripted_stop(float(stop_after_s))
+            res["stop_after_s"] = float(stop_after_s)
+        return res
+
+    def _schedule_scripted_stop(self, delay_s: float) -> None:
+        """38.2：到点由执行器自己按停（agent_script）。
+
+        专门给 G1 脚本的“走到一半按停”用：脚本读状态有延迟，时机在脚本侧判断不准。
+        """
+        def worker():
+            t0 = time.monotonic()
+            # 等这一段真的开始发目标（motion busy）；最多等 5 s
+            while time.monotonic() - t0 < 5.0:
+                try:
+                    if self.motion and self.motion.status.get("busy"):
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.005)
+            # 关掉“心跳暂停”不算数：到点就按，不管脚本这会儿在干嘛
+            t_send = time.monotonic()
+            rest = delay_s - (t_send - t0)
+            if rest > 0:
+                time.sleep(rest)
+            try:
+                self.stop_all("脚本按停（G1 38.2）", source="agent_script")
+                self.scripted_stop_log.append({
+                    "at": time.strftime("%H:%M:%S"), "delay_s": round(delay_s, 3),
+                    "actual_s": round(time.monotonic() - t0, 3)})
+                self.scripted_stop_log = self.scripted_stop_log[-20:]
+            except Exception:  # noqa: BLE001
+                pass
+        threading.Thread(target=worker, daemon=True).start()
 
     def jog_joint(self, joint: str, delta: float, preview: bool = False) -> dict:
         """39.3 第 3 条：网页点动和 G1 脚本走同一个接口、同样的参数。
@@ -4892,9 +4935,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, EXEC.home(bool(body.get("preview", False))))
             if p == "/api/move_joints":
                 EXEC.require_control(body)
+                _sas = body.get("stop_after_s")
                 return self._json(200, EXEC.move_joints(
                     body["q"], bool(body.get("preview", False)),
-                    bool(body.get("descend", False))))
+                    bool(body.get("descend", False)),
+                    None if _sas is None else float(_sas)))
             if p == "/api/move_tcp":
                 EXEC.require_control(body)
                 return self._json(200, EXEC.move_tcp(

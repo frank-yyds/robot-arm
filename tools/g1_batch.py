@@ -442,6 +442,10 @@ class Batcher:
                 raise RuntimeError("预演没有返回分段")
         return segs, plan_speed(segs)
 
+    def set_stop_after(self, seconds: float) -> None:
+        """下一条 move_joints 让执行器自己在 N 秒后按停（38.2）。"""
+        self._stop_after_s = float(seconds)
+
     def execute(self, q_target) -> None:
         """非阻塞起一段（规划已在 plan() 里成功过；这里会再规划一次，
         但参数一样，围栏/力矩检查也再走一遍——执行器不让跳过）。
@@ -450,14 +454,19 @@ class Batcher:
         最多 3 s；还是不行就把原文抛出去（当停止规则处理）。
         """
         self.clear_abort()
+        sas = getattr(self, "_stop_after_s", None)
         last = None
         for _ in range(7):
             try:
                 if self.e is not None:
-                    self.e.move_joints([float(v) for v in q_target], preview=False)
+                    self.e.move_joints([float(v) for v in q_target], preview=False,
+                                       stop_after_s=sas)
                 else:
-                    self._post("/api/move_joints", {"q": list(q_target),
-                                                    "preview": False})
+                    body = {"q": list(q_target), "preview": False}
+                    if sas:
+                        body["stop_after_s"] = float(sas)
+                    self._post("/api/move_joints", body)
+                self._stop_after_s = None
                 return
             except Exception as exc:  # noqa: BLE001
                 last = exc
@@ -973,47 +982,24 @@ class G1Runner:
         segs, _vel = self.b.plan(tuck_q)
         # 先起记录（trace 的线程在真机上要 10–100 ms 才起来，按停那一刻才有 trace）
         self._trace_start(seconds=45.0)
-        t_start = now_s()
-        self.b.execute(tuck_q)
         total_T = float(sum(float(sg.get("T") or 0) for sg in segs) or 30.0)
         frac_goal = float(self.args.press_at or 0.5)
-        # 按停时机：以“这一段真的开始动”为 t0，等到 T×frac_goal 再发停。
-        #   起步判据：busy 且 J1 已经离开起点 2°（或者除 J1 之外别的关节在动）；
-        #   最多等 15 s 判起步；再按时间走到一半，24 节 B3 的“按停”才有意义。
-        # 以前按“位移比例”判，起点和终点一样/读到旧值时第一拍就满足，10 s 就发停、
-        # 臂还没起步（12:31 那次 30 趟第 1 组第 5 趟）。
-        t0 = now_s()
-        while now_s() - t0 < 15.0:
-            qq = self.b.q_actual()
-            if qq is not None:
-                d_j1 = abs(qq[0] - start_q[0])
-                others = max(abs(qq[i] - start_q[i]) for i in range(1, 6))
-                if self.b.busy() and (d_j1 >= 2.0 or others >= 2.0):
-                    t_start = now_s() - 0.05
-                    break
-            time.sleep(0.02)
-        target_t = t_start + max(0.3, total_T * frac_goal)
-        while now_s() < target_t:
-            if self.b.phase() in ("done", "aborted", "error") and not self.b.busy():
-                break
-            time.sleep(0.01)
-        qq = self.b.q_actual() or start_q
-        moved = qq[0] - start_q[0]
-        self.notes.append(f"{where}：段落总时长 {total_T:.1f} s，按停定在 "
-                          f"{frac_goal * 100:.0f}%（{now_s() - t_start:.1f} s），"
-                          f"J1 实际走了 {moved:+.2f}°（{start_q[0]:.1f}→{qq[0]:.1f}°）")
+        stop_after = max(0.3, total_T * frac_goal)
+        # 按停时机交给执行器（它从“开始发目标”起算，不受脚本读状态的延迟影响）：
+        # 12:31 那趟脚本还没起步就按、12:44 那趟整段走完才按，都是脚本侧判不准。
         self._stop_ctx = {"where": where, "q_start": list(start_q)}
         if press_no == "web":
             print(f"\n>>> 请用户在网页上点“停”：{where}", flush=True)
+            self.b.execute(tuck_q)
         else:
-            t_stop = now_s()
-            self.b.stop(source="agent")
-            self.notes.append(f"{where}：脚本发按停（agent）在 {t_stop - t0:.2f} s、"
-                              f"J1 走了 {abs(moved):.2f}°")
+            self.b.set_stop_after(stop_after)
+            self.b.execute(tuck_q)
+            self.notes.append(f"{where}：段落总时长 {total_T:.1f} s，执行器在 "
+                              f"{stop_after:.1f} s（{frac_goal * 100:.0f}%）时自己按停")
         # 停生效 = 出现“中止保持”；等 5 s（mock 代发）/300 s（等用户，够了）
         pressed = False
         t_w = now_s()
-        limit_w = 5.0 if self.args.press_sim else 300.0
+        limit_w = 5.0 if self.args.press_sim else 60.0
         nxt_note = t_w + 30.0
         while now_s() - t_w < limit_w:
             if self.b.phase() == "aborted":
@@ -1061,6 +1047,8 @@ class G1Runner:
             if ev_back.get("backlash"):
                 break
             time.sleep(0.2)
+        if press_no == "agent":
+            press_no = "agent_script"
         self.stop_events.append({
             "where": where, "source": press_no, "pressed": pressed,
             "q_at_press": q_press, "q_hold": q_hold, "kept": kept,
@@ -1070,7 +1058,8 @@ class G1Runner:
             "brake_deg": ev_back.get("brake") or {},
         })
         if not pressed:
-            raise StopByRule("请用户按停没发生（300 s 超时）", where)
+            raise StopByRule("按停没发生（等 60 s 没进入中止保持）", where,
+                             f"段落总时长 {total_T:.1f} s、按停定在 {stop_after:.1f} s")
         self.wait_idle(30.0)
         if self.b.phase() in ("aborted", "error", "stopping"):
             try:
