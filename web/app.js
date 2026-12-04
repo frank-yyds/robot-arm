@@ -958,8 +958,18 @@ function updateUI(s) {
   }
   $('btn-reenable').disabled = !s.connected || !owner || busy || dragActive || unsafe || stale;
   $('btn-clear-errors').disabled = !s.connected || !owner || busy || dragActive;
-  $('btn-park').disabled = !s.connected || !owner || busy || dragActive || unsafe ||
+  // 41.2 第 7 条：金属臂配置关掉了“停机回搁架”（auto_park_disabled），按钮灰掉、写明原因
+  const parkOff = !!(s.park && s.park.auto_park_disabled);
+  $('btn-park').disabled = parkOff || !s.connected || !owner || busy || dragActive || unsafe ||
     stale || s.end_effector !== 'flange';
+  const pah = $('park-auto-hint');
+  if (pah) {
+    pah.style.display = parkOff ? 'block' : 'none';
+    pah.textContent = parkOff
+      ? ('这一套配置关掉了停机回搁架：' + (s.park.auto_park_disabled_reason || '新搁架没建好') +
+         '。停机只能用“扶持停机”。')
+      : '';
+  }
   $('btn-park-teach').disabled = !s.connected || !owner || busy || dragActive || unsafe ||
     stale || !s.startup_done || s.end_effector !== 'flange';
   const pblk = (s.park && s.park.block) || null;

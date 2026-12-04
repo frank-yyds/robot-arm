@@ -66,7 +66,8 @@ class Fence:
                  reach_mm: float = 490.0,
                  base_r_mm: float = 90.0,
                  base_z_mm: float = 200.0,
-                 workspace: dict | None = None):
+                 workspace: dict | None = None,
+                 bodies: list | None = None):
         self.robot = robot
         self.ground_mm = ground_mm
         self.tcp_mm = tcp_mm
@@ -77,10 +78,25 @@ class Fence:
         self.workspace = workspace or {
             "x": [-200.0, 600.0], "y": [-400.0, 400.0], "enabled": False,
         }
+        # 41.1：金属臂的围栏体放在 joints.json 的 fence_bodies 里（零位 B 系），
+        # 不写死在代码里；没有就用旧臂这一份。
+        self.custom_bodies = bodies or None
         self.bodies = self._build_bodies()
 
     def _build_bodies(self) -> list[Body]:
         z = self.robot.zero_origins
+        if self.custom_bodies:
+            out = []
+            for row in self.custom_bodies:
+                name, link = str(row["name"]), str(row["link"])
+                origin = z[link]
+                out.append(Body(name, link,
+                                np.asarray(row["p0"], float) - origin,
+                                np.asarray(row["p1"], float) - origin,
+                                float(row["r"]),
+                                ground=bool(row.get("ground", True)),
+                                reach=bool(row.get("reach", True))))
+            return out
         # (name, link, p0_B zero pose, p1_B, radius)
         raw = [
             ("J1_PR60", "link1", (0, 0, 84.5), (0, 0, 148.8), 40.0),
@@ -150,6 +166,10 @@ class Fence:
             if b.reach:
                 for p in (p0, p1):
                     max_reach = max(max_reach, math.hypot(p[0], p[1]))
+            # 41.1：金属臂的围栏体是 PC 按圆柱给的（§6），全套管端点的 480 水平距离会误报，
+            # 这一套只按 §9 第 4 条查“手腕到 J1 轴 ≤490”（下面那一行，两套都查）。
+            if self.custom_bodies:
+                continue
 
         # 探针是工具，不参加“运动件离地 25 mm”（TCP 另有 20/5 mm 规则）；
         # 探针锥面最低点只作为显示用的参考值，见 probe_min_z()。

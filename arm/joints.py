@@ -614,9 +614,14 @@ class JointBus:
         else:
             bad.append("读不到速度限制值")
         # P08-2/P08-6：J2 阈值跟 #0/#16 支架材料走（PLA 4.5 A / PETG100 6.5 A）
+        # 41.2 第 4 条（金属臂）：6 A 档 6.5 A、8 A 档 8.5 A
         limit = c.current_check_max_a
         if name == "J2":
-            limit = 6.5 if c.j2_bracket.upper() == "PETG100" else 4.5
+            b = c.j2_bracket.upper()
+            if b in ("6A", "8A"):
+                limit = 6.5 if b == "6A" else 8.5
+            else:
+                limit = 6.5 if b == "PETG100" else 4.5
         if limit is not None:
             if tel.current_limit_a is None:
                 bad.append("读不到限流值")

@@ -43,6 +43,39 @@ END_EFFECTORS: dict[str, list[tuple[float, float, float, float]]] = {
 }
 PAYLOAD_CENTER_MM = 139.15             # 夹持中心（法兰系）
 
+# 41.1 / §8：金属臂（名义版）的质点表（link 系，零位和 B 系平行）。
+# 来源：运动学参数_金属臂.md §8 的 gen:lumps 表（CAD 体积 × 密度 + 电机标称值）。
+# 只进 mock；实测版来了照 PC 的数改。
+MASSES_METAL: dict[str, list[tuple[float, float, float, float]]] = {
+    "link1": [(0.00, -3.46, -18.70, 1.821)],
+    "link2": [(0.00, -1.71, 84.82, 0.880)],
+    "link3": [(0.00, 4.95, 75.44, 0.844)],
+    "link4": [(0.02, 73.35, -4.00, 0.293)],
+    "link5": [(-0.03, -3.78, 73.42, 0.267)],
+    "link6": [(0.00, 25.50, 0.00, 0.020)],
+}
+# §8 末端：探针 v2 0.025 kg 在工具轴 30；夹爪 v2 0.450 kg 在 68（和旧臂一样）；负载在夹持中心
+END_EFFECTORS_METAL: dict[str, list[tuple[float, float, float, float]]] = {
+    "flange": [],
+    "probe": [(0.0, 0.0, 30.0, 0.025)],
+    "gripper": [(0.0, 0.0, 68.0, 0.450)],
+}
+
+# 18.2 容量（N·m）。旧臂：J2 = min(支架, 限流×Kt)；J3 额定；J4/J5 Lite 额定。
+# 41.1 / §8 金属臂：支架全是金属，J2 = min(额定 22.9, 限流 × 1.91)，不再按 PLA/PETG 支架取。
+CAPACITY_J2_RATED = 22.9
+
+
+def model_of(kind: str | None = None) -> dict:
+    """41.1：按配置名（old / metal）取质点表和末端。
+
+    kind=None 或 "old" → 旧臂（18.2 原表）；"metal" → 金属臂（§8）。
+    """
+    if str(kind or "old").lower() == "metal":
+        return {"masses": MASSES_METAL, "end_effectors": END_EFFECTORS_METAL,
+                "j2_metal": True}
+    return {"masses": MASSES, "end_effectors": END_EFFECTORS, "j2_metal": False}
+
 CAPACITY_J2_PLA = 8.0                  # #0/#16 支架 PLA 按 8 N·m（P08-9）
 CAPACITY_J2_PETG = 12.0                # 换 PETG 100% 后按 12
 CAPACITY_J2_KT = 1.91                  # PR60 标准 Kt
@@ -60,19 +93,25 @@ def _checked_indices() -> list[int]:
 
 
 def torques(robot, q_deg, end_effector: str = "flange",
-            payload_kg: float = 0.0) -> np.ndarray:
-    """返回 6 个关节的重力力矩（N·m），按 J1…J6 顺序。"""
-    if end_effector not in END_EFFECTORS:
+            payload_kg: float = 0.0, model: dict | None = None) -> np.ndarray:
+    """返回 6 个关节的重力力矩（N·m），按 J1…J6 顺序。
+
+    model=None 用旧臂的质点表；model = `model("metal")` 用金属臂的（41.1）。
+    """
+    model = model or model_of(None)
+    masses = model["masses"]
+    ends = model["end_effectors"]
+    if end_effector not in ends:
         raise KeyError(f"未知末端配置 {end_effector}")
     f = robot.fk_frames(q_deg)
     # 每个质点归属到 link；只有关节 i 的下游（link i+1 … flange）会动
     nodes: list[tuple[str, np.ndarray, float]] = []
-    for link, ms in MASSES.items():
+    for link, ms in masses.items():
         T = f[link]
         for x, y, z, m in ms:
             nodes.append((link, T @ np.array([x, y, z, 1.0]), m))
     Tf = f["flange_link"]
-    for x, y, z, m in END_EFFECTORS[end_effector]:
+    for x, y, z, m in ends[end_effector]:
         nodes.append(("flange_link", Tf @ np.array([x, y, z, 1.0]), m))
     if payload_kg:
         nodes.append(("flange_link",
@@ -88,8 +127,9 @@ def torques(robot, q_deg, end_effector: str = "flange",
         a = T[:3, :3] @ robot.joints[f"J{i + 1}"].axis
         a = a / max(float(np.linalg.norm(a)), 1e-12)
         s = 0.0
+        downstream = set(distal[i:])
         for link, p, m in nodes:
-            if link not in distal[i:]:
+            if link not in downstream:
                 continue
             r = p[:3] - o
             s += m * float(np.cross(a, r)[2])
@@ -98,17 +138,21 @@ def torques(robot, q_deg, end_effector: str = "flange",
 
 
 def capacities(limit_a: dict | None = None, kt: dict | None = None,
-               j2_bracket: str = "PLA") -> dict:
+               j2_bracket: str = "PLA", j2_metal: bool = False) -> dict:
     """各关节容量（N·m）。
 
     limit_a：回读限流（A）；kt：18.4 标定结果；j2_bracket：`PLA`（8 N·m）
     或 `PETG100`（12 N·m），见 18.2 容量表 / P08-9。
+    j2_metal=True（41.1 / §8 金属臂）：支架都是金属，J2 = min(额定 22.9, 回读限流 × 1.91)。
     """
     limit_a = limit_a or {}
     kt = kt or {}
     j2_a = float(limit_a.get("J2") or 4.0)
-    bracket = (CAPACITY_J2_PETG if str(j2_bracket).upper() == "PETG100"
-               else CAPACITY_J2_PLA)
+    if j2_metal:
+        bracket = CAPACITY_J2_RATED
+    else:
+        bracket = (CAPACITY_J2_PETG if str(j2_bracket).upper() == "PETG100"
+                   else CAPACITY_J2_PLA)
     cap = {
         "J1": math.inf,
         "J2": min(bracket, j2_a * CAPACITY_J2_KT),
@@ -128,10 +172,12 @@ def capacities(limit_a: dict | None = None, kt: dict | None = None,
 
 def check_q(robot, q_deg, end_effector: str = "flange", payload_kg: float = 0.0,
             limit_a: dict | None = None, kt: dict | None = None,
-            margin: float = CHECK_MARGIN, j2_bracket: str = "PLA") -> list[dict]:
-    """单个姿态的预检；返回超限项（空 = 通过）。"""
-    tau = torques(robot, q_deg, end_effector, payload_kg)
-    cap = capacities(limit_a, kt, j2_bracket)
+            margin: float = CHECK_MARGIN, j2_bracket: str = "PLA",
+            model: dict | None = None) -> list[dict]:
+    """单个姿态的预检；返回超限项（空 = 通过）。model 见 `torques`。"""
+    model = model or model_of(None)
+    tau = torques(robot, q_deg, end_effector, payload_kg, model)
+    cap = capacities(limit_a, kt, j2_bracket, bool(model.get("j2_metal")))
     bad = []
     for i in _checked_indices():
         name = f"J{i + 1}"
@@ -152,12 +198,13 @@ def check_q(robot, q_deg, end_effector: str = "flange", payload_kg: float = 0.0,
 
 def check_path(robot, points, end_effector: str = "flange", payload_kg: float = 0.0,
                limit_a: dict | None = None, kt: dict | None = None,
-               margin: float = CHECK_MARGIN, j2_bracket: str = "PLA") -> list[dict]:
+               margin: float = CHECK_MARGIN, j2_bracket: str = "PLA",
+               model: dict | None = None) -> list[dict]:
     """整条路径预检；points 是插补点列表（每个 6 个关节角）。"""
     bad = []
     for idx, q in enumerate(points):
         for item in check_q(robot, q, end_effector, payload_kg, limit_a, kt,
-                            margin, j2_bracket):
+                            margin, j2_bracket, model):
             item["index"] = idx
             bad.append(item)
     return bad
@@ -165,10 +212,11 @@ def check_path(robot, points, end_effector: str = "flange", payload_kg: float = 
 
 def hold_ratios(robot, q_deg, end_effector: str = "flange", payload_kg: float = 0.0,
                 limit_a: dict | None = None, kt: dict | None = None,
-                j2_bracket: str = "PLA") -> dict:
+                j2_bracket: str = "PLA", model: dict | None = None) -> dict:
     """保持看护：各关节 |τ| / 容量。"""
-    tau = torques(robot, q_deg, end_effector, payload_kg)
-    cap = capacities(limit_a, kt, j2_bracket)
+    model = model or model_of(None)
+    tau = torques(robot, q_deg, end_effector, payload_kg, model)
+    cap = capacities(limit_a, kt, j2_bracket, bool(model.get("j2_metal")))
     out = {}
     for i in _checked_indices():
         name = f"J{i + 1}"

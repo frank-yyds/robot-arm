@@ -30,11 +30,27 @@ URDF / FK / IK / 围栏             arm/kinematics.py, arm/fence.py
 
 ## 快速开始
 
+**41.1（2026-12-04）：启动必须选一套配置，不选就不启动。** 两套并存：
+
+| 名字 | 配置目录 | URDF |
+|---|---|---|
+| `old` | `config/`（和以前一样，内容没动） | `urdf/gluon_2l6_4l3.urdf` |
+| `metal` | `config/metal/`（名义版，**只能 mock**） | `urdf/gluon_2l6_metal.urdf` |
+
+选法：命令行 `--arm old|metal`，或者环境变量 `ARM_CONFIG=old|metal`（进程一启动就生效，
+run 脚本和自检也一样）。选了哪个写进日志和 `/api/config` 的 `machine`。
+
 ```bash
 cd arm-control
-python3 -m arm.executor --port 8770          # 真机，浏览器打开 http://127.0.0.1:8770/
-python3 -m arm.executor --mock --port 8770   # 无硬件模拟
+python3 -m arm.executor --arm old --port 8770                 # 旧臂，真机
+python3 -m arm.executor --arm old --mock --port 8770          # 旧臂，无硬件模拟
+python3 -m arm.executor --arm metal --mock --port 8770        # 金属臂（只允许 mock）
+ARM_CONFIG=metal python3 tools/metal_selfcheck.py             # 41.3 自检
+tools/reg16_4a_run.sh --arm old                               # 16.4a 全套（必须给 --arm）
 ```
+
+不选（或 `ARM_CONFIG` 写了不认识的名字）→ 执行器打印原因、退出码 2，不启动。
+`metal` 不带 `--mock` → 也拒绝启动（41.1：金属臂只进 mock，上真臂等 PC 实测版）。
 
 - 执行器只读 `config/executor.json` 里的 ECB IP、端口、绑定地址、目录；搬到 Linux 小主机只改这个文件。
 - 网页只是执行器的一个客户端；关掉网页执行器仍在跑。网页不直接发 CAN/UDP。
@@ -52,7 +68,15 @@ python3 -m arm.executor --mock --port 8770   # 无硬件模拟
 | `config/kt.json` | 18.4 Kt 标定结果（`kt_eff`/`offset`/`r2`/日期）；标定后自动热重载 |
 | `urdf/gluon_2l6_4l3.urdf` | 运动学唯一数据源（m；程序内换 mm） |
 
-`config_version` = joints.json + tcp.json + URDF 三个文件的 sha256 前 12 位。客户端拿控制权时比对，不一致拒绝一切运动命令。校准时 `zero_date`/`sign` 会改 joints.json，执行器会刷新版本，网页自动重新拿控制权。
+`config_version` = joints.json + tcp.json + URDF 三个文件的 sha256 前 12 位（按选中的配置算）。
+
+`config/metal/`（41.2，数都照 `运动学参数_金属臂.md`）：`joints.json`（§3 关节表、§7 限位、
+§8 限流：J2 6 A 且 `j2_bracket="6A"` → 启动阈值 6.5 A；围栏体 `fence_bodies`；`tcp_presets_expected`）、
+`tcp.json`（L 不变；probe 仍是 40.4 实测 89.0，和 §4 的 90 对不上，启动时打一条提醒）、
+`park.json`（§9 的 P / 收拢点；`auto_park_disabled=true` → 停机回搁架关掉，只能扶持停机，
+网页停机按钮灰掉并写明原因；空闲 10 分钟自动停机也只报警、不动臂，等 PC 定）。
+`urdf/gluon_2l6_metal.urdf` 是 PC 给的原件用 `tools/metal_urdf_import.py` 只改了名字
+（base_link→base、joint1..6→J1..J6、joint6-flange→flange、flange→flange_link），几何没动。客户端拿控制权时比对，不一致拒绝一切运动命令。校准时 `zero_date`/`sign` 会改 joints.json，执行器会刷新版本，网页自动重新拿控制权。
 
 ## 16.3 网页校准（J6 → J5 → J4 → J3 → J2 → J1）
 

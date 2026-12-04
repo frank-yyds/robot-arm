@@ -130,6 +130,12 @@ class Joint:
     velocity: float = 0.0
 
 
+# 41.1：PC 生成的 metal URDF（gluon_2l6_metal.urdf）用的是 ROS 那一套名字
+#   （base_link / joint1..6 / flange）。收进 urdf/ 时用 tools/metal_urdf_import.py
+#   改成程序内部的名字（base / J1..J6 / flange_link），几何不变；RobotModel 不认别名。
+FLANGE_JOINT = "flange"      # 法兰固定关节的名字在旧、新 URDF 里都叫 flange
+
+
 class RobotModel:
     """从 URDF 读一条串联链：base → J1..J6 → flange → tcp_*。"""
 
@@ -164,8 +170,8 @@ class RobotModel:
             "d4": float(j["J2"].origin[1, 3] + j["J4"].origin[1, 3]
                         + j["J5"].origin[1, 3]),
             "d5": float(j["J6"].origin[2, 3]),
-            "d6": float(j["flange"].origin[1, 3]),
-            "R6F": j["flange"].origin[:3, :3].copy(),
+            "d6": float(j[FLANGE_JOINT].origin[1, 3]),
+            "R6F": j[FLANGE_JOINT].origin[:3, :3].copy(),
         }
 
     # ---------------- 解析 ----------------

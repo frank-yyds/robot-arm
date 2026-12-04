@@ -40,6 +40,7 @@ import math
 import mimetypes
 import secrets
 import struct
+import sys
 import threading
 import time
 import traceback
@@ -108,9 +109,12 @@ class Executor:
             [self.joint_cfg[n].safe_limits_deg[0] for n in self.robot.joint_names],
             [self.joint_cfg[n].safe_limits_deg[1] for n in self.robot.joint_names],
         )
-        self.fence = Fence(self.robot, workspace={
-            "x": [-200.0, 600.0], "y": [-400.0, 400.0], "enabled": False,
-        })
+        self.fence = Fence(self.robot,
+                           workspace=(cfgmod.load_joints().get("fence_workspace")
+                                      or {"x": [-200.0, 600.0], "y": [-400.0, 400.0],
+                                          "enabled": False}),
+                           bodies=cfgmod.load_joints().get("fence_bodies"))
+        self._check_tcp_presets()
 
         self.bus = None
         self.motion: Motion | None = None
@@ -220,6 +224,8 @@ class Executor:
         self._idle_blocked_reason = ""
         self._on_shelf = False
         self.j2_bracket = str(getattr(self.joint_cfg.get("J2"), "j2_bracket", "PLA"))
+        # 41.1：质点表按配置选（old / metal），和 j2_bracket 一起给运动层
+        self.mass_model = gravity.model_of(cfgmod.machine())
         # 24 节 A3b：保持失效检测 / A5：状态/命令记录
         self.hold_guard = {"active": False, "hist": {}, "resent": {},
                            "resend_dist": {}, "since": None}
@@ -266,18 +272,37 @@ class Executor:
         # URDF 也可能变了：重连时整条链重建，Fence/预演一起换
         ws = getattr(self.fence, "workspace", None)
         self.robot = RobotModel(cfgmod.URDF, cfgmod.tcp_presets())
-        self.fence = Fence(self.robot, workspace=ws)
+        # 41.1：金属臂的围栏体也在 joints.json 的 fence_bodies 里，换了要一起换
+        self.fence = Fence(self.robot, workspace=ws,
+                           bodies=cfgmod.load_joints().get("fence_bodies"))
+        self.park_cfg = cfgmod.load_park()
         self.preview_bus = VirtualJointBus(self.joint_cfg)
         self.preview_motion.bus = self.preview_bus
         self.preview_motion.robot = self.robot
         self.preview_motion.fence = self.fence
         self.preview_motion.limits = (list(self.limits[0]), list(self.limits[1]))
         self.j2_bracket = str(getattr(self.joint_cfg.get("J2"), "j2_bracket", "PLA"))
+        self.mass_model = gravity.model_of(cfgmod.machine())
         self.cache = {}
         self.preview = None
         self.pending = None
         self._home_preview = None
         self._sync_motion_params()
+
+    def _check_tcp_presets(self) -> None:
+        """41.1 / 41.3：配置里的 TCP 预设 L 和 PC 给的数（§4/§5）对不上就启动时记一条。"""
+        want = cfgmod.load_joints().get("tcp_presets_expected") or {}
+        self.tcp_preset_problems: list[str] = []
+        for name, exp in want.items():
+            got = (self.robot.tcp_presets or {}).get(name)
+            if not got:
+                self.tcp_preset_problems.append(f"少了 TCP 预设 {name}")
+                continue
+            if abs(float(got.get("L_mm", 0.0)) - float(exp)) > 0.01:
+                self.tcp_preset_problems.append(
+                    f"TCP {name} 的 L={got.get('L_mm')}，应为 {exp}")
+        if self.tcp_preset_problems:
+            print("[config] 注意：" + "；".join(self.tcp_preset_problems), flush=True)
 
     def use_actual(self) -> bool:
         return bool(self.connected and self.motion is not None
@@ -297,6 +322,8 @@ class Executor:
         return {
             "config_version": self.config_version,
             "web_version": self._read_web_version(),
+            # 41.1：选的是哪一套配置（old / metal），网页据此决定能开哪些按钮
+            "machine": cfgmod.machine(),
             **self.config_info,
             "exec_mode": self.exec_mode,
             "default_exec_mode": self.cfg.get("default_exec_mode", "preview"),
@@ -1544,6 +1571,21 @@ class Executor:
             return
         self._idle_triggered = True
         self._idle_last_trigger_at = time.monotonic()
+        if self.park_config().get("auto_park_disabled"):
+            # 41.2 第 7 条：这一套配置关掉了停机回搁架（新搁架 v4 没建）。
+            # 网页空“回零位”和“自动停机”冲突：PC 的“回零位”和 README 的“先抬高再回零”
+            # 不是同一件事（README 那套是带搁架拖出的，这里没有搁架），所以不自己发挥：
+            # 只报警、保持原样，写进回报等 PC 定。
+            text = ("空闲 10 分钟：这一套配置关掉了停机回搁架，自动停机没有执行"
+                    "（保持原位置；等待 PC 定改回零位还是别的动作）")
+            self._idle_blocked_reason = text
+            self.msg = text
+            if self.recorder:
+                try:
+                    self.recorder.command("idle_blocked", text)
+                except Exception:  # noqa: BLE001
+                    pass
+            return
         on_shelf = bool(self._on_shelf)
         if on_shelf:
             text = "空闲 10 分钟，自动失能（臂在搁架上）"
@@ -1933,6 +1975,11 @@ class Executor:
         poses["pre"] = pre_q
         pk["poses"] = poses
         pk["pre_wrist_ignored"] = changed
+        # 41.1：金属臂配置关掉"停机回搁架"（auto_park_disabled），只能扶持停机
+        if pk.get("auto_park_disabled"):
+            problems.append(
+                "金属臂配置关掉了停机回搁架（auto_park_disabled）：新搁架 v4 等 PC 实测版再建，"
+                "现在只能扶持停机")
         pk["park_consistency"] = {"ok": not problems, "problems": problems}
         pk["contact_j4_z"] = pk.get("contact_j4_z")
         pk["contact_j4_z_at"] = pk.get("contact_j4_z_at")
@@ -2445,12 +2492,14 @@ class Executor:
             m.limit_a = {k: v for k, v in limits.items() if v is not None}
             m.kt = self.kt
             m.j2_bracket = self.j2_bracket
+            m.mass_model = self.mass_model
             m.speed_scale = float(self.speed_scale)
 
     def capacities(self) -> dict:
         cap = gravity.capacities(
             {k: v for k, v in self.current_limits().items() if v is not None},
-            self.kt, self.j2_bracket)
+            self.kt, self.j2_bracket,
+            bool((self.mass_model or {}).get("j2_metal")))
         return {k: (None if not math.isfinite(v) else round(float(v), 3))
                 for k, v in cap.items()}
 
@@ -2490,7 +2539,7 @@ class Executor:
         try:
             ratios = gravity.hold_ratios(self.robot, q, self.end_effector, self.payload_kg,
                                          {k: v for k, v in self.current_limits().items() if v},
-                                         self.kt, self.j2_bracket)
+                                         self.kt, self.j2_bracket, self.mass_model)
         except Exception:  # noqa: BLE001
             return
         mx = max([v for v in ratios.values() if v is not None] or [0.0])
@@ -2555,7 +2604,7 @@ class Executor:
                 bad = gravity.check_q(
                     self.robot, q, self.end_effector, self.payload_kg,
                     {k: v for k, v in self.current_limits().items() if v},
-                    self.kt, j2_bracket=self.j2_bracket)
+                    self.kt, j2_bracket=self.j2_bracket, model=self.mass_model)
                 if bad and not reason:
                     b0 = bad[0]
                     reason = (f"力矩：{b0['joint']} {b0['tau']:+.2f} N·m "
@@ -5156,7 +5205,22 @@ def main(argv=None) -> int:
     ap.add_argument("--config", default=None,
                     help="执行器配置文件（默认 config/executor.json）。"
                          "28.3 第 2 条：笔记本上用它指仓库外的 mock-only 配置")
+    ap.add_argument("--arm", default=None, choices=["old", "metal"],
+                    help="41.1：选哪一套配置——old 旧臂（打印件）/ metal 金属臂（名义版，只进 mock）。"
+                         "不写就读环境变量 ARM_CONFIG；两个都没有就不启动")
     args = ap.parse_args(argv)
+
+    # 41.1：启动时必须明确选一套配置，不设默认值
+    try:
+        arm = cfgmod.select(args.arm)
+    except cfgmod.MachineNotSelected as exc:
+        print(f"✗ 不启动：{exc}", file=sys.stderr)
+        return 2
+    print(f"配置：{arm}（{cfgmod.CONFIG_DIR}/，URDF {cfgmod.URDF.name}）", flush=True)
+    if arm == "metal" and not args.mock:
+        print("✗ 不启动：金属臂配置这一轮只能在 mock 里用（41.1；上真臂等 PC 的实测版，41.4）",
+              file=sys.stderr)
+        return 2
 
     if args.config:
         import json as _json

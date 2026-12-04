@@ -135,6 +135,8 @@ class Motion:
         self.limit_a: dict[str, float] = {}
         self.kt: dict = {}
         self.j2_bracket = "PLA"          # P08-9：PLA 8 N·m / PETG100 12 N·m
+        # 41.1：旧臂 / 金属臂质点表（执行器刷新时覆盖；自检直接造 Motion 也不出错）
+        self.mass_model = gravity.model_of(None)
         self._stop = threading.Event()
         self._stop_reason = "用户按停"
         self._lock = threading.RLock()
@@ -196,10 +198,12 @@ class Motion:
         """18.2 预检：单个姿态，返回超限项。"""
         return gravity.check_q(self.robot, q, self.end_effector,
                                self.payload_kg, self.limit_a, self.kt,
-                               j2_bracket=self.j2_bracket)
+                               j2_bracket=self.j2_bracket,
+                               model=getattr(self, "mass_model", None))
 
     def capacities(self) -> dict:
-        return gravity.capacities(self.limit_a, self.kt, self.j2_bracket)
+        return gravity.capacities(self.limit_a, self.kt, self.j2_bracket,
+                                  bool((getattr(self, "mass_model", None) or {}).get("j2_metal")))
 
     def start_problem(self, q) -> str | None:
         """16.4 第 11 条：把当前实际姿态也过一次围栏。"""

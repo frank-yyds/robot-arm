@@ -61,16 +61,19 @@ def _torque_max_ratio(motion, q0, q1, step=0.5) -> dict:
     q1 = np.asarray(q1, float)
     d = float(np.max(np.abs(q1 - q0)))
     n = max(1, int(math.ceil(d / step)))
+    mass_model = getattr(motion, "mass_model", None) or gravity.model_of(None)
     cap = gravity.capacities(
         {k: v for k, v in (motion.limit_a or {}).items() if v is not None},
         getattr(motion, "kt", {}) or {},
-        getattr(motion, "j2_bracket", "PLA"))
+        getattr(motion, "j2_bracket", "PLA"),
+        bool(mass_model.get("j2_metal")))
     out = {"max_ratio": 0.0, "joint": "", "tau": 0.0, "capacity": None,
            "q": None, "points": n + 1}
     for k in range(n + 1):
         q = q0 + (q1 - q0) * (k / n)
         tau = gravity.torques(motion.robot, q, motion.end_effector,
-                              float(getattr(motion, "payload_kg", 0.0) or 0.0))
+                              float(getattr(motion, "payload_kg", 0.0) or 0.0),
+                              mass_model)
         for i in (1, 2, 3, 4):
             name = f"J{i + 1}"
             c = cap.get(name)
@@ -157,7 +160,8 @@ def plan_sweep(motion, joint: str, start: float | None = None,
 
 def fit_sweep(samples: list[dict], joint: str, robot,
               end_effector: str = "flange", payload_kg: float = 0.0,
-              nominal_kt: float | None = None) -> dict:
+              nominal_kt: float | None = None,
+              model: dict | None = None) -> dict:
     """I = k·τ(q+δ) + f·dir + c；δ 网格搜索，线性最小二乘拟合其余三项。"""
     job = SWEEP_JOBS[str(joint).upper()]
     idx = job["index"]
@@ -191,7 +195,7 @@ def fit_sweep(samples: list[dict], joint: str, robot,
             q2 = list(r["q"])
             q2[idx] += delta
             taus[j] = float(gravity.torques(robot, q2, end_effector,
-                                            float(payload_kg or 0.0))[idx])
+                                            float(payload_kg or 0.0), model)[idx])
         A = np.column_stack([taus, dirs, np.ones(len(keep))])
         try:
             with np.errstate(all="ignore"):
@@ -374,7 +378,8 @@ class SweepRunner:
             st["phase"] = "fit"
             fit = fit_sweep(self.samples, self.joint, ex.robot,
                             ex.end_effector, float(ex.payload_kg or 0.0),
-                            SWEEP_JOBS[self.joint].get("nominal_kt"))
+                            SWEEP_JOBS[self.joint].get("nominal_kt"),
+                            getattr(ex, "mass_model", None))
             st["fit"] = fit
             if self.save and fit.get("ok"):
                 data = dict(getattr(ex, "kt", {}) or {})

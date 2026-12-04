@@ -1,0 +1,336 @@
+{
+ "_comment": "金属臂配置（41.1 / 41.2，名义版，2026-12-04）。只进 mock；上真臂等 PC 实测版（41.4）。运动学 = urdf/gluon_2l6_metal.urdf（PC 给的原件只改了 base_link/jointN/joint6-flange/flange 这几个名字）；数都照 运动学参数_金属臂.md。sign 标“未核”，真臂上失能手拨核过才改。",
+ "gear_ratio": 36.0,
+ "joint_order": [
+  "J1",
+  "J2",
+  "J3",
+  "J4",
+  "J5",
+  "J6"
+ ],
+ "joints": {
+  "J1": {
+   "id": 1,
+   "sn4": "2D55",
+   "model": "QDD-PR60-36",
+   "sign": -1,
+   "offset_deg": 0.0,
+   "eeprom_limits_deg": [
+    -140.0,
+    140.0
+   ],
+   "soft_limits_deg": [
+    -135.0,
+    135.0
+   ],
+   "eeprom_speed_limit_out_deg_s": 60.0,
+   "motion_speed_deg_s": 20.0,
+   "motion_accel_time_s": 0.5,
+   "required_current_limit_a": 3.0,
+   "current_check_max_a": 3.5,
+   "zero_date": "",
+   "note": "41.2 §3：预计不反（壳体固定在底座、法兰朝上带臂转，两次抵消）。sign 未核；零位未设。J1 没有机械限位，只受线缆限制。",
+   "sign_checked": false,
+   "safe_limits_deg": [
+    -133.0,
+    133.0
+   ]
+  },
+  "J2": {
+   "id": 2,
+   "sn4": "9F2E",
+   "model": "QDD-PR60-36",
+   "sign": -1,
+   "offset_deg": 0.0,
+   "eeprom_limits_deg": [
+    -95.0,
+    95.0
+   ],
+   "soft_limits_deg": [
+    -90.0,
+    90.0
+   ],
+   "eeprom_speed_limit_out_deg_s": 60.0,
+   "motion_speed_deg_s": 20.0,
+   "motion_accel_time_s": 0.5,
+   "required_current_limit_a": 6.0,
+   "current_check_max_a": null,
+   "zero_date": "",
+   "note": "41.2 §8：限流改 6 A（探针/空法兰余量约 2×；带爪抓东西之前改 8 A）。容量 = min(额定 22.9, 限流×1.91)，不再按 j2_bracket 取。启动阈值由 j2_bracket 推出：6.5 A（6 A 档）/ 8.5 A（8 A 档）。",
+   "sign_checked": false,
+   "safe_limits_deg": [
+    -88.0,
+    88.0
+   ],
+   "j2_bracket": "6A",
+   "capacity_j2_rated_nm": 22.9,
+   "capacity_j2_kt": 1.91
+  },
+  "J3": {
+   "id": 3,
+   "sn4": "D2C4",
+   "model": "QDD-NE30-36",
+   "sign": -1,
+   "offset_deg": 0.0,
+   "eeprom_limits_deg": [
+    -132.0,
+    132.0
+   ],
+   "soft_limits_deg": [
+    -127.0,
+    127.0
+   ],
+   "eeprom_speed_limit_out_deg_s": 60.0,
+   "motion_speed_deg_s": 20.0,
+   "motion_accel_time_s": 0.5,
+   "required_current_limit_a": 8.0,
+   "current_check_max_a": null,
+   "factory_current_limit_a": 8.0,
+   "factory_current_limit_note": "8 A 是出厂值（16.5 A 满量程的 48%），不动",
+   "zero_date": "",
+   "note": "41.2 §3/§7：预计 −1（法兰锁在 F3 上不动、壳体带前臂转）。限位收紧：机械 ±137°、EEPROM ±132°、软件 ±127°、运动中 ±125°。EEPROM 这一轮不写进电机，只记在这里。",
+   "sign_checked": false,
+   "safe_limits_deg": [
+    -125.0,
+    125.0
+   ]
+  },
+  "J4": {
+   "id": 4,
+   "sn4": "F1FE",
+   "model": "QDDLite-NE30-36",
+   "sign": -1,
+   "offset_deg": 0.0,
+   "eeprom_limits_deg": [
+    -140.0,
+    140.0
+   ],
+   "soft_limits_deg": [
+    -135.0,
+    135.0
+   ],
+   "eeprom_speed_limit_out_deg_s": 60.0,
+   "motion_speed_deg_s": 20.0,
+   "motion_accel_time_s": 0.5,
+   "required_current_limit_a": null,
+   "current_check_max_a": null,
+   "zero_date": "",
+   "note": "41.2 §7：机械 ±146.0°（A4 上两根 Ø4 销 ↔ S4 凸块）。sign 未核；零位未设。",
+   "sign_checked": false,
+   "safe_limits_deg": [
+    -133.0,
+    133.0
+   ]
+  },
+  "J5": {
+   "id": 5,
+   "sn4": "BB07",
+   "model": "QDDLite-NE30-36",
+   "sign": -1,
+   "offset_deg": 0.0,
+   "eeprom_limits_deg": [
+    -140.0,
+    140.0
+   ],
+   "soft_limits_deg": [
+    -135.0,
+    135.0
+   ],
+   "eeprom_speed_limit_out_deg_s": 60.0,
+   "motion_speed_deg_s": 20.0,
+   "motion_accel_time_s": 0.5,
+   "required_current_limit_a": null,
+   "current_check_max_a": null,
+   "zero_date": "",
+   "note": "41.2 §7：机械 ±146°（S5 凸块 ↔ H5 顶上的限位块；原来 #101↔#86 是 ±145°）。sign 未核；零位未设。",
+   "sign_checked": false,
+   "safe_limits_deg": [
+    -133.0,
+    133.0
+   ]
+  },
+  "J6": {
+   "id": 6,
+   "sn4": "B5B0",
+   "model": "QDDLite-NE30-36",
+   "sign": -1,
+   "offset_deg": 0.0,
+   "eeprom_limits_deg": [
+    -170.0,
+    170.0
+   ],
+   "soft_limits_deg": [
+    -165.0,
+    165.0
+   ],
+   "eeprom_speed_limit_out_deg_s": 60.0,
+   "motion_speed_deg_s": 20.0,
+   "motion_accel_time_s": 0.5,
+   "required_current_limit_a": null,
+   "current_check_max_a": null,
+   "zero_date": "",
+   "note": "41.2 §7：没有机械限位，只受夹爪线限制。sign 未核；零位等夹爪装回再按开合方向设。",
+   "sign_checked": false,
+   "safe_limits_deg": [
+    -163.0,
+    163.0
+   ]
+  }
+ },
+ "version": "2026-12-04.1-metal-nominal",
+ "expected_count": 6,
+ "gripper_installed": false,
+ "_source": "运动学参数_金属臂.md（21500 B，sha256 b379ee6f…）; gluon_2l6_metal.urdf（16441 B，sha256 f5d44b6f…）",
+ "machine": "metal",
+ "fence_workspace": {
+  "x": [
+   -200.0,
+   600.0
+  ],
+  "y": [
+   -400.0,
+   400.0
+  ],
+  "enabled": false,
+  "note": "41.2 第 9 条：§9 第 4 条，水平围栏 490 照旧；工作区矩形不开"
+ },
+ "fence_bodies": [
+  {
+   "name": "J1_PR60",
+   "link": "link1",
+   "p0": [
+    0,
+    0,
+    84.5
+   ],
+   "p1": [
+    0,
+    0,
+    148.8
+   ],
+   "r": 40.0,
+   "note": "旧臂的值；金属臂 J1 的碰撞体见 URDF，PC §6 没单列"
+  },
+  {
+   "name": "J2_PR60",
+   "link": "link2",
+   "p0": [
+    0,
+    80.5,
+    140.0
+   ],
+   "p1": [
+    0,
+    144.8,
+    140.0
+   ],
+   "r": 40.0,
+   "note": "J2 轴 z=140、沿 y；半径沿用旧臂 40（金属臂 J2 未量）"
+  },
+  {
+   "name": "上臂铝管",
+   "link": "link2",
+   "p0": [
+    0,
+    0,
+    232.0
+   ],
+   "p1": [
+    0,
+    0,
+    285.3
+   ],
+   "r": 17.5,
+   "note": "§2 零位坐标：管轴线 (0,0) z 232.00…285.30（旧臂管 Ø35）"
+  },
+  {
+   "name": "J3_NE30",
+   "link": "link2",
+   "p0": [
+    0,
+    0,
+    346.8
+   ],
+   "p1": [
+    0,
+    66.7,
+    346.8
+   ],
+   "r": 26.0,
+   "note": "J3 轴 z=346.8；圆柱 Ø52 长 66.7（URDF §6）"
+  },
+  {
+   "name": "前臂铝管",
+   "link": "link3",
+   "p0": [
+    0,
+    0,
+    383.3
+   ],
+   "p1": [
+    0,
+    0,
+    483.3
+   ],
+   "r": 17.5,
+   "note": "§2：管轴线 (0,0) z 383.30…483.30"
+  },
+  {
+   "name": "J4_NE30",
+   "link": "link3",
+   "p0": [
+    0,
+    0,
+    519.8
+   ],
+   "p1": [
+    0,
+    64.8,
+    519.8
+   ],
+   "r": 26.0,
+   "note": "J4 轴 z=519.8、沿 y；圆柱 Ø52 长 64.8"
+  },
+  {
+   "name": "J5_NE30",
+   "link": "link4",
+   "p0": [
+    0,
+    79.2,
+    497.0
+   ],
+   "p1": [
+    0,
+    79.2,
+    561.8
+   ],
+   "r": 26.1,
+   "note": "J5 轴竖直 (0, 79.2)，前端面 z 497.0；r 26.1（URDF 名义；臂上现在还是 #86/#101，41.2 第 6 条要求这段时间按 28.7）"
+  },
+  {
+   "name": "J6_NE30",
+   "link": "link5",
+   "p0": [
+    0,
+    71.9,
+    599.0
+   ],
+   "p1": [
+    0,
+    136.7,
+    599.0
+   ],
+   "r": 26.1,
+   "note": "J6 轴沿 y、z=599.0，y 71.9…136.7；r 26.1（同上，现在臂上垫 1 mm 垫片）"
+  }
+ ],
+ "fence_bodies_note": "41.2 第 9 条 / §6：底盘区半径 90、高 200 照旧；水平距离只查手腕到 J1 轴 ≤490（这份围栏体不参加旧臂那一套 480 端点检查）。J5/J6 电机的圆柱半径按 PC 名义 r=26.1；现在臂上还是官方 #86/#101（外圆 r≈28.7）、J5/J6 前端垫 1 mm 垫片，41.2 第 6 条说这段时间临时按 28.7 —— 围栏按 26.1 算，偏差写进回报，等 PC 定怎么改。",
+ "tcp_presets_expected": {
+  "flange": 0.0,
+  "probe": 90.0,
+  "gripper_tip": 161.65,
+  "gripper_center": 139.15
+ },
+ "tcp_presets_expected_note": "41.2 第 1 条 / §4：配置里的 L 仍按 40.4 写成探针实测 89.0（PC §4 写的是 90，等 PC 定）"
+}
