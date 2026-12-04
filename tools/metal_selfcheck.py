@@ -85,8 +85,9 @@ def main() -> int:
     motion.limits = (np.asarray(lo, float), np.asarray(hi, float))
     motion.mass_model = gravity.model_of("metal")
     motion.j2_bracket = jc["J2"].j2_bracket
-    motion.limit_a = {n: jc[n].required_current_limit_a for n in robot.joint_names
-                      if jc[n].required_current_limit_a is not None}
+    # 和 mock 一样按“回读 3.0 A”（MockJointBus 的固定回读）：J2 容量 3×1.91 = 5.73 N·m，
+    # 这是最保守的一档；真机回到 6 A 时容量 11.46。
+    motion.limit_a = {n: 3.0 for n in robot.joint_names}
     print(f"配置 {cfgmod.machine()}：{cfgmod.URDF.name}；安全限位 "
           + " ".join(f"{n}{a:.0f}/{b:.0f}" for n, a, b in zip(robot.joint_names, lo, hi)))
     print()

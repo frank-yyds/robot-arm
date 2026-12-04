@@ -52,6 +52,11 @@ for f in "${PROGS[@]}"; do
   t1=$(date +%s)
   dt=$((t1 - t0))
   TALL=$((TALL + dt))
+  # 41.3 第 4 条：金属臂配置下有的项“不适用”（停机回搁架被关、mock 限流 3 A 等），原样写出来
+  if [ "$ARM" = "metal" ] && [ "$rc" != "0" ]; then
+    note=$(ARM_CONFIG=metal python3 -c "import sys; sys.path.insert(0, 'tools'); import metal_tool_skips as m; print(m.note('$f'))" 2>/dev/null)
+    [ -n "$note" ] && echo "--- 不适用（metal 配置）：$note"
+  fi
   echo "=== $f end rc=$rc elapsed=${dt}s"
 done
 echo "16.4a runner end $(date +%Y-%m-%dT%H:%M:%S) total_elapsed=${TALL}s"
