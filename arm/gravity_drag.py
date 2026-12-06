@@ -110,6 +110,9 @@ class Decision:
             "reason": self.reason,
             "current_a": {k: round(float(v), 4) for k, v in self.current_a.items()},
             "tau": [round(float(v), 4) for v in self.tau],
+            # 16.1 约定是“力矩和关节正方向同向为正”，给电机的量要乘关节配置的 sign；
+            # 这一层拿不到配置，所以由调用方再乘
+            "note": "current_a 是关节正方向；电机方向 = sign × 它",
         }
 
 
