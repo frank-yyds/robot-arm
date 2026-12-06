@@ -178,11 +178,40 @@
    ]
   }
  },
- "version": "2026-12-04.1-metal-nominal",
+ "version": "2026-12-06.2-metal-nominal",
  "expected_count": 6,
  "gripper_installed": false,
  "_source": "运动学参数_金属臂.md（21500 B，sha256 b379ee6f…）; gluon_2l6_metal.urdf（16441 B，sha256 f5d44b6f…）",
  "machine": "metal",
+ "gravity_drag": {
+  "_comment": "46.1 第 3 条（2026-12-06）：零重力（22.5 重力补偿拖动）的配置，2026-12-06 加。旧臂配置不加这一组。这一节只给 MuJoCo 试验台用，执行器的真机路径、网页、API 都不接它（46.1 第 2 条）；上真臂等 G3 以后 PC 另出任务。",
+  "k": 0.9,
+  "speed_limit_deg_s": 40.0,
+  "limit_margin_deg": 5.0,
+  "reply_timeout_s": 0.3,
+  "current_ratio": 0.8,
+  "active_joints": [
+   "J2",
+   "J3"
+  ],
+  "kt_eff": {
+   "J1": 1.91,
+   "J2": 1.91,
+   "J3": 1.35,
+   "J4": 1.91,
+   "J5": 1.91,
+   "J6": 1.91
+  },
+  "c": {
+   "J1": 0.0,
+   "J2": 0.0,
+   "J3": 0.0,
+   "J4": 0.0,
+   "J5": 0.0,
+   "J6": 0.0
+  },
+  "kt_source": "名义，等 22.2"
+ },
  "fence_workspace": {
   "x": [
    -200.0,
