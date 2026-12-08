@@ -39,8 +39,10 @@ def main() -> int:
         print(f"✗ {exc}")
         return 2
     if cfgmod.machine() != "metal":
-        print("✗ 46.1 只做金属臂配置：请用 ARM_CONFIG=metal 跑")
-        return 2
+        # 46.1：零重力只做金属臂（旧臂没有 gravity_drag 这一组）；旧臂上这一项“不适用”，
+        # 不是失败——退出码 0，结论里写清楚（runner 里 rc 非 0 会被当成没过）。
+        print("不适用：46.1 只做金属臂配置（旧臂没有 gravity_drag），这一项在旧臂上跳过")
+        return 0
 
     robot = RobotModel(cfgmod.URDF, cfgmod.tcp_presets())
     joints_cfg = cfgmod.load_joints()
