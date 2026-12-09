@@ -1,0 +1,22 @@
+{
+  "format": "paxkit-log-sidecar/1",
+  "csv": "2026-12-09-225810.csv",
+  "started": "2026-12-09T22:58:10.057",
+  "stopped": "2026-12-09T22:58:16.916",
+  "rows": 707,
+  "mode": "usb",
+  "port": "/dev/cu.usbmodem5C930246721",
+  "simulated": false,
+  "usb_serial": "5C93024672",
+  "sensors": [
+    {
+      "channel": 0,
+      "slot": 2,
+      "sensor": "S2015",
+      "taxels": 52,
+      "version": "PAXINI PXSR-STDDP03G-v1.0.0"
+    }
+  ],
+  "events": [],
+  "memo": ""
+}
