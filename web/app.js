@@ -3,7 +3,7 @@ import { OrbitControls } from './vendor/OrbitControls.js';
 import { TransformControls } from './vendor/TransformControls.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
-const WEB_VERSION = '2026-11-27.5';
+const WEB_VERSION = '2026-12-06.45';
 const webverEl = document.getElementById('pill-webver');
 if (webverEl) webverEl.textContent = `网页 v${WEB_VERSION}`;
 
@@ -205,6 +205,12 @@ function buildPark(shelf) {
   _parkKey = key;
   parkGroup.visible = true;
   while (parkGroup.children.length) parkGroup.remove(parkGroup.children[0]);
+  // 45.3 第 1 条：v5 是 U 形等截面件（bxf × byf × height），按截面画；
+  // 旧臂 v3 是 V 槽，照原来的包络画。
+  if (shelf.bxf && shelf.byf) {
+    buildParkV5(shelf);
+    return;
+  }
   const bx = shelf.base_x / 2, by = shelf.base_y / 2;
   const tx = shelf.top_x / 2, ty = shelf.top_y / 2;
   const H = shelf.height, tip = shelf.groove_tip_z;
@@ -241,6 +247,126 @@ function buildPark(shelf) {
   const tube = new THREE.Mesh(new THREE.CylinderGeometry(17.5, 17.5, 100, 18), TUBE_MAT);
   tube.rotation.z = Math.PI / 2;
   tube.position.set(0, 0, shelf.tube_axis_z || (tip + 27.6));
+  tube.visible = false;
+  parkGroup.add(tube);
+  parkGroup.userData = { shelf, tube };
+  parkGroup.position.set(shelf.center[0], shelf.center[1], 0);
+  parkGroup.rotation.z = (shelf.rotate_deg || 0) * Math.PI / 180;
+}
+
+// 45.3 第 1 条：搁架 v5（U 形托 + A 字架）。网页只是占位：截面尺寸和
+// 打印件/搁架_v5/park_rest_v5.py 一致（B 系 = 本地 +胶厚）。等截面件沿 y 拉 40。
+// 从下往上：底板（x ±45，高 6）→ 两条 6 mm 斜腿收到 x ±36.93（z 136.8）→
+// 竖直外壳到顶 168.8；里面：U 托（平底 16 在 138.8、R18 圆角圆心 (±8, 156.8)、
+// 导入斜面 30° 高 12、口宽 65.86）。两侧开窗。底面中线有 3 mm 宽 1.5 深对线槽。
+function buildParkV5(shelf) {
+  const W = shelf.bxf, D = shelf.byf, H = shelf.height;
+  const xBase = W / 2;                                  // 45
+  const xHead = (shelf.head_b_x || 73.856) / 2;         // 36.928
+  const zBase = shelf.base_t_z != null ? shelf.base_t_z : 6.0;   // 底板顶（含胶）
+  const zWin = shelf.window_top_z != null ? shelf.window_top_z : 130.8;
+  const zSh = shelf.skirt_top_z != null ? shelf.skirt_top_z : 136.8;
+  const zB = shelf.u_floor_z != null ? shelf.u_floor_z : 138.8;
+  const rC = shelf.u_corner_r || 18;
+  const gFlat = (shelf.flat_b_x || 16) / 2;             // 8
+  const xWall = gFlat + rC;                             // 26
+  const zO = shelf.u_corner_c_z != null ? shelf.u_corner_c_z : 156.8;
+  const xMouth = (shelf.mouth_x || 65.86) / 2;          // 32.93
+  const xLeg = shelf.leg_bottom_b_x != null ? shelf.leg_bottom_b_x / 2 : 44.76;
+  const yF = -D / 2, yB = D / 2;
+  const s = [];
+  const tri = (a, b, c) => s.push(...a, ...b, ...c);
+  const quad = (a, b, c, d) => { tri(a, b, c); tri(a, c, d); };
+  // 外轮廓（x–z）：底板 → 斜腿 → 竖直外壳 → 顶
+  const prof = [[-xBase, 0], [xBase, 0], [xLeg, zBase], [-xHead, zSh], [-xHead, H],
+                [xHead, H], [xHead, zSh], [xLeg, zBase]];
+  // 底面 + 顶面
+  quad([-xBase, yF, 0], [xBase, yF, 0], [xBase, yB, 0], [-xBase, yB, 0]);
+  quad([-xHead, yF, H], [xHead, yF, H], [xHead, yB, H], [-xHead, yB, H]);
+  // 两个端面：外轮廓扇形三角化（中空部分用深色 U 腔盖住）
+  for (const y of [yF, yB]) {
+    const cx = 0, cz = H * 0.55;
+    for (let i = 0; i < prof.length; i++) {
+      const a = prof[i], b = prof[(i + 1) % prof.length];
+      tri([cx, y, cz], [a[0], y, a[1]], [b[0], y, b[1]]);
+    }
+  }
+  // 斜腿外面 + 两侧竖直外壁
+  const outer = [[-xBase, 0], [-xLeg, zBase], [-xHead, zSh], [-xHead, H]];
+  for (let i = 0; i + 1 < outer.length; i++) {
+    const a = outer[i], b = outer[i + 1];
+    quad([a[0], yF, a[1]], [b[0], yF, b[1]], [b[0], yB, b[1]], [a[0], yB, a[1]]);
+  }
+  for (const sx of [-1, 1]) {
+    quad([sx * xHead, yF, zSh], [sx * xHead, yB, zSh],
+         [sx * xHead, yB, H], [sx * xHead, yF, H]);
+  }
+  // 侧面开窗（深色）：两个端面上各一片“窗口”的深色面片，代表省料的洞。
+  // ShapeGeometry 在局部 XY 平面里，绕 +X 转 +90° 以后：局部 X→世界 X、
+  // 局部 Y→世界 Z，正好落在 x–z 平面上（y 由 position.y 定）。
+  const winMat = new THREE.MeshStandardMaterial({ color: 0x333b44, metalness: 0.0, roughness: 1.0 });
+  // 窗口：两侧各留 12 mm 壁、底留 10 mm、顶到窗顶 130.8
+  for (const sy of [yF, yB]) {
+    const w = new THREE.Shape();
+    const xLeft = xHead - 12, xRight = xHead - 12;
+    const zw0 = zBase + 10, zw1 = zWin;
+    w.moveTo(-xLeft, zw0); w.lineTo(xRight, zw0);
+    w.lineTo(xRight, zw1); w.lineTo(-xLeft, zw1); w.closePath();
+    const g = new THREE.ShapeGeometry(w);
+    const m = new THREE.Mesh(g, winMat);
+    m.rotation.x = Math.PI / 2;                          // 局部 XY → 世界 XZ
+    m.position.y = sy + Math.sign(sy) * 0.2;             // 贴在端面外 0.2（z-fighting 用）
+    parkGroup.add(m);
+  }
+  // U 腔（平底 + R18 圆角 + 导入斜面），画成深色，两个端面各一片
+  const a30 = Math.PI / 6;
+  const cav = [];
+  for (let i = 0; i <= 12; i++) {                       // 右圆角：切线点 (26,156.8) → 平底 (8,138.8)
+    const a = -Math.PI / 2 * i / 12;
+    cav.push([gFlat + rC * Math.cos(a), zO + rC * Math.sin(a)]);
+  }
+  cav.push([-gFlat, zB]);                               // 平底
+  for (let i = 1; i <= 12; i++) {                       // 左圆角：平底 (-8,138.8) → 切线点 (-26,156.8)
+    const a = -Math.PI / 2 - Math.PI / 2 * i / 12;
+    cav.push([gFlat + rC * Math.cos(a), zO + rC * Math.sin(a)]);
+  }
+  cav.push([-xWall, zO], [-xMouth, H], [xMouth, H], [xWall, zO]);
+  const cu = [];
+  for (const y of [yF, yB]) {
+    const cx = 0, cz = zO;
+    for (let i = 0; i < cav.length - 1; i++) {
+      const a = cav[i], b = cav[i + 1];
+      cu.push(cx, y, cz, a[0], y, a[1], b[0], y, b[1]);
+    }
+  }
+  const gOut = new THREE.BufferGeometry();
+  gOut.setAttribute('position', new THREE.Float32BufferAttribute(s, 3));
+  gOut.computeVertexNormals();
+  const body = new THREE.Mesh(gOut, SHELF_MAT);
+  body.material.side = THREE.DoubleSide;
+  parkGroup.add(body);
+  const gU = new THREE.BufferGeometry();
+  gU.setAttribute('position', new THREE.Float32BufferAttribute(cu, 3));
+  gU.computeVertexNormals();
+  const uMesh = new THREE.Mesh(gU, GROOVE_MAT);
+  uMesh.material.side = THREE.DoubleSide;
+  parkGroup.add(uMesh);
+  // 底面中线的对线小槽（3 mm 宽、1.5 深；沿 y 一条，装的时候对 x = 0 那条线）
+  const gr = [];
+  const gq = (a, b, c, d) => gr.push(...a, ...b, ...c, ...a, ...c, ...d);
+  gq([-1.5, yF, 0], [1.5, yF, 0], [1.5, yB, 0], [-1.5, yB, 0]);
+  const gGroove = new THREE.BufferGeometry();
+  gGroove.setAttribute('position', new THREE.Float32BufferAttribute(gr, 3));
+  gGroove.computeVertexNormals();
+  const grooveMesh = new THREE.Mesh(gGroove, GROOVE_MAT);
+  grooveMesh.material.side = THREE.DoubleSide;
+  grooveMesh.position.z = 0.05;
+  parkGroup.add(grooveMesh);
+  // 铝管占位（停机时前臂 Ø35，轴线在落座管轴高 156.3；只在停机姿态显示）。
+  // CylinderGeometry 的轴本来就沿 y = 沿管方向，不用转。
+  // 长度取搁架沿管长度（40）多一点，免得占位管子伸出搁架两头太多
+  const tube = new THREE.Mesh(new THREE.CylinderGeometry(17.5, 17.5, D + 20, 18), TUBE_MAT);
+  tube.position.set(0, 0, shelf.seat_axis_z != null ? shelf.seat_axis_z : zB + rC);
   tube.visible = false;
   parkGroup.add(tube);
   parkGroup.userData = { shelf, tube };
@@ -2074,6 +2200,12 @@ function updateCalibLive(c) {
 }
 
 $('calib-body').addEventListener('change', (e) => {
+  if (e.target && e.target.id === 'm47-j4stop') {
+    apiPost('/api/calib/m47/j4_stop', { has_stop: e.target.value === '1' })
+      .then((r) => { if (r && r.m47) { STATE.calib = Object.assign({}, STATE.calib, { m47: r.m47 }); updateCalib(STATE.calib); } })
+      .catch((err) => log('设置 J4 挡块状态失败：' + err.message, 'b'));
+    return;
+  }
   if (e.target && e.target.id === 'calib-pick') {
     CALIB_PICK = e.target.value;
     const btn = document.getElementById('calib-start-pick');
@@ -2089,6 +2221,8 @@ $('calib-body').addEventListener('click', (e) => {
   }
   const ac = e.target.closest && e.target.closest('.calib-act');
   if (ac) { calibAct(ac.dataset.act, ac.dataset.sign); return; }
+  const a4 = e.target.closest && e.target.closest('.m473-act');
+  if (a4) { calib473Act(a4.dataset.act); return; }
   if (e.target.closest && (e.target.closest('#calib-next') || e.target.closest('#calib-next2'))) {
     goNext();
   }
@@ -2185,6 +2319,7 @@ function renderCalib(c) {
     </div>
     ${c.active ? activeBlock : ''}
     ${c.active ? `<div class="calib-actions">${actions}</div>` : ''}
+    ${c.active ? render473(c) : ''}
     ${!c.active && c.joint && c.stage === 'done' ? `<div class="calib-actions"><button class="btn primary" id="calib-next2">按顺序继续下一颗（可选）</button></div>` : ''}
     ${pickHtml}
     <div class="calib-note" style="margin-top:12px">
@@ -2197,6 +2332,142 @@ function renderCalib(c) {
     ${c.msg ? `<div class="calib-note">${c.msg}</div>` : ''}
   `;
 
+}
+
+// ---------------------------------------------------------------------------
+// 47.3 从零完整校准（金属臂；手拨、电机全程零扭矩）
+// ---------------------------------------------------------------------------
+function render473(c) {
+  const m = c.m47 || {};
+  const info = m.info || {};
+  const hasMech = info.has_mech;
+  const votes = m.sign_votes || [];
+  const signChosen = m.sign_chosen;
+  const both = (m.q_plus !== null && m.q_plus !== undefined
+                && m.q_minus !== null && m.q_minus !== undefined);
+  const mid = both ? ((Number(m.q_plus) + Number(m.q_minus)) / 2) : null;
+  const travel = both ? (Number(m.q_plus) - Number(m.q_minus)) : null;
+  const re = m.remeasure || null;
+  const lim = m.limits || null;
+  const L = [];
+
+  L.push(`<div class="calib-note" style="border-left-color:#4da3ff">
+    <b>47.3（${c.joint}）：从零完整校准</b>。电机全程零扭矩、只有手在动臂。
+    ${hasMech ? `机械限位：${info.pair}。` : '这颗没有机械限位。'}
+    <div style="margin-top:4px">正方向：${info.positive}</div>
+    ${info.care ? `<div>注意：${info.care}</div>` : ''}
+    ${info.eyeball ? `<div>目测零点：${info.eyeball}</div>` : ''}
+    <div style="margin-top:4px">J4 有没有装挡块（47.2 第 3 条 f）：
+      <select id="m47-j4stop" style="padding:3px 6px;border-radius:6px;background:#0b1219;color:#cfe0f0;border:1px solid #27384a">
+        <option value="1"${m.j4_has_stop ? ' selected' : ''}>J4 装了打印挡块（按有机械限位做）</option>
+        <option value="0"${!m.j4_has_stop ? ' selected' : ''}>J4 没装（按目测零点 + 线限位做）</option>
+      </select>
+    </div>
+  </div>`);
+
+  // a. 核方向（手拨两次）
+  const voteTxt = votes.length ? votes.map((v, i) => `${i === 0 ? '起点' : `第${i}次`} ${Number(v).toFixed(2)}°`).join(' → ') : '（还没有）';
+  L.push(`<div class="calib-note">
+    <b>a. 核方向</b>（47.3 第 3 条 a）：按正方向手拨 10–20°，点一次；再拨一次，点一次。两次一样才记。
+    <div>读数：${voteTxt}${signChosen ? `　→ sign = <b>${signChosen > 0 ? '+1' : '−1'}</b>` : ''}</div>
+    <div class="calib-actions" style="margin-top:6px">
+      <button class="btn primary m473-act" data-act="m473_sign" ${READONLY ? 'disabled' : ''}>${votes.length ? '记下一次手拨读数' : '记起点读数'}</button>
+    </div>
+  </div>`);
+
+  // b. 量两头
+  L.push(`<div class="calib-note">
+    <b>b. 量两头机械限位</b>（47.3 第 3 条 b）：慢慢转到**正方向**机械限位，轻轻碰到就停，点“记 q+”；
+    再转到负方向，点“记 q−”。不要压。
+    <div>q+ = ${m.q_plus ?? '—'}°　q− = ${m.q_minus ?? '—'}°${both ? `　中点 m = ${mid.toFixed(2)}°　行程 ${travel.toFixed(2)}°${hasMech && info.design_deg ? `（设计 ${2 * info.design_deg}°，容差 ±${info.travel_tol}°）` : ''}` : ''}</div>
+    <div class="calib-actions" style="margin-top:6px">
+      <button class="btn primary m473-act" data-act="m473_plus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q+（正方向那头）</button>
+      <button class="btn primary m473-act" data-act="m473_minus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q−（负方向那头）</button>
+    </div>
+  </div>`);
+
+  // c. 以中点设零
+  if (both) {
+    L.push(`<div class="calib-note">
+      <b>c. 以中点设零</b>（47.3 第 3 条 c）：把关节转到“读数 − m”在 ±0.5° 以内，扶住不动，再点。
+      <div class="calib-actions" style="margin-top:6px">
+        <button class="btn m473-act" data-act="m473_guide" ${READONLY ? 'disabled' : ''}>看现在离中点多少</button>
+        <button class="btn primary m473-act" data-act="m473_zero" ${READONLY ? 'disabled' : ''}>以中点设零（清 Homing → 设零 → 回读 → 存）</button>
+      </div>
+      <div id="m473-guide" class="calib-note" style="margin-top:4px"></div>
+    </div>`);
+  }
+
+  // d. 复测两头
+  L.push(`<div class="calib-note">
+    <b>d. 复测两头</b>（47.3 第 3 条 d）：设完零再碰一次两头，把两次读数填进来。
+    <div class="calib-actions" style="margin-top:6px">
+      <span>新 q+ <input id="m473-qp" size="7" value="${re ? re.q_plus_new : ''}" style="padding:3px;background:#0b1219;color:#cfe0f0;border:1px solid #27384a;border-radius:6px"></span>
+      <span>新 q− <input id="m473-qm" size="7" value="${re ? re.q_minus_new : ''}" style="padding:3px;background:#0b1219;color:#cfe0f0;border:1px solid #27384a;border-radius:6px"></span>
+      <button class="btn primary m473-act" data-act="m473_remeasure" ${READONLY ? 'disabled' : ''}>算 offset 和重复性</button>
+    </div>
+    ${re ? `<div>offset = ${re.offset_deg}°　行程 ${re.travel_new_deg}°（第一次 ${re.travel_first_deg}°）　重复性 ${re.repeat_diff_deg}°
+      ${re.ok ? '— <b>过</b>' : '— <b>不过</b>：' + re.problems.join('；')}</div>` : ''}
+  </div>`);
+
+  // 47.3 第 4 条：写三层限位
+  L.push(`<div class="calib-note">
+    <b>47.3 第 4 条：三层限位</b>（EEPROM / 软件 / 运动中，和 §7 比取较窄的）
+    ${lim ? `<div>EEPROM ${lim.eeprom_deg[0]}…${lim.eeprom_deg[1]}°　软件 ${lim.soft_deg[0]}…${lim.soft_deg[1]}°　运动中 ${lim.safe_deg[0]}…${lim.safe_deg[1]}°<br>${(lim.notes || []).join('；')}</div>` : '<div class="muted">（复测完自动算）</div>'}
+    ${c.joint === 'J2' ? `<div>J2 限流：47.3 第 4 条要改成 6 A，要用户先点头
+      <label style="margin-left:6px"><input type="checkbox" id="m473-j2-6a"> 用户说“换”6 A</label></div>` : ''}
+    <div class="calib-actions" style="margin-top:6px">
+      <button class="btn primary m473-act" data-act="m473_write" ${READONLY ? 'disabled' : ''}>写 EEPROM 限位并回读比对</button>
+    </div>
+  </div>`);
+
+  return `<div style="margin-top:10px">${L.join('')}</div>`;
+}
+
+async function calib473Act(act) {
+  if (READONLY) return;
+  const j = (STATE.calib && STATE.calib.joint) || '';
+  try {
+    let r = null;
+    if (act === 'm473_sign') {
+      r = await apiPost('/api/calib/m47/measure_sign', {});
+    } else if (act === 'm473_plus' || act === 'm473_minus') {
+      const which = act === 'm473_plus' ? 'plus' : 'minus';
+      if (!confirm(`已经轻轻碰到${which === 'plus' ? '正方向' : '负方向'}的机械限位、手没在压？`)) return;
+      r = await apiPost('/api/calib/m47/measure_limit', { which });
+    } else if (act === 'm473_guide') {
+      r = await apiPost('/api/calib/m47/zero_guide', {});
+      const g = r.guide || {};
+      const el = document.getElementById('m473-guide');
+      if (el) el.textContent = g.msg + `（现在 读数−m = ${g.delta_deg}°，${g.ok ? '可以设零' : '还不够近'}）`;
+      return;
+    } else if (act === 'm473_zero') {
+      if (!confirm('确认已经把关节转到中点附近并扶住不动？\n将清 Homing、把当前位置设为零、回读 |q|<0.05° 才保存。')) return;
+      r = await apiPost('/api/calib/m47/set_zero_midpoint', {});
+    } else if (act === 'm473_remeasure') {
+      const qp = Number((document.getElementById('m473-qp') || {}).value);
+      const qm = Number((document.getElementById('m473-qm') || {}).value);
+      if (!isFinite(qp) || !isFinite(qm)) { alert('先填两头的读数'); return; }
+      r = await apiPost('/api/calib/m47/remeasure', { q_plus_new: qp, q_minus_new: qm });
+    } else if (act === 'm473_write') {
+      const j2 = document.getElementById('m473-j2-6a');
+      if (j === 'J2' && !(j2 && j2.checked)) {
+        alert('J2 限流 6 A 要先问用户；用户说“换”再勾上那一项。其余参数这一版不写 J2 的限流，只写限位。');
+      }
+      if (!confirm('写 EEPROM 限位（并回读比对）？限位按刚刚算出来的三层限位写。')) return;
+      r = await apiPost('/api/calib/m47/write_limits', { j2_6a: !!(j2 && j2.checked) });
+    }
+    if (r && r.calib) {
+      STATE.calib = r.calib;
+    } else if (r && r.m47) {
+      STATE.calib = Object.assign({}, STATE.calib, { m47: r.m47 });
+    }
+    updateCalib(STATE.calib);
+    log((STATE.calib && STATE.calib.msg) || '47.3 步骤完成', 'g');
+  } catch (e) {
+    log('47.3 失败：' + e.message, 'b');
+    alert('47.3 失败：' + e.message);
+  }
 }
 
 async function startCalib(joint) {

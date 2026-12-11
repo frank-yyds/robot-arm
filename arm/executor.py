@@ -59,7 +59,8 @@ from .fence import Fence
 from .joints import JointBus, StartupRefused, load_joint_configs
 from .kinematics import RobotModel
 from .mock import MockJointBus, VirtualJointBus
-from .motion import Motion, MotionError, PRE_PARK_Z_MM, UNPARK_J2_DEG
+from .motion import (Motion, MotionError, PRE_PARK_Z_MM, UNPARK_J2_DEG,
+                     park_q2_of_z, park_z_of_q2)
 from .sca import MODE_CURRENT, MODE_PROFILE_POSITION, describe_error
 from .recorder import Recorder
 from .session import Session
@@ -212,6 +213,12 @@ class Executor:
         self.kt_rows: list[dict] = []
         self.hold = {"since": None, "ratio": 0.0, "warn": ""}
         self._park_thread = None
+        # 45.3 第 4 条：mock 的搁架接触高度（真机不看这两个，只看电流）。
+        # mock_seat_z = J4 轴降到这个高度时 J2 电流降到 catch_ratio·I₀（=接住）。
+        # 47.1 d：取配置里的名义接住高度（实测版 156.0；标定后是 47.3 第 5 条实测的）。
+        _nom = self.park_cfg.get("nominal_contact_j4_z")
+        self.mock_seat_z = float(_nom) if _nom is not None else 156.0
+        self._mock_i0_a: float | None = None
         self.park_step = {"phase": "idle", "reason": "", "z": None, "step": 0,
                           "I0": None, "I2": None, "I1": None, "contact_z": None}
         self.park_block: dict | None = None
@@ -1722,6 +1729,8 @@ class Executor:
             "exec_mode": self.exec_mode,
             "config_version": self.config_version,
             "calib": self.calib.snapshot(),
+            # 47.1 e：金属臂没标定完时的提示（网页直接显示这句话）
+            "calibration_gate": self.calibration_gate(),
             "drag": {"active": bool(self.drag_active)},
             "measurements": self.measurements[-20:],
             "startup_report": (getattr(self.bus, "startup_report", None)
@@ -1793,11 +1802,36 @@ class Executor:
         }
 
     def calibrated(self) -> tuple[bool, list[str]]:
+        """47.1 第 2 条 e：金属臂六颗的 sign、零点、EEPROM 限位任何一项没标定就算没标定。
+
+        mock 照旧一律放行（自检要在没标定的配置上跑）。
+        """
         if self.mode == "mock":
             return True, []
         cfg = load_joint_configs()
-        missing = [n for n, c in cfg.items() if not (c.zero_date and c.sign_checked)]
+        missing = [n for n, c in cfg.items()
+                   if not (c.zero_date and c.sign_checked and c.sign is not None
+                           and c.eeprom_line is not None)]
         return (not missing), missing
+
+    def calibration_gate(self) -> dict:
+        """47.1 第 2 条 e：金属臂没标定完时只开放校准工具。
+
+        返回 {"metal": 是否金属臂, "done": 是否标定完, "missing": [...], "text": 网页提示}。
+        旧臂配置不受影响（done 恒 True）。
+
+        注意：这里按**配置**判，不跟 calibrated() 的 mock 放行走（mock 放行是为了让
+        自检能在没标定的配置上跑；但网页要看到真实提示）。
+        """
+        metal = getattr(cfgmod, "MACHINE", "old") == "metal"
+        if not metal:
+            return {"metal": False, "done": True, "missing": [], "text": ""}
+        cfg = load_joint_configs()
+        missing = [n for n, c in cfg.items()
+                   if not (c.zero_date and c.sign_checked and c.sign is not None
+                           and c.eeprom_limits_deg)]
+        text = "" if not missing else "金属臂还没校准完：差 " + "、".join(missing)
+        return {"metal": True, "done": not missing, "missing": missing, "text": text}
 
     # ---------------- 规划 ----------------
     # ---------------- 强制继续（用户确认过环境安全） ----------------
@@ -1965,8 +1999,7 @@ class Executor:
         # 原文件值不同时标 pre_wrist_ignored，网页提示一次。
         park_q = list(poses["park"])
         pre_q = list(poses["pre"])
-        c0 = max(-1.0, min(1.0, (PRE_PARK_Z_MM - 120.5) / 203.5))
-        pre_q[1] = math.degrees(math.acos(c0))
+        pre_q[1] = park_q2_of_z(self.robot, PRE_PARK_Z_MM)
         pre_q[2] = 90.0 - pre_q[1]
         old_pre = raw_poses.get("pre")
         changed = bool(old_pre) and any(
@@ -1978,8 +2011,8 @@ class Executor:
         # 41.1：金属臂配置关掉"停机回搁架"（auto_park_disabled），只能扶持停机
         if pk.get("auto_park_disabled"):
             problems.append(
-                "金属臂配置关掉了停机回搁架（auto_park_disabled）：新搁架 v4 等 PC 实测版再建，"
-                "现在只能扶持停机")
+                "金属臂配置关掉了停机回搁架（auto_park_disabled）：搁架 v5 已按名义尺寸建好（45.3），"
+                "但实测版没发、停机位置没重新教（45.4），现在只能扶持停机")
         pk["park_consistency"] = {"ok": not problems, "problems": problems}
         pk["contact_j4_z"] = pk.get("contact_j4_z")
         pk["contact_j4_z_at"] = pk.get("contact_j4_z_at")
@@ -3040,13 +3073,76 @@ class Executor:
         for _ in range(n):
             if stop_event is not None and stop_event.is_set():
                 break
+            shelf_I, shelf_t = self._mock_shelf_current(names)
             st = self.bus.read_all(full=True)
             for k in names:
                 v = getattr(st.get(k), "current_a", None)
                 if v is not None:
-                    acc[k].append(float(v))
+                    acc[k].append(float(v) + shelf_I.get(k, 0.0))
+            self._mock_shelf_advance(shelf_t)
             time.sleep(0.02)
         return {k: (round(sum(v) / len(v), 4) if v else None) for k, v in acc.items()}
+
+    # ---------------- mock 的搁架接触（45.3 第 4 条自检用） ----------------
+    def _mock_shelf_current(self, names) -> tuple[dict, float]:
+        """mock 里假装搁架接住（45.3 第 4 条自检用）。
+
+        真机看的是 J2 电流：撑着前臂时是 I₀，搁架接住以后会掉到
+        ``catch_ratio``·I₀ 以下（18.3 第 4 步）。mock 里没有物理，这里按 J4 轴高度
+        给个等效量：
+        - J4 轴高于 ``mock_seat_z``（默认 156.2，PC 的 MuJoCo 检查里先接住的高度）：
+          J2 电流 = I₀（还没碰到搁架）；
+        - 到了 ``mock_seat_z`` 以下：J2 电流 = catch_ratio·I₀ × 0.5（接住了）。
+        I₀ 取“到预停机点以后读到的那个 J2 电流”（``_mock_i0_a``，在停机的第 3 步
+        设上）；没有的话按 mock 的默认电流。只对 mock 生效。
+        返回 (各关节要加的电流, 采样期间要推进的时间)。
+        """
+        if not getattr(self.bus, "is_mock", False):
+            return {}, 0.0
+        q = None
+        try:
+            q = self.motion.read_q() if self.motion is not None else None
+        except Exception:  # noqa: BLE001
+            q = None
+        if not q or len(q) < 3:
+            return {}, 0.0
+        # _park_q_at_z：J4 轴高 z = d1 + a2·cos(q2)（前臂水平时 q2+q3=90；
+        # d1/a2 从 URDF 取，旧臂 120.5/203.5、金属臂 140.0/206.8）
+        z = park_z_of_q2(self.robot, float(q[1]))
+        # 还没碰到 = J4 轴还在接住高度之上（z > seat）
+        over = z - float(self.mock_seat_z)          # >0 还没碰到
+        base = self._mock_base_current()
+        if over <= 0.0:
+            # 接住了：J2 电流掉到 catch_ratio·I₀ 的 60%（再多走一步以后就是这个）
+            i0 = self._mock_i0_a if self._mock_i0_a is not None else base
+            ratio = float(self.park_cfg.get("catch_ratio") or 0.5)
+            return {"J2": i0 * ratio * 0.6}, 0.0
+        # 还没碰到：J2 撑着前臂，电流 = I₀
+        i0 = self._mock_i0_a if self._mock_i0_a is not None else base
+        return {"J2": i0}, (0.05 if over <= 1.0 else 0.0)
+
+    def _mock_base_current(self) -> float:
+        """mock 在停机姿态下给 J2 的默认电流（A）。没设 _mock_i0_a 时用它当 I₀。"""
+        return 3.0
+
+    def _mock_shelf_advance(self, dt: float) -> None:
+        """mock：离接触还差 ≤1 mm 时，采样期间让 q2 按 5°/s 往下走一点。
+
+        分步下降每步 1 mm，步后才采 J2 电流；如果没有这个推进，接住那一步
+        永远在第 6 步的下限才被判到。真机上下降本身是几十毫秒级的连续运动，
+        这里用“采样期间多走一点”等效。只对 mock 生效。
+        """
+        if dt <= 0.0 or not getattr(self.bus, "is_mock", False):
+            return
+        try:
+            with self.bus._lock:
+                self.bus.q["J2"] = float(self.bus.q.get("J2", 0.0)) + 5.0 * dt
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _park_z_at_q2(self, q2_deg: float) -> float:
+        """前臂水平时给 q2，返回 J4 轴高（mm）。和 _park_q_at_z 互逆。"""
+        return park_z_of_q2(self.robot, float(q2_deg))
 
     def _park_q_at_z(self, z: float, q1: float,
                      q4: float | None = None,
@@ -3059,8 +3155,7 @@ class Executor:
         也可用 ``descent_q4_deg`` / ``descent_j5_deg`` / ``descent_j6_deg``
         单独覆盖。
         """
-        c = max(-1.0, min(1.0, (z - 120.5) / 203.5))
-        q2 = math.degrees(math.acos(c))
+        q2 = park_q2_of_z(self.robot, z)
         pk = self.park_cfg
         park_pose = (pk.get("poses") or {}).get("park", [0.0] * 6)
         if q4 is None:
@@ -3236,7 +3331,7 @@ class Executor:
             raise MotionError(
                 f"q1={q[0]:.2f}° 和教的 q1={q1p:.2f}° 差 {dq1:.1f}° > 2°："
                 "不在搁架正上方，就地失能会摔倒，拒绝")
-        z = 120.5 + 203.5 * math.cos(math.radians(float(q[1])))
+        z = park_z_of_q2(self.robot, float(q[1]))
         if z > 175.0:
             raise MotionError(
                 f"按实测角算出的 J4 轴高 {z:.1f} mm > 175 mm：太高，落到搁架上会撞，拒绝")
@@ -3277,13 +3372,28 @@ class Executor:
                 "j4_axis_z": round(z, 1), "msg": self.msg}
 
     def _contact_height_decision(self, z: float) -> tuple[str, str]:
-        """A9 第 5 条：接住高度和第一次成功停机记录比。
+        """A9 第 5 条 + 45.3 第 3 条：接住高度和第一次成功停机记录比。
 
         返回 ("first", "") 第一次（要记录）/ ("ok", "") 在 5 mm 内 /
         ("mismatch", 说明) 超 5 mm（要原地保持）。
+
+        45.3 第 3 条（金属臂）：还没有第一次的记录时，和配置里的“名义接住高度”
+        ``nominal_contact_j4_z``（现在 156.2）比，**高出** > 5 mm 就原地保持、
+        不失能——管子落在导入斜面上时（J1 偏 ≥1.75°），失能 J2、J3 以后斜面的
+        侧向力会推还使能着的 J1，触发 18.3 第 7 步“其余关节变化 > 1°”。
+        低的方向不加判据（18.3 第 6 步的下限照旧）。有了记录以后这一项不再用。
         """
         rec = self.park_cfg.get("contact_j4_z")
         if rec is None:
+            nom = self.park_cfg.get("nominal_contact_j4_z")
+            if nom is not None:
+                tol = float(self.park_cfg.get("nominal_contact_tol_mm") or 5.0)
+                high = float(z) - float(nom)
+                if high > tol:
+                    return "mismatch", (
+                        f"接住高度比名义值高 {high:.1f} mm"
+                        f"（现在 z={float(z):.1f}，名义 {float(nom):.1f}），"
+                        "可能落在导入斜面或顶边上，请看一下管子在不在 U 里")
             return "first", ""
         diff = abs(float(z) - float(rec))
         if diff > 5.0:
@@ -3393,6 +3503,9 @@ class Executor:
                 i0 = self._sample_currents(["J2", "J3"], stop_event=self._park_stop)
                 check_stop()
                 self.park_step.update({"phase": "at_pre", "I0": i0})
+                # 45.3 第 4 条：mock 拿到的 I₀ 当“撑着前臂的电流”，下降时据此给电流
+                if i0.get("J2") is not None:
+                    self._mock_i0_a = abs(float(i0["J2"]))
                 sgn = 1.0 if (i0.get("J2") or 0.0) >= 0 else -1.0
                 # 4：1 mm/步分步下降找接触（q2+q3=90，前臂保持水平）
                 z = 168.0
@@ -3430,8 +3543,8 @@ class Executor:
                         self.park_step.update({"phase": "contact_mismatch",
                                                "z": round(z, 2),
                                                "contact_z": round(z, 2)})
-                        self.msg = (detail + "（搁架挪了，或者接触判错）。"
-                                    "已原地保持，没有往下失能。")
+                        self.msg = (detail + "。已原地保持，没有往下失能。"
+                                    "确认接触正常以后可以直接再按“停机”重做，或点“恢复”。")
                         if un:
                             self.msg += "；保持未确认：" + "，".join(
                                 f"{x.get('name')}({x.get('reason')})" for x in un)
@@ -4897,6 +5010,51 @@ class Handler(BaseHTTPRequestHandler):
                 EXEC.require_token(body)
                 r = EXEC.calib.abort(reason=str(body.get("reason") or "用户中止校准"))
                 return self._json(200, {"ok": True, "calib": r})
+            # ---- 47.3 从零完整校准（手拨，零扭矩） ----
+            if p == "/api/calib/m47/info":
+                EXEC.require_token(body)
+                return self._json(200, {"ok": True, "info": EXEC.calib.m47.info(),
+                                        "m47": EXEC.calib.m47.snapshot()})
+            if p == "/api/calib/m47/j4_stop":
+                EXEC.require_token(body)
+                r = EXEC.calib.m47.set_j4_has_stop(bool(body.get("has_stop", True)))
+                EXEC.refresh_config_version()
+                return self._json(200, {"ok": True, "m47": r})
+            if p == "/api/calib/m47/measure_sign":
+                EXEC.require_token(body)
+                r = EXEC.calib.m47.measure_sign()
+                return self._json(200, {"ok": True, "m47": r})
+            if p == "/api/calib/m47/measure_limit":
+                EXEC.require_token(body)
+                r = EXEC.calib.m47.measure_limit(str(body.get("which") or ""))
+                return self._json(200, {"ok": True, "m47": r})
+            if p == "/api/calib/m47/zero_guide":
+                EXEC.require_token(body)
+                return self._json(200, {"ok": True, "guide": EXEC.calib.m47.zero_guide()})
+            if p == "/api/calib/m47/set_zero_midpoint":
+                EXEC.require_token(body)
+                r = EXEC.calib.m47.set_zero_midpoint()
+                return self._json(200, {"ok": True, "m47": r})
+            if p == "/api/calib/m47/remeasure":
+                EXEC.require_token(body)
+                r = EXEC.calib.m47.remeasure(float(body["q_plus_new"]),
+                                             float(body["q_minus_new"]))
+                return self._json(200, {"ok": True, "m47": r})
+            if p == "/api/calib/m47/write_limits":
+                EXEC.require_token(body)
+                if "j2_6a" in body:
+                    EXEC.calib.j2_6a_confirmed = bool(body.get("j2_6a"))
+                r = EXEC.calib.m47.write_limits()
+                return self._json(200, {"ok": True, "m47": r})
+            if p == "/api/calib/m47/record":
+                EXEC.require_token(body)
+                r = EXEC.calib.m47.record_raw(str(body.get("label") or ""),
+                                              body.get("extra") or None)
+                return self._json(200, {"ok": True, "record": r["row"], "m47": r["snapshot"]})
+            if p == "/api/calib/m47/finish":
+                EXEC.require_token(body)
+                return self._json(200, {"ok": True, "result": EXEC.calib.m47.finish(
+                    bool(body.get("ok", True)))})
             if p == "/api/disconnect":
                 # G2 断电后让执行器松手（它会在 ECB 没应答时一直重试读）
                 EXEC.require_control(body)
@@ -4924,6 +5082,12 @@ class Handler(BaseHTTPRequestHandler):
                     raise MotionError("正在运动/停机流程/预演，先按停")
                 if EXEC.drag_active:
                     raise MotionError("零扭矩拖动中，先锁定保持")
+                # 47.1 第 2 条 e：金属臂六颗没标定完（sign/零点/EEPROM 限位）不进保持、不做启动序列
+                gate = EXEC.calibration_gate()
+                if not gate["done"]:
+                    raise MotionError(
+                        gate["text"] + "；只开放校准工具（零扭矩显示读数、核方向、设零、"
+                        "记正负限位、标定搁架）。先做完 47.3 六颗的逐颗校准再使能")
                 # 39.x：正常停机（park_stop）之后允许直接重走启动序列，不用断电
                 allow_restart = bool((EXEC.bus.latch_status() or {}).get("park_stop"))
                 rep = EXEC.bus.enable_all(
@@ -5217,10 +5381,22 @@ def main(argv=None) -> int:
         print(f"✗ 不启动：{exc}", file=sys.stderr)
         return 2
     print(f"配置：{arm}（{cfgmod.CONFIG_DIR}/，URDF {cfgmod.URDF.name}）", flush=True)
+    # 47.1 第 2 条 e：金属臂真机已经不整机拒绝启动了（47.3 第一颗上电就要连真机）。
+    # 没标定完时的限制在执行器内部：不进保持、拒绝一切运动命令、只开放校准工具。
     if arm == "metal" and not args.mock:
-        print("✗ 不启动：金属臂配置这一轮只能在 mock 里用（41.1；上真臂等 PC 的实测版，41.4）",
-              file=sys.stderr)
-        return 2
+        _gate = None
+        try:
+            from .joints import load_joint_configs as _ljc
+            _cfg = _ljc()
+            _miss = [n for n, c in _cfg.items()
+                     if not (c.zero_date and c.sign_checked and c.sign is not None
+                             and c.eeprom_limits_deg)]
+            _gate = ("金属臂还没校准完：差 " + "、".join(_miss)) if _miss else ""
+        except Exception:  # noqa: BLE001
+            _gate = ""
+        if _gate:
+            print(f"⚠ {_gate}；真机可以连，但不会进保持、拒绝一切运动命令，"
+                  f"只开放 47.3 的校准工具", flush=True)
 
     if args.config:
         import json as _json

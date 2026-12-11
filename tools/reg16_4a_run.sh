@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# 16.4a 回归全套（21 个自检程序；39 节加了 task39_selfcheck.py）跑一遍，每个程序一行用时、退出码。
+# 16.4a 回归全套（25 个自检程序；39 节加 task39_selfcheck.py，45 节加 park_v5_selfcheck.py，
+# 46 节加 gravity_drag_selfcheck.py，47 节加 calib47_selfcheck.py / calib47_session_check.py）跑一遍，
+# 每个程序一行用时、退出码。
 # 用法：cd arm-control && tools/reg16_4a_run.sh [--timeout 900] [--only pat1,pat2] [--arm old|metal]
 # 默认 timeout=900 s/程序；trend_guard_check 单独按 1800 s（笔记本上更慢）。
 # 41.1：必须选一套配置（--arm，或环境变量 ARM_CONFIG）；不选就退出。
@@ -24,7 +26,8 @@ PROGS=(
   a7_enable_check.py park_side_check.py hold_fail_check.py
   write_confirm_check.py read_path_check.py readback_tick_check.py
   cvp_check.py park_272_check.py lock_takeover_check.py rec29_check.py
-  trend_guard_check.py task39_selfcheck.py
+  trend_guard_check.py task39_selfcheck.py gravity_drag_selfcheck.py
+  park_v5_selfcheck.py calib47_selfcheck.py calib47_session_check.py
 )
 case "$ARM" in
   old|metal) ;;

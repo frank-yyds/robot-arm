@@ -12,8 +12,11 @@ SKIPS = {
         "22.2 的 J2/J4 扫描预检没过：mock 的限流回读固定 3.0 A（旧设计），金属臂 J2 容量按 3 A 算只有 "
         "5.73 N·m，PC 最坏 5.54 的 93% 就被拦。真机回读 6 A 时容量 11.46。这一项在金属臂 mock 里不适用。",
     "tomorrow_walkthrough.py": "走停机流程：金属臂按 41.2 第 7 条拒绝停机回搁架，不适用。",
-    "park_side_check.py": "停机/搁架项；金属臂没有搁架 v4（41.2 第 7 条），不适用。",
-    "park_272_check.py": "停机/搁架项；金属臂没有搁架 v4（41.2 第 7 条），不适用。",
+    "park_side_check.py": "停机/搁架项；金属臂的搁架 v5 已按实测版建好（47.1 c：y −323…−283），但 "
+                       "auto_park_disabled 还开着（47.1 第 2 条 f：要等 47.3 第 5 条标定完搁架位置），不适用。"
+                       "第四十五节的 mock 自检见 tools/park_v5_selfcheck.py（已换实测版重跑）。",
+    "park_272_check.py": "停机/搁架项；金属臂 auto_park_disabled 还开着（47.1 f：等 47.3 第 5 条标定搁架），不适用。"
+                       "第四十五节的 mock 自检见 tools/park_v5_selfcheck.py（已换实测版重跑）。",
     "cvp_check.py": "要连真 ECB 读电机；金属臂这一轮不碰真臂（41.1），不适用。",
     "trend_guard_check.py":
         "案例 4、5 用 [0,60,0,0,0,0] 的姿态；金属臂 mock 的 J2 限流回读是 3.0 A（旧设计），容量 "

@@ -118,6 +118,15 @@ class MockJointBus:
         self.current_fn = None
         self.current_limit_readback: dict[str, float | None] = {
             n: 3.0 for n in self.order}
+        # 47.3 自检：mock 的 EEPROM 位置限位（电机圈数，+ 方向）。初始取配置里的值
+        self.pos_limits_turns_rb: dict[str, tuple[float, float]] = {
+            n: ((self.cfg[n].eeprom_limits_deg[0] / 10.0, self.cfg[n].eeprom_limits_deg[1] / 10.0)
+                if self.cfg[n].eeprom_limits_deg else (-14.0, 14.0))
+            for n in self.order}
+        # 47.3 自检：设零前后 homing 数据的留痕
+        self.homing_clears: list[str] = []
+        self.homing_sets: list[tuple[str, float]] = []
+        self.saves: list[str] = []
         # 30.1：0x53 满量程（mock 固定 33 A，和真机口径一致：0x94 电流按满量程换）
         self.current_full_scale_readback: dict[str, float | None] = {
             n: 33.0 for n in self.order}
@@ -823,6 +832,50 @@ class MockMotor:
         self.bus.off.add(self.name)
         self.bus._emit_write(self.name, 0x2A, 0)
         return True
+
+    # ---- 47.3 自检用：位置限位 / 设零 / 存储（真机是 ScaMotor 的对应方法）----
+    def pos_limits_turns(self):
+        return self.bus.pos_limits_turns_rb.get(self.name)
+
+    def set_pos_limits_turns(self, lo, hi):
+        self.bus.pos_limits_turns_rb[self.name] = (float(lo), float(hi))
+        self.bus._emit_write(self.name, 0x1C, (float(lo), float(hi)))
+        return True
+
+    def current_limit_a(self):
+        return self.bus.current_limit_readback.get(self.name)
+
+    def set_current_limit_a(self, amp):
+        self.bus.current_limit_readback[self.name] = float(amp)
+        self.bus._emit_write(self.name, 0x08, float(amp))
+        return True
+
+    def speed_limit_rpm(self):
+        return 360.0
+
+    def set_speed_limit_out_deg_s(self, deg_s):
+        return True
+
+    def set_home_turns(self, turns=0.0):
+        self.bus.homing_sets.append((self.name, float(turns)))
+        return True
+
+    def clear_homing(self):
+        self.bus.homing_clears.append(self.name)
+        return True
+
+    def save(self):
+        self.bus.saves.append(self.name)
+        return True
+
+    def battery_v(self):
+        return 3.7
+
+    def voltage_v(self):
+        return 24.0
+
+    def pos_turns_now(self):
+        return self.pos_turns()
 
     def pos_turns(self, timeout=None, retries=None):
         if self.bus._lost(self.name, R_POSITION):

@@ -59,9 +59,11 @@ class JointConfig:
     id: int
     sn4: str
     model: str
-    sign: int
+    # 47.1 第 2 条 b / e：金属臂在 47.3 标定之前 sign 是空的（None）。旧臂配置都有值，不受影响。
+    sign: int | None
     offset_deg: float
-    eeprom_limits_deg: tuple[float, float]
+    # None = 还没写进电机（47.1 e 的“没标定”）；旧臂配置都有值
+    eeprom_limits_deg: tuple[float, float] | None
     soft_limits_deg: tuple[float, float]
     safe_limits_deg: tuple[float, float]
     eeprom_speed_limit_out_deg_s: float
@@ -73,16 +75,28 @@ class JointConfig:
     zero_date: str = ""
     sign_checked: bool = False
     note: str = ""
+    # 47.3 第 4 条：按实测算的三层限位（软限位/运动中限位在 47.3 由校准工具写回配置）
+    raw_q_plus_deg: float | None = None
+    raw_q_minus_deg: float | None = None
+    offset_new_deg: float | None = None
+    eeprom_source: str = ""
+
+    @property
+    def eeprom_line(self):
+        """EEPROM 限位是否已标定（None = 47.1 e 的“空着”）。"""
+        return self.eeprom_limits_deg
 
     @property
     def gear(self) -> float:
         return GEAR
 
     def out_deg(self, turns: float) -> float:
-        return self.sign * turns * DEG_PER_MOTOR_TURN + self.offset_deg
+        s = 1 if self.sign is None else self.sign
+        return s * turns * DEG_PER_MOTOR_TURN + self.offset_deg
 
     def turns(self, out_deg: float) -> float:
-        return self.sign * (out_deg - self.offset_deg) / DEG_PER_MOTOR_TURN
+        s = 1 if self.sign is None else self.sign
+        return s * (out_deg - self.offset_deg) / DEG_PER_MOTOR_TURN
 
 
 @dataclass
@@ -149,11 +163,15 @@ def load_joint_configs(path=None) -> dict[str, JointConfig]:
     out: dict[str, JointConfig] = {}
     for name in raw.get("joint_order", ["J1", "J2", "J3", "J4", "J5", "J6"]):
         j = raw["joints"][name]
+        sign_raw = j.get("sign", 1)
+        # 47.1 第 2 条 b：金属臂标定前是 null（不是 0），不要当成 1 或 -1
+        sign = None if sign_raw is None or sign_raw == "" else int(sign_raw)
+        eep_raw = j.get("eeprom_limits_deg")
         out[name] = JointConfig(
             name=name, id=int(j["id"]), sn4=str(j["sn4"]).upper(),
-            model=j.get("model", "?"), sign=int(j.get("sign", 1)),
+            model=j.get("model", "?"), sign=sign,
             offset_deg=float(j.get("offset_deg", 0.0)),
-            eeprom_limits_deg=tuple(j["eeprom_limits_deg"]),
+            eeprom_limits_deg=None if not eep_raw else tuple(eep_raw),
             soft_limits_deg=tuple(j["soft_limits_deg"]),
             safe_limits_deg=tuple(j.get("safe_limits_deg", j["soft_limits_deg"])),
             eeprom_speed_limit_out_deg_s=float(j["eeprom_speed_limit_out_deg_s"]),
@@ -165,6 +183,10 @@ def load_joint_configs(path=None) -> dict[str, JointConfig]:
             zero_date=j.get("zero_date", ""),
             sign_checked=bool(j.get("sign_checked", False)),
             note=j.get("note", ""),
+            raw_q_plus_deg=j.get("raw_q_plus_deg"),
+            raw_q_minus_deg=j.get("raw_q_minus_deg"),
+            offset_new_deg=j.get("offset_new_deg"),
+            eeprom_source=str(j.get("eeprom_source", "")),
         )
     return out
 
@@ -599,8 +621,11 @@ class JointBus:
     def _validate_enabled(self, name: str, tel) -> list[str]:
         c = self.cfg[name]
         bad = []
-        lo, hi = c.eeprom_limits_deg
-        if tel.pos_limit_lo_r is None or tel.pos_limit_hi_r is None:
+        lo, hi = c.eeprom_limits_deg if c.eeprom_limits_deg else (None, None)
+        if lo is None or hi is None:
+            # 47.1 e：金属臂还没标定 EEPROM 限位。此处由启动门槛提前挡住，走到这里就是配置漏了
+            bad.append("配置里没有 EEPROM 限位（47.3 没标定完）")
+        elif tel.pos_limit_lo_r is None or tel.pos_limit_hi_r is None:
             bad.append("读不到位置限位")
         else:
             lo_d = tel.pos_limit_lo_r * DEG_PER_MOTOR_TURN
