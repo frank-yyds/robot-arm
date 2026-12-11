@@ -39,6 +39,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import sys
 import time
@@ -1452,6 +1453,13 @@ def run_mock(args) -> dict:
     e.bus._targets.update(start)
     e.bus.startup_done = True
     e._on_shelf = True
+    # 47.1 第 3 条：mock 的限流回读固定 3.0 A（旧设计），J2 容量只有 5.73 N·m，
+    # 摆位/同步到 C 这几段会被力矩预检拦（41.3 第 4 条登记的“不适用”）。
+    # 真机回读 6 A 时容量 11.46，所以 mock 预演按真机口径给 6 A，只看流程和用时。
+    if str(os.environ.get("G1_MOCK_LIMIT_6A", "1")) == "1":
+        for n in e.bus.order:
+            e.bus.current_limit_readback[n] = 6.0
+        e.motion.limit_a = {k: v for k, v in e.current_limits().items() if v is not None}
     if args.scale:
         e.set_speed_scale(float(args.scale))
     b = Batcher(execu=e)
