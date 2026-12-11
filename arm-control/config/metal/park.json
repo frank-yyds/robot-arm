@@ -1,0 +1,113 @@
+{
+  "_comment": "金属臂停机/搁架（47.1 第 2 条 c、d；实测版，2026-12-09）。搁架 v5 贴在 −y 侧，近端面离 J1 轴约 283：B 系外形 x −45…45、y −323…−283、z 0…168.5，中心 (0, −303)。名义接住高度先用 156.0（47.3 第 5 条用臂标定后换成实测的）；分步下降下限 151.9（J2 87.2°，由 J2 限位定，不随搁架变）；预停机点、收拢点、P 不变。这是 mock 和真机共用的临时值，47.3 第 5 条 e 标定后由标出来的数取代。",
+  "park_side": -1,
+  "shelf": {
+    "name": "v5（U 形托，实测版位置，47.1 c）",
+    "model": "结构件/打印件/搁架_v5/park_rest_v5.py",
+    "bxf": 90.0,
+    "byf": 40.0,
+    "height": 168.5,
+    "center": [
+      0.0,
+      -303.0
+    ],
+    "rotate_deg": 0.0,
+    "flat_b_x": 16.0,
+    "u_inner_x": 52.0,
+    "u_corner_r": 18.0,
+    "mouth_x": 65.86,
+    "u_floor_z": 138.5,
+    "u_floor_no_eva_z": 136.5,
+    "seat_axis_z": 156.0,
+    "seat_axis_no_eva_z": 154.0,
+    "tape_t": 0.7,
+    "screw_holes": false,
+    "place_lines": {
+      "center_x": 0.0,
+      "end_faces_y": [
+        -323.0,
+        -283.0
+      ]
+    },
+    "foot_holes": [],
+    "note": "45.3 第 1 条：B 系外形 x −45…45、y −326.2…−286.2、z 0…168.8（中心 (0, −306.2)；放 +y 侧时 x、y 取反）。等截面件：U 形托（平底 16、R18 圆角、U 内宽 52、导入斜面 30° 高 12、口宽 65.9）+ A 字架（底板 90 × 40 × 5、两条 6 mm 斜腿、一根 6 mm 中柱）。底面 90 × 40 整面贴双面胶（按 1.0 厚），平底槽里贴 16 × 40 × 2 EVA；没有螺钉孔。",
+    "head_b_x": 73.85640646055101,
+    "u_corner_c_z": 156.5,
+    "u_bottom_z": 136.5,
+    "base_b_x": 90.0,
+    "base_t_z": 6.0,
+    "base_t_z_note": "底板 5 mm + 双面胶 1 mm",
+    "leg_t": 6.0,
+    "web_t": 6.0,
+    "skirt_top_z": 136.5,
+    "leg_bottom_b_x": 89.52,
+    "window_top_z": 130.5,
+    "tape_t_note": "47.0：双面软胶实测 0.7，和 1.0 差 0.3（< 0.5），TAPE_T 不改（45.1 第 4 条）。",
+    "_source": "47.0 / 47.1 c：PC 的 MuJoCo（实测版、v5 在用户贴的位置）；平底 138.5、接住 156.0、不贴 EVA 154.0。",
+    "_derived_note": "名义版的派生高度按 −0.3 平移（平底 138.8 → 138.5），截面自洽；这几个只给显示/绘图用。"
+  },
+  "poses": {
+    "tuck": [
+      -90.0,
+      30.0,
+      30.0,
+      90.0,
+      0.0,
+      0.0
+    ],
+    "pre": [
+      -90.0,
+      76.6,
+      13.4,
+      90.0,
+      0.0,
+      0.0
+    ],
+    "park": [
+      -90.0,
+      85.0,
+      5.0,
+      90.0,
+      0.0,
+      0.0
+    ]
+  },
+  "catch_ratio": 0.5,
+  "settle_s": 1.0,
+  "sample_n": 20,
+  "disable_order": [
+    "J6",
+    "J5",
+    "J4",
+    "J3",
+    "J2",
+    "J1"
+  ],
+  "disable_gap_s": 0.5,
+  "disable_check_deg": 1.0,
+  "restart_check_deg": 2.0,
+  "pre_park_heights": {
+    "j4_axis_z": 168.0
+  },
+  "descent_step_mm": 1.0,
+  "descent_min_j4_z": 151.9,
+  "nominal_contact_j4_z": 156.0,
+  "nominal_contact_j4_z_source": "47.0 / 47.1 d：实测版名义接住高度 156.0（J3 轴高；前臂水平时 J4 轴同高），姿态 (−90, 86.0, 4.0, 90, 0, 0)；不贴 EVA 154.0。47.3 第 5 条标定后换成实测值。",
+  "nominal_contact_tol_mm": 5.0,
+  "nominal_contact_tol_note": "45.3 第 3 条：没有第一次记录时，接住高度比名义值高出 >5 mm 就原地保持、不失能（可能落在导入斜面或顶边上）；低的方向不加判据，第 6 步的下限 150.3 照旧。",
+  "park_taught": false,
+  "park_taught_at": "",
+  "park_taught_source": "",
+  "version": "2026-12-09.1-metal-measured",
+  "descent_j5_deg": null,
+  "descent_j6_deg": null,
+  "descent_q4_deg": null,
+  "contact_j4_z": 162.98,
+  "contact_j4_z_at": "2026-12-04-nominal",
+  "_comment_a9": "A9 2026-11-17：收拢点/预停机点的 q1 统一取教的停机位置 q1（92.181°）；park_side 由它符号推出；接住高度记进 contact_j4_z，以后差 >5 mm 就原地保持。",
+  "_p39_note": "poses.park 已按实际停机位置改写；poses.pre 的 q1/腕跟着走，q2/q3 仍按 z=168 现算",
+  "contact_j4_z_note": "§9 gen:static：空法兰 / 探针 支反力作用点离 J3 93.0；支点是 V 槽尖（J3 轴高 158.02，槽尖 128.8）→ J4 轴高 = 158.02 − 29.22·(173−93.0)/93.0 = 162.98；PC 原文只给了“J3 轴高 156.3（MuJoCo）”，162.98 是本机按 §9 推的，实测版覆盖。",
+  "auto_park_disabled": true,
+  "auto_park_disabled_reason": "47.1 第 2 条 f：47.3 第 5 条标定完搁架位置以后打开，第一次自动停机照 47.4。G2 过了、PC 确认以后再改回停机回搁架。",
+  "descent_min_j4_z_source": "47.1 d：下限 151.9（J2 87.2°），比接住低 4.1（不贴 EVA 只低 2.1，所以 EVA 要贴）。"
+}

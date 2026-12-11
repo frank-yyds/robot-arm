@@ -1,0 +1,31 @@
+{
+  "_comment": "金属臂 TCP 预设（41.2 第 1 条 / 运动学参数_金属臂.md §4）。关节位置和旧臂一样，L 不变；probe 仍用 40.4 的实测 89.0。都还没在金属臂上核对。",
+  "default": "flange",
+  "presets": {
+    "probe": {
+      "L_mm": 89.0,
+      "yaw_deg": 0.0,
+      "measured": true,
+      "note": "探针 v2（40.4，2026-11-28 实测 L=89.0）。PC §4 写 L=90（名义），等 PC 定"
+    },
+    "gripper_tip": {
+      "L_mm": 161.65,
+      "yaw_deg": -19.2,
+      "measured": false,
+      "note": "夹爪 v2 指尖（旧 181.5 作废）。70.8° 是托杯孔位不是 ψ；开合方向与 K 孔差 19.2°，K 在 +y_f=90°，开合方向偏 +x_f 侧为 70.8°，TCP x=开合方向−90°=−19.2°（待 B1 复核）。装回夹爪并卡尺复核后置 measured=true"
+    },
+    "gripper_center": {
+      "L_mm": 139.15,
+      "yaw_deg": -19.2,
+      "measured": false,
+      "note": "夹爪 v2 夹持中心（旧 159.0 作废）。ψ 同 gripper_tip：−19.2°，待 B1 复核；装回夹爪后置 measured=true"
+    },
+    "flange": {
+      "L_mm": 0.0,
+      "yaw_deg": 0.0,
+      "measured": true,
+      "note": "空法兰（金属臂零位检查用）"
+    }
+  },
+  "version": "2026-12-04.1-metal"
+}

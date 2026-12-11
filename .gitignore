@@ -1,16 +1,22 @@
-# 运行时记录（不入库）
-runs/
-programs/*.json
-__pycache__/
-*.pyc
+# macOS
 .DS_Store
 
-# 模型（体积大，单独留存）
-# models/ 保留入库
+# 运行时记录（第二十九节；体积大，不进 git）
+runs/
+__pycache__/
+*.pyc
 
-# 失能锁存是运行时状态，不入库
-config/disabled_latch.json
-
-# 30.6 ECB 独占锁文件（运行时）
+# 2026-12-12 全量上推时排除的
+触觉验收/数据/
+arm-control/docs/数据/
+arm-control/docs/39.4/
+arm-control/models/
 .ecb.lock
 .ecb.lock.tmp
+config/disabled_latch.json
+
+# 构建用的临时文件（不属于工程）
+index
+index.lock
+__pycache__/
+*.pyc
