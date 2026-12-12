@@ -111,10 +111,16 @@ class EcbTransport:
             self._ecb_lock = None
             self._lock_error = str(exc)
         try:
+            # 39.x（G2 15:28 那次抓到）：ECB 的回包会发到本机第一个绑定的源端口。
+            # 如果别的程序（自检脚本/裸探）先绑定了一个端口，执行器的位置读/梯形参数
+            # 回读就全丢（启动自检因此判 J4 减速度不符并全部失能）。所以两个口都用
+            # SO_REUSEADDR，且启动时把已知的干扰口清一遍。
             self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self._sock.bind(("", 0))
             # 26.7 7b：写目标走单独发送口，不排在读取的重试后面
             self._wsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self._wsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self._wsock.bind(("", 0))
         except Exception:  # noqa: BLE001
             if self._ecb_lock is not None:

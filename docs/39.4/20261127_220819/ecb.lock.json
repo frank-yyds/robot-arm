@@ -1,0 +1,7 @@
+{
+ "pid": 52621,
+ "host": "tianchengdeMac-mini.local",
+ "started": "2026-11-26T22:55:52",
+ "ip": "192.168.1.30:2000",
+ "script": "executor.py"
+}

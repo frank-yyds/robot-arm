@@ -26,7 +26,7 @@ URDF / FK / IK / 围栏             arm/kinematics.py, arm/fence.py
 ## 网页运行时状态（debug）
 
 > 页面每 100 ms 把**当前**按钮亮/灰、可见性、文字，所有输入/下拉值和带 id 的显示文字写到 `runs/web_state.json`（只覆盖最新一份，不存历史）。
-> 查看：`curl -s http://127.0.0.1:8770/api/debug/page_state`，或直接读 `runs/web_state.json`。
+> 查看：`curl -s http://127.0.0.1:8770/api/debug/page_state`，或直接读 `~/robot-arm-data/runs/web_state.json`。
 
 ## 快速开始
 
@@ -154,7 +154,7 @@ J4 走**机械限位分支**（用户 2026-12-12 定：打印挡块已经装上�
 
 ## 高频采样（诊断，默认不常开）
 
-网页左侧“高频采样（诊断）”按钮：默认 **六颗 × 100 Hz × 10 s**，写 `runs/trace_YYYYmmdd_HHMMSS.csv`。
+网页左侧“高频采样（诊断）”按钮：默认 **六颗 × 100 Hz × 10 s**，写 `~/robot-arm-data/runs/trace_YYYYmmdd_HHMMSS.csv`。
 每行一个关节：位置、目标、电流、速度（每 2 个样本）、错误（每 5 个样本）。
 
 - 按需开 5–10 s；**不要常开**。ECB/CAN 是共享总线，100 Hz×六颗会占满带宽，
@@ -215,7 +215,7 @@ python3 tools/task21_selfcheck.py     # 21.1 运动循环按停回归（segment/
 python3 tools/task21_mode6_test.py --yes  # 21.3 真机模式 6 单目标大角度试验（用户在场）
 python3 tools/ik_analytic_check.py    # 22.1 解析逆解：2000 随机回代/漏解/数值对比
 python3 tools/j3_hold_stress.py --yes --cycles 20  # J3-HOLD 压测（真机）
-PYTHONPATH=../innfos-backup/_tools/pylibs python3 tools/probe_model.py
+PYTHONPATH=../旧资料/innfos-backup/_tools/pylibs python3 tools/probe_model.py
 ```
 
 - URDF 自检 A/B/C/D/B′ + gripper_center：最大偏差 0.0051 mm（要求 ≤0.05 mm）。B′ = (0,85,0,0,0,0)，探针尖 (453.97, 234.0, 160.22)。
@@ -226,11 +226,11 @@ PYTHONPATH=../innfos-backup/_tools/pylibs python3 tools/probe_model.py
 
 ```bash
 python3 tools/roundtrip_sweep.py --points 10000 --workers 9
-python3 tools/lift_audit.py --dir runs/_sim/sweep_YYYYmmdd_HHMMSS
-python3 tools/pair_reach.py --dir runs/_sim/sweep_YYYYmmdd_HHMMSS --pairs 5000
+python3 tools/lift_audit.py --dir ~/robot-arm-data/runs/_sim/sweep_YYYYmmdd_HHMMSS
+python3 tools/pair_reach.py --dir ~/robot-arm-data/runs/_sim/sweep_YYYYmmdd_HHMMSS --pairs 5000
 ```
 
-- `roundtrip_sweep`：随机取六关节姿态，逐点规划“抬高→回零”和“抬高→收拢→预停机→1 mm 分步下降到 `descent_min_j4_z`”，不放 `allow_direct_fallback`；多进程、可 `--resume`。产物在 `runs/_sim/sweep_*/`：`failures_compact.txt`（一行一点）、`failures_by_point.*`、`failures.csv`、`summary.json`。
+- `roundtrip_sweep`：随机取六关节姿态，逐点规划“抬高→回零”和“抬高→收拢→预停机→1 mm 分步下降到 `descent_min_j4_z`”，不放 `allow_direct_fallback`；多进程、可 `--resume`。产物在 `~/robot-arm-data/runs/_sim/sweep_*/`：`failures_compact.txt`（一行一点）、`failures_by_point.*`、`failures.csv`、`summary.json`。
 - `lift_audit`：把抬高 IK 每种子迭代 80→300 重搜失败点，分 `branch`（有精确解但单关节跳 >30°）和 `infeasible`（无解）。
 - `pair_reach`：从点集里随机抽点对，A→B、B→A 各按 `move_joints` 规划一遍（关节空间直线、5° 拆段、起点围栏、目标/中间点围栏+力矩）；产物 `pair_failures_compact.txt`、`pair_failures.csv`、`pair_summary.json`。
 
@@ -239,7 +239,7 @@ python3 tools/pair_reach.py --dir runs/_sim/sweep_YYYYmmdd_HHMMSS --pairs 5000
 - 只依赖 Python 3、numpy；没有 macOS 专有调用。
 - 改 `config/executor.json` 的 `bind_host`（例如 `0.0.0.0`）、`ecb_ip`、目录；网页地址改成小主机 IP。
 - `serve_web: false` 可以只跑 API，由别的前端连接。
-- 日志在 `runs/`，每次连接一个 CSV；每条命令和每次轮询都记录。
+- 日志在**项目外**的 `~/robot-arm-data/runs/`（2026-12-12 起，用户定；`config/executor.json` 的 `runs_dir` 写绝对路径；不写时默认 `~/robot-arm-data/runs`，可用环境变量 `ROBOT_ARM_DATA` 改）。每次连接一个 CSV；每条命令和每次轮询都记录。仓库里的 `runs/` 不再产生。
 
 ## 18 保护与停机（2026-11-09，P05–P07 / v8）
 
@@ -252,7 +252,7 @@ python3 tools/pair_reach.py --dir runs/_sim/sweep_YYYYmmdd_HHMMSS --pairs 5000
   （先 q1–q3，再 q4–q6），两次都不过才拒绝（P08-10）。点动、回零、停机同一套检查。
   保持中 τ/容量 >70% 连续 30 s → 网页提醒。`end_effector = gripper` 且 J2 回读 ≤4.5 A → 警告，
   容量仍按 7.64 算，所以带爪、前臂水平的姿态会被拒绝（故意）。
-- **18.1 搁架**：v9/P08 起以 Mac 本地模型为正式版（`cad/park_rest_local.*`）：底座本体
+- **18.1 搁架**：v9/P08 起以 Mac 本地模型为正式版（`结构件/老搁架/park_rest_local.*`）：底座本体
   **100（沿管）×96**，4 个 16×16 脚耳在 ±x 侧（孔位沿管 ±35、横向 ±56；横向实际 122），
   顶部 80×44、高 127、V 槽尖 109/口宽 36；网页按 `config/park.json` 画占位（100×122），
   位置由 `park_side` 决定（−1 → (37.3, −290)）。围栏不把搁架当障碍。18.1a 腕托暂不建。
@@ -299,7 +299,7 @@ python3 tools/pair_reach.py --dir runs/_sim/sweep_YYYYmmdd_HHMMSS --pairs 5000
 ## 网页三维拖动 / 手动测量
 
 - **3D 拖动末端**：勾选后 TCP 处出现三轴抓手（红 x、绿 y、蓝 z，1 mm 一格）。拖动改 TCP 的三维位置，工具轴保持 −z、偏航用滑块；松手后预演模式只画预览，直接执行模式立即下发。抓手位置在选中时取当前 TCP，“抓手回到当前 TCP”可复位。
-- **手动测量**：零扭矩拖动（所有关节 0 A）时用手把末端拉到已知点，网页实时显示由电机读数算出的 TCP；可填实际 x/y/z 记录偏差，表格保留最近 20 条，CSV 在 `runs/measure.csv`。
+- **手动测量**：零扭矩拖动（所有关节 0 A）时用手把末端拉到已知点，网页实时显示由电机读数算出的 TCP；可填实际 x/y/z 记录偏差，表格保留最近 20 条，CSV 在 `~/robot-arm-data/runs/measure.csv`。
 - 三维/二维切换：勾选 3D 时网格点击被忽略，关掉后仍可点网格（z=20）。
 
 ## 网页左栏分块

@@ -50,7 +50,8 @@ for f in "${PROGS[@]}"; do
   t0=$(date +%s)
   echo "=== $f start $(date +%H:%M:%S) (timeout ${tmo}s)"
   # 41.1：python 直接跑（不要换成 timeout 包装：有的机器上 timeout 起来以后环境变量传不过去）
-  python3 -u "tools/$f" 2>&1 | tail -n 40
+  # 2026-12-12：执行器要求必须选配置（41.1），这里从脚本参数 ARM 传下去，免得每个自检自己被拒
+  ARM_CONFIG="$ARM" python3 -u "tools/$f" 2>&1 | tail -n 40
   rc=${PIPESTATUS[0]}
   t1=$(date +%s)
   dt=$((t1 - t0))

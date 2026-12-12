@@ -72,6 +72,27 @@ SHELF_GUARD_Q2_DEG = 30.0
 SHELF_GUARD_MARGIN_MM = 10.0
 # 39.2：预停机点的 J4 轴高度（18.3 第 3 步定值）
 PRE_PARK_Z_MM = 168.0
+# 18.3 第 3/4 步：前臂水平（q2+q3=90°）时 J4 轴高 z = d1 + a2·cos(q2)。
+# d1（J2 轴高）和 a2（J2 轴 → J3 轴）从 URDF 取，不抄名义值：旧臂 120.5 / 203.5，
+# 金属臂 140.0 / 206.8（2026-12-06 45.3 发现原来写死成旧臂的两个数，
+# 金属臂上会把 150.3 当成 J2 81.6° 而不是 87.1°）。
+def park_z_of_q2(robot, q2_deg: float) -> float:
+    """前臂水平时给 q2，返回 J4 轴高（B 系 mm）。"""
+    g = getattr(robot, "ik_geo", {}) or {}
+    d1 = float(g.get("d1", 120.5))
+    a2 = float(g.get("a2", 203.5))
+    return d1 + a2 * math.cos(math.radians(float(q2_deg)))
+
+
+def park_q2_of_z(robot, z_mm: float) -> float:
+    """前臂水平时给 J4 轴高，返回 q2（deg）。"""
+    g = getattr(robot, "ik_geo", {}) or {}
+    d1 = float(g.get("d1", 120.5))
+    a2 = float(g.get("a2", 203.5))
+    c = max(-1.0, min(1.0, (float(z_mm) - d1) / a2))
+    return math.degrees(math.acos(c))
+
+
 LIFT_GOOD_JUMP_DEG = 45.0
 LIFT_MAX_JUMP_DEG = 75.0
 LIFT_SCALES = (1.0, 0.99, 0.98, 0.96, 0.94, 0.92, 0.90, 0.88, 0.85, 0.80)
@@ -667,8 +688,7 @@ class Motion:
         #   (q1p, 按 z=168 算出的 q2, 90°−q2, q4p, q5p, q6p)
         #   下降时的腕也取 q4p–q6p（descent_q4/j5/j6_deg 覆盖项仍然优先）。
         q1p = float(poses["park"][0])
-        c = max(-1.0, min(1.0, (PRE_PARK_Z_MM - 120.5) / 203.5))
-        q2p = math.degrees(math.acos(c))
+        q2p = park_q2_of_z(self.robot, PRE_PARK_Z_MM)
         pre_pose = [q1p, q2p, 90.0 - q2p, q4, q5, q6]
         park_pose = list(poses["park"])
         park_pose[0] = q1p
@@ -778,18 +798,29 @@ class Motion:
     def shelf_footprint(park: dict | None) -> dict:
         """搁架正投影外形（B 系，水平面）：中心、沿管半长、横向半宽、转角。
 
-        park.json 的 shelf 里：base_x / base_y / top_x / top_y（沿管 / 横向），
-        center 是搁架中心，rotate_deg 是绕 z 转的角度（−90° = 沿 −y 那条）。
+        park.json 的 shelf 有两种写法：
+        - 旧臂 v3：base_x / base_y / top_x / top_y（沿管 / 横向），center 是搁架中心，
+          rotate_deg 是绕 z 转的角度（−90° = 沿 −y 那条）。
+        - 金属臂 v5（45.3 第 1 条）：直接给外形 ``bxf``（B 系 x，横向）× ``byf``
+          （B 系 y，沿管），没有转角。B 系外形 x −45…45、y −326.2…−286.2
+          → 横向半宽 45、沿管半长 20，中心 (0, −306.2)。
+        两种都保留 10 mm 余量（SHELF_GUARD_MARGIN_MM）。
         """
         sh = (park or {}).get("shelf") or {}
         cx, cy = (sh.get("center") or [0.0, 0.0])[:2]
-        base_x = float(sh.get("base_x") or 100.0)     # 沿管方向
-        base_y = float(sh.get("base_y") or 122.0)     # 横向（含脚耳）
-        top_x = float(sh.get("top_x") or 80.0)
-        top_y = float(sh.get("top_y") or 44.0)
+        if sh.get("bxf") and sh.get("byf"):
+            half_side = float(sh["bxf"]) / 2.0 + SHELF_GUARD_MARGIN_MM
+            half_along = float(sh["byf"]) / 2.0 + SHELF_GUARD_MARGIN_MM
+        else:
+            base_x = float(sh.get("base_x") or 100.0)     # 沿管方向
+            base_y = float(sh.get("base_y") or 122.0)     # 横向（含脚耳）
+            top_x = float(sh.get("top_x") or 80.0)
+            top_y = float(sh.get("top_y") or 44.0)
+            half_along = max(base_x, top_x) / 2.0 + SHELF_GUARD_MARGIN_MM
+            half_side = max(base_y, top_y) / 2.0 + SHELF_GUARD_MARGIN_MM
         return {"cx": float(cx), "cy": float(cy),
-                "half_along": max(base_x, top_x) / 2.0 + SHELF_GUARD_MARGIN_MM,
-                "half_side": max(base_y, top_y) / 2.0 + SHELF_GUARD_MARGIN_MM,
+                "half_along": half_along,
+                "half_side": half_side,
                 "rotate_deg": float(sh.get("rotate_deg") or 0.0)}
 
     @staticmethod

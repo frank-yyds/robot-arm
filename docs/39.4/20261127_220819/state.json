@@ -1,0 +1,1565 @@
+{
+ "ok": true,
+ "ts": 1795788499.241387,
+ "connected": true,
+ "mode": "hw",
+ "mock": false,
+ "ip": "192.168.1.30:2000",
+ "msg": "已按 J6→J1 就地失能（q1 差 0.0°、J4 轴高 165.0 mm），臂自己落到搁架上。这次上电不再使能：请拉空开断电。",
+ "startup_done": false,
+ "q": [
+  0.0,
+  0.0,
+  0.0,
+  0.0,
+  0.0,
+  0.0
+ ],
+ "tcp": [
+  0.0,
+  144.0,
+  576.2
+ ],
+ "flange": [
+  0.0,
+  144.0,
+  576.2
+ ],
+ "scene": {
+  "capsules": [
+   {
+    "name": "J1_PR60",
+    "link": "link1",
+    "p0": [
+     0.0,
+     0.0,
+     84.5
+    ],
+    "p1": [
+     0.0,
+     0.0,
+     148.8
+    ],
+    "r": 40.0
+   },
+   {
+    "name": "J2_PR60",
+    "link": "link2",
+    "p0": [
+     0.0,
+     80.5,
+     120.5
+    ],
+    "p1": [
+     0.0,
+     144.8,
+     120.5
+    ],
+    "r": 40.0
+   },
+   {
+    "name": "上臂铝管",
+    "link": "link2",
+    "p0": [
+     0.0,
+     116.5,
+     187.5
+    ],
+    "p1": [
+     0.0,
+     116.5,
+     287.5
+    ],
+    "r": 17.5
+   },
+   {
+    "name": "J3_NE30",
+    "link": "link2",
+    "p0": [
+     0.0,
+     93.0,
+     324.0
+    ],
+    "p1": [
+     0.0,
+     159.8,
+     324.0
+    ],
+    "r": 26.0
+   },
+   {
+    "name": "前臂铝管",
+    "link": "link3",
+    "p0": [
+     0.0,
+     37.3,
+     360.5
+    ],
+    "p1": [
+     0.0,
+     37.3,
+     460.5
+    ],
+    "r": 17.5
+   },
+   {
+    "name": "J4_NE30",
+    "link": "link3",
+    "p0": [
+     0.0,
+     -4.0,
+     497.0
+    ],
+    "p1": [
+     0.0,
+     60.8,
+     497.0
+    ],
+    "r": 26.0
+   },
+   {
+    "name": "J5_NE30",
+    "link": "link4",
+    "p0": [
+     0.0,
+     116.5,
+     455.7
+    ],
+    "p1": [
+     0.0,
+     116.5,
+     520.5
+    ],
+    "r": 26.0
+   },
+   {
+    "name": "J6_NE30",
+    "link": "link5",
+    "p0": [
+     0.0,
+     75.2,
+     576.2
+    ],
+    "p1": [
+     0.0,
+     140.0,
+     576.2
+    ],
+    "r": 26.0
+   }
+  ],
+  "base": {
+   "center": [
+    0,
+    0,
+    24.25
+   ],
+   "size": [
+    120.0,
+    120.0,
+    48.5
+   ],
+   "shape": "box"
+  },
+  "base_parts": [
+   {
+    "shape": "box",
+    "center": [
+     0,
+     0,
+     24.25
+    ],
+    "size": [
+     120.0,
+     120.0,
+     48.5
+    ]
+   },
+   {
+    "shape": "cylinder",
+    "center": [
+     0,
+     0,
+     64.0
+    ],
+    "radius": 36.5,
+    "length": 31.0
+   }
+  ],
+  "probe": {
+   "p0": [
+    0.0,
+    144.0,
+    576.2
+   ],
+   "p1": [
+    0.0,
+    144.0,
+    576.2
+   ],
+   "r0": 6.0,
+   "r1": 2.0,
+   "tip": [
+    0.0,
+    144.0,
+    576.2
+   ]
+  },
+  "tcp": [
+   0.0,
+   144.0,
+   576.2
+  ],
+  "flange": [
+   0.0,
+   144.0,
+   576.2
+  ],
+  "wrist": [
+   0.0,
+   116.5,
+   576.2
+  ],
+  "tool_axis": [
+   -0.0,
+   1.0,
+   -0.0
+  ]
+ },
+ "fence": {
+  "ok": true,
+  "reasons": [],
+  "min_ground_mm": 44.5,
+  "tcp_z_mm": 576.2,
+  "max_reach_mm": 159.8,
+  "tcp": [
+   0.0,
+   144.0,
+   576.2
+  ],
+  "wrist": [
+   0.0,
+   116.5,
+   576.2
+  ],
+  "near_limit": []
+ },
+ "near_limit": [],
+ "joints": [
+  {
+   "name": "J1",
+   "id": 1,
+   "enabled": false,
+   "out_deg": 0.0,
+   "pos_turns": 0.0,
+   "target_deg": 0.0,
+   "error": 0,
+   "error_text": "",
+   "current_a": null,
+   "current_raw": null,
+   "current_full_scale_a": null,
+   "voltage_v": null,
+   "temp_c": null,
+   "mode": null,
+   "current_limit_a": null,
+   "speed_limit_rpm": null,
+   "pos_limit_deg": [
+    -140.0,
+    140.0
+   ],
+   "pos_read_at": null,
+   "pos_age_s": null,
+   "pos_invalid": false,
+   "pos_raw_deg": null,
+   "raw_pos_hex": "",
+   "mode_read_at": null,
+   "mode_age_s": null
+  },
+  {
+   "name": "J2",
+   "id": 2,
+   "enabled": false,
+   "out_deg": 0.0,
+   "pos_turns": 0.0,
+   "target_deg": 0.0,
+   "error": 0,
+   "error_text": "",
+   "current_a": null,
+   "current_raw": null,
+   "current_full_scale_a": null,
+   "voltage_v": null,
+   "temp_c": null,
+   "mode": null,
+   "current_limit_a": null,
+   "speed_limit_rpm": null,
+   "pos_limit_deg": [
+    -95.0,
+    95.0
+   ],
+   "pos_read_at": null,
+   "pos_age_s": null,
+   "pos_invalid": false,
+   "pos_raw_deg": null,
+   "raw_pos_hex": "",
+   "mode_read_at": null,
+   "mode_age_s": null
+  },
+  {
+   "name": "J3",
+   "id": 3,
+   "enabled": false,
+   "out_deg": 0.0,
+   "pos_turns": 0.0,
+   "target_deg": 0.0,
+   "error": 0,
+   "error_text": "",
+   "current_a": null,
+   "current_raw": null,
+   "current_full_scale_a": null,
+   "voltage_v": null,
+   "temp_c": null,
+   "mode": null,
+   "current_limit_a": null,
+   "speed_limit_rpm": null,
+   "pos_limit_deg": [
+    -140.0,
+    140.0
+   ],
+   "pos_read_at": null,
+   "pos_age_s": null,
+   "pos_invalid": false,
+   "pos_raw_deg": null,
+   "raw_pos_hex": "",
+   "mode_read_at": null,
+   "mode_age_s": null
+  },
+  {
+   "name": "J4",
+   "id": 4,
+   "enabled": false,
+   "out_deg": 0.0,
+   "pos_turns": 0.0,
+   "target_deg": 0.0,
+   "error": 0,
+   "error_text": "",
+   "current_a": null,
+   "current_raw": null,
+   "current_full_scale_a": null,
+   "voltage_v": null,
+   "temp_c": null,
+   "mode": null,
+   "current_limit_a": null,
+   "speed_limit_rpm": null,
+   "pos_limit_deg": [
+    -140.0,
+    140.0
+   ],
+   "pos_read_at": null,
+   "pos_age_s": null,
+   "pos_invalid": false,
+   "pos_raw_deg": null,
+   "raw_pos_hex": "",
+   "mode_read_at": null,
+   "mode_age_s": null
+  },
+  {
+   "name": "J5",
+   "id": 5,
+   "enabled": false,
+   "out_deg": 0.0,
+   "pos_turns": 0.0,
+   "target_deg": 0.0,
+   "error": 0,
+   "error_text": "",
+   "current_a": null,
+   "current_raw": null,
+   "current_full_scale_a": null,
+   "voltage_v": null,
+   "temp_c": null,
+   "mode": null,
+   "current_limit_a": null,
+   "speed_limit_rpm": null,
+   "pos_limit_deg": [
+    -140.0,
+    140.0
+   ],
+   "pos_read_at": null,
+   "pos_age_s": null,
+   "pos_invalid": false,
+   "pos_raw_deg": null,
+   "raw_pos_hex": "",
+   "mode_read_at": null,
+   "mode_age_s": null
+  },
+  {
+   "name": "J6",
+   "id": 6,
+   "enabled": false,
+   "out_deg": 0.0,
+   "pos_turns": 0.0,
+   "target_deg": 0.0,
+   "error": 0,
+   "error_text": "",
+   "current_a": null,
+   "current_raw": null,
+   "current_full_scale_a": null,
+   "voltage_v": null,
+   "temp_c": null,
+   "mode": null,
+   "current_limit_a": null,
+   "speed_limit_rpm": null,
+   "pos_limit_deg": [
+    -170.0,
+    170.0
+   ],
+   "pos_read_at": null,
+   "pos_age_s": null,
+   "pos_invalid": false,
+   "pos_raw_deg": null,
+   "raw_pos_hex": "",
+   "mode_read_at": null,
+   "mode_age_s": null
+  }
+ ],
+ "safe_check": {
+  "ok": null,
+  "state": "unknown",
+  "text": "未使能：实际角度由启动序列逐颗零扭矩读取；超安全限位会拒绝使能"
+ },
+ "motion": {
+  "busy": false,
+  "phase": "idle",
+  "reason": "",
+  "label": "",
+  "progress": 0.0,
+  "current_q": null,
+  "target_q": null,
+  "started": null,
+  "finished": null
+ },
+ "tcp_preset": "flange",
+ "yaw": 0.0,
+ "limits": {
+  "lo": [
+   -133.0,
+   -88.0,
+   -133.0,
+   -133.0,
+   -133.0,
+   -163.0
+  ],
+  "hi": [
+   133.0,
+   88.0,
+   133.0,
+   133.0,
+   133.0,
+   163.0
+  ]
+ },
+ "preview": {
+  "segments": [
+   {
+    "label": "分步下降到最低点（实际）",
+    "q_from": null,
+    "q_target": [
+     92.1786,
+     87.18334822030816,
+     2.8166517796918384,
+     53.642,
+     0.0073,
+     0.0012
+    ],
+    "descend": null,
+    "T": 30.0,
+    "fence": {
+     "ok": true,
+     "reasons": [],
+     "min_ground_mm": 40.71,
+     "tcp_z_mm": 66.72,
+     "max_reach_mm": 445.76,
+     "tcp": [
+      -159.98,
+      417.43,
+      66.72
+     ],
+     "wrist": [
+      -132.5,
+      418.47,
+      66.72
+     ],
+     "near_limit": [
+      {
+       "joint": "J2",
+       "margin_deg": 0.82
+      }
+     ]
+    },
+    "near_limit": [
+     [
+      "J2",
+      0.8166517796918384
+     ]
+    ],
+    "ik": null
+   }
+  ],
+  "scene": {
+   "capsules": [
+    {
+     "name": "J1_PR60",
+     "link": "link1",
+     "p0": [
+      0.0,
+      0.0,
+      84.5
+     ],
+     "p1": [
+      0.0,
+      0.0,
+      148.8
+     ],
+     "r": 40.0
+    },
+    {
+     "name": "J2_PR60",
+     "link": "link2",
+     "p0": [
+      -80.442,
+      -3.06,
+      120.5
+     ],
+     "p1": [
+      -144.695,
+      -5.505,
+      120.5
+     ],
+     "r": 40.0
+    },
+    {
+     "name": "上臂铝管",
+     "link": "link2",
+     "p0": [
+      -118.96,
+      62.442,
+      123.792
+     ],
+     "p1": [
+      -122.757,
+      162.249,
+      128.706
+     ],
+     "r": 17.5
+    },
+    {
+     "name": "J3_NE30",
+     "link": "link2",
+     "p0": [
+      -100.659,
+      199.572,
+      130.5
+     ],
+     "p1": [
+      -167.411,
+      197.033,
+      130.5
+     ],
+     "r": 26.0
+    },
+    {
+     "name": "前臂铝管",
+     "link": "link3",
+     "p0": [
+      -46.387,
+      238.163,
+      130.5
+     ],
+     "p1": [
+      -50.189,
+      338.091,
+      130.5
+     ],
+     "r": 17.5
+    },
+    {
+     "name": "J4_NE30",
+     "link": "link3",
+     "p0": [
+      -10.306,
+      376.134,
+      130.5
+     ],
+     "p1": [
+      -75.059,
+      373.671,
+      130.5
+     ],
+     "r": 26.0
+    },
+    {
+     "name": "J5_NE30",
+     "link": "link4",
+     "p0": [
+      -129.788,
+      347.087,
+      163.76
+     ],
+     "p1": [
+      -131.249,
+      385.475,
+      111.575
+     ],
+     "r": 26.0
+    },
+    {
+     "name": "J6_NE30",
+     "link": "link5",
+     "p0": [
+      -91.233,
+      420.037,
+      66.715
+     ],
+     "p1": [
+      -155.987,
+      417.581,
+      66.72
+     ],
+     "r": 26.0
+    }
+   ],
+   "base": {
+    "center": [
+     0,
+     0,
+     24.25
+    ],
+    "size": [
+     120.0,
+     120.0,
+     48.5
+    ],
+    "shape": "box"
+   },
+   "base_parts": [
+    {
+     "shape": "box",
+     "center": [
+      0,
+      0,
+      24.25
+     ],
+     "size": [
+      120.0,
+      120.0,
+      48.5
+     ]
+    },
+    {
+     "shape": "cylinder",
+     "center": [
+      0,
+      0,
+      64.0
+     ],
+     "radius": 36.5,
+     "length": 31.0
+    }
+   ],
+   "probe": {
+    "p0": [
+     -159.984,
+     417.429,
+     66.72
+    ],
+    "p1": [
+     -159.984,
+     417.429,
+     66.72
+    ],
+    "r0": 6.0,
+    "r1": 2.0,
+    "tip": [
+     -159.984,
+     417.429,
+     66.72
+    ]
+   },
+   "tcp": [
+    -159.984,
+    417.429,
+    66.72
+   ],
+   "flange": [
+    -159.984,
+    417.429,
+    66.72
+   ],
+   "wrist": [
+    -132.504,
+    418.472,
+    66.718
+   ],
+   "tool_axis": [
+    -0.99928,
+    -0.03791,
+    8e-05
+   ]
+  },
+  "q": [
+   92.1786,
+   87.18334822030816,
+   2.8166517796918384,
+   53.642,
+   0.0073,
+   0.0012
+  ],
+  "tcp": [
+   -159.98402753041222,
+   417.4290049995721,
+   66.72005360034098
+  ],
+  "fence": {
+   "ok": true,
+   "reasons": [],
+   "min_ground_mm": 40.71,
+   "tcp_z_mm": 66.72,
+   "max_reach_mm": 445.76,
+   "tcp": [
+    -159.98,
+    417.43,
+    66.72
+   ],
+   "wrist": [
+    -132.5,
+    418.47,
+    66.72
+   ],
+   "near_limit": [
+    {
+     "joint": "J2",
+     "margin_deg": 0.82
+    }
+   ]
+  },
+  "ik": null,
+  "target": null,
+  "yaw": 0.0,
+  "near_limit": [
+   [
+    "J2",
+    0.8166517796918384
+   ]
+  ],
+  "offline": false,
+  "park": {
+   "poses": {
+    "tuck": [
+     92.1786,
+     30.0,
+     30.0,
+     90.0,
+     0.0,
+     0.0
+    ],
+    "pre": [
+     92.1786,
+     76.5,
+     13.5,
+     45.4724,
+     0.0024,
+     0.0012
+    ],
+    "park": [
+     92.1786,
+     82.4759,
+     1.6699,
+     53.642,
+     0.0073,
+     0.0012
+    ]
+   },
+   "shelf": {
+    "name": "park_rest v3 (P08, Mac local)",
+    "base_x": 100.0,
+    "base_y": 122.0,
+    "top_x": 80.0,
+    "top_y": 44.0,
+    "height": 127.0,
+    "taper_top_z": 100.0,
+    "groove_tip_z": 109.0,
+    "groove_width": 36.0,
+    "groove_depth": 18.0,
+    "center": [
+     -37.3,
+     290.0
+    ],
+    "rotate_deg": 90.0,
+    "eva_mm": 2.0,
+    "tube_axis_z": 136.6,
+    "foot_holes": [
+     [
+      -35.0,
+      -56.0
+     ],
+     [
+      35.0,
+      -56.0
+     ],
+     [
+      -35.0,
+      56.0
+     ],
+     [
+      35.0,
+      56.0
+     ]
+    ],
+    "note": "P08 2026-11-10：底座本体 100（沿铝管=B系y）×96（横向），4 个 16×16 脚耳在 ±x 侧面；含脚耳横向实际 122（孔心 ±56、Ø9×3 沉孔要包住孔口，外缘到 60.5；文档的 118 装不下 Ø9 沉孔）。V 槽/顶部/总高不变（槽尖 109、口宽 36、沿管 80、顶 80×44、总高 127）。volume 131.1 cm³（Mac 本地模型）。"
+   },
+   "note": "教的点：J1 决定左右侧、J4–J6 决定腕姿；下降高度按固定公式从 z=168 到 130.5，每 1 mm 一步",
+   "descent_path": [
+    [
+     -159.78,
+     412.06,
+     104.22
+    ],
+    [
+     -159.81,
+     412.97,
+     100.22
+    ],
+    [
+     -159.85,
+     413.81,
+     96.22
+    ],
+    [
+     -159.87,
+     414.56,
+     92.22
+    ],
+    [
+     -159.9,
+     415.22,
+     88.22
+    ],
+    [
+     -159.92,
+     415.81,
+     84.22
+    ],
+    [
+     -159.94,
+     416.31,
+     80.22
+    ],
+    [
+     -159.96,
+     416.74,
+     76.22
+    ],
+    [
+     -159.97,
+     417.08,
+     72.22
+    ],
+    [
+     -159.98,
+     417.35,
+     68.22
+    ],
+    [
+     -159.98,
+     417.43,
+     66.72
+    ]
+   ]
+  }
+ },
+ "has_plan": true,
+ "recorder": "/Users/frank/robot-arm/arm-control/runs/20261126_225554_run.csv",
+ "stats": {
+  "tx": 306203,
+  "rx": 305209,
+  "tx_fail": 0,
+  "timeouts": 353,
+  "last_rx_age_s": 82346.357
+ },
+ "trace": {
+  "active": false,
+  "hz": 200.0,
+  "seconds": 25.0,
+  "samples": 257,
+  "actual_hz": 70.9,
+  "started": 1795704060.294954,
+  "finished": 1795704063.955256,
+  "path": "/Users/frank/robot-arm/arm-control/runs/trace_20261126_224100.csv",
+  "error": ""
+ },
+ "exec_mode": "direct",
+ "config_version": "2425722138f7-b7f17e34fbd9-6cddf0e51596",
+ "calib": {
+  "active": false,
+  "busy": false,
+  "joint": null,
+  "stage": "idle",
+  "msg": "",
+  "pos_turns": null,
+  "out_deg": null,
+  "power": null,
+  "error": null,
+  "error_text": "正常",
+  "battery_v": null,
+  "mode": null,
+  "current_a": null,
+  "params": null,
+  "reference": "",
+  "expected": "",
+  "done": {
+   "J1": true,
+   "J2": true,
+   "J3": true,
+   "J4": true,
+   "J5": true,
+   "J6": true
+  },
+  "all_done": true,
+  "order": [
+   "J6",
+   "J5",
+   "J4",
+   "J3",
+   "J2",
+   "J1"
+  ],
+  "zeroed": {
+   "J1": true,
+   "J2": true,
+   "J3": true,
+   "J4": true,
+   "J5": true,
+   "J6": true
+  },
+  "sign_checked": {
+   "J1": true,
+   "J2": true,
+   "J3": true,
+   "J4": true,
+   "J5": true,
+   "J6": true
+  },
+  "signs": {
+   "J1": -1,
+   "J2": -1,
+   "J3": 1,
+   "J4": -1,
+   "J5": -1,
+   "J6": -1
+  }
+ },
+ "drag": {
+  "active": false
+ },
+ "measurements": [],
+ "startup_report": {
+  "enabled": [
+   {
+    "name": "J6",
+    "pos_turns": -0.00037,
+    "out_deg": 0.004,
+    "current_limit_a": 10.0,
+    "speed_limit_rpm": 360.0,
+    "pos_limits_deg": [
+     -170.0,
+     170.0
+    ],
+    "voltage_v": 32.92,
+    "profile_deg_s": 20.0,
+    "profile_acc_deg_s2": 40.0,
+    "profile_dec_deg_s2": -40.0,
+    "mode": 6
+   },
+   {
+    "name": "J5",
+    "pos_turns": -0.00031,
+    "out_deg": 0.003,
+    "current_limit_a": 10.0,
+    "speed_limit_rpm": 360.0,
+    "pos_limits_deg": [
+     -140.0,
+     140.0
+    ],
+    "voltage_v": 32.86,
+    "profile_deg_s": 20.0,
+    "profile_acc_deg_s2": 40.0,
+    "profile_dec_deg_s2": -40.0,
+    "mode": 6
+   },
+   {
+    "name": "J4",
+    "pos_turns": -4.93262,
+    "out_deg": 49.326,
+    "current_limit_a": 10.0,
+    "speed_limit_rpm": 360.0,
+    "pos_limits_deg": [
+     -140.0,
+     140.0
+    ],
+    "voltage_v": 33.25,
+    "profile_deg_s": 20.0,
+    "profile_acc_deg_s2": 40.0,
+    "profile_dec_deg_s2": -40.0,
+    "mode": 6
+   },
+   {
+    "name": "J3",
+    "pos_turns": 0.2887,
+    "out_deg": 2.887,
+    "current_limit_a": 8.0,
+    "speed_limit_rpm": 360.0,
+    "pos_limits_deg": [
+     -140.0,
+     140.0
+    ],
+    "voltage_v": 32.74,
+    "profile_deg_s": 20.0,
+    "profile_acc_deg_s2": 40.0,
+    "profile_dec_deg_s2": -40.0,
+    "mode": 6
+   },
+   {
+    "name": "J2",
+    "pos_turns": -8.2106,
+    "out_deg": 82.106,
+    "current_limit_a": 4.0,
+    "speed_limit_rpm": 360.0,
+    "pos_limits_deg": [
+     -95.0,
+     95.0
+    ],
+    "voltage_v": 32.71,
+    "profile_deg_s": 20.0,
+    "profile_acc_deg_s2": 40.0,
+    "profile_dec_deg_s2": -40.0,
+    "mode": 6
+   },
+   {
+    "name": "J1",
+    "pos_turns": -9.24523,
+    "out_deg": 92.452,
+    "current_limit_a": 3.0,
+    "speed_limit_rpm": 360.0,
+    "pos_limits_deg": [
+     -140.0,
+     140.0
+    ],
+    "voltage_v": 32.77,
+    "profile_deg_s": 20.0,
+    "profile_acc_deg_s2": 40.0,
+    "profile_dec_deg_s2": -40.0,
+    "mode": 6
+   }
+  ],
+  "voltages": {
+   "J6": 32.92,
+   "J5": 32.86,
+   "J4": 33.25,
+   "J3": 32.74,
+   "J2": 32.71,
+   "J1": 32.77
+  },
+  "zero_torque": [
+   {
+    "name": "J6",
+    "mode": 1,
+    "current_a": -0.003
+   },
+   {
+    "name": "J5",
+    "mode": 1,
+    "current_a": -0.006
+   },
+   {
+    "name": "J4",
+    "mode": 1,
+    "current_a": -0.002
+   },
+   {
+    "name": "J3",
+    "mode": 1,
+    "current_a": -0.006
+   },
+   {
+    "name": "J2",
+    "mode": 1,
+    "current_a": 0.033
+   },
+   {
+    "name": "J1",
+    "mode": 1,
+    "current_a": -0.036
+   }
+  ],
+  "warnings": [],
+  "chain": {
+   "max_v": 33.25,
+   "voltages": {
+    "J6": 32.92,
+    "J5": 32.86,
+    "J4": 33.25,
+    "J3": 32.74,
+    "J2": 32.71,
+    "J1": 32.77
+   }
+  },
+  "profile_before": {
+   "J1": {
+    "0x1c": {
+     "raw_hex": "00006666",
+     "raw_iq24": 26214,
+     "rpm": 1.5,
+     "value_deg_s": 0.25
+    },
+    "0x1d": {
+     "raw_hex": "00400000",
+     "raw_iq24": 4194304,
+     "rpm": 240.0,
+     "value_deg_s": 40.0
+    },
+    "0x1e": {
+     "raw_hex": "ffc00000",
+     "raw_iq24": -4194304,
+     "rpm": -240.0,
+     "value_deg_s": -40.0
+    }
+   },
+   "J2": {
+    "0x1c": {
+     "raw_hex": "0000f007",
+     "raw_iq24": 61447,
+     "rpm": 3.516,
+     "value_deg_s": 0.586
+    },
+    "0x1d": {
+     "raw_hex": "00400000",
+     "raw_iq24": 4194304,
+     "rpm": 240.0,
+     "value_deg_s": 40.0
+    },
+    "0x1e": {
+     "raw_hex": "ffc00000",
+     "raw_iq24": -4194304,
+     "rpm": -240.0,
+     "value_deg_s": -40.0
+    }
+   },
+   "J3": {
+    "0x1c": {
+     "raw_hex": "0001182b",
+     "raw_iq24": 71723,
+     "rpm": 4.104,
+     "value_deg_s": 0.684
+    },
+    "0x1d": {
+     "raw_hex": "00400000",
+     "raw_iq24": 4194304,
+     "rpm": 240.0,
+     "value_deg_s": 40.0
+    },
+    "0x1e": {
+     "raw_hex": "ffc00000",
+     "raw_iq24": -4194304,
+     "rpm": -240.0,
+     "value_deg_s": -40.0
+    }
+   },
+   "J4": {
+    "0x1c": {
+     "raw_hex": "00006666",
+     "raw_iq24": 26214,
+     "rpm": 1.5,
+     "value_deg_s": 0.25
+    },
+    "0x1d": {
+     "raw_hex": "00400000",
+     "raw_iq24": 4194304,
+     "rpm": 240.0,
+     "value_deg_s": 40.0
+    },
+    "0x1e": {
+     "raw_hex": "ffc00000",
+     "raw_iq24": -4194304,
+     "rpm": -240.0,
+     "value_deg_s": -40.0
+    }
+   },
+   "J5": {
+    "0x1c": {
+     "raw_hex": "00006666",
+     "raw_iq24": 26214,
+     "rpm": 1.5,
+     "value_deg_s": 0.25
+    },
+    "0x1d": {
+     "raw_hex": "00400000",
+     "raw_iq24": 4194304,
+     "rpm": 240.0,
+     "value_deg_s": 40.0
+    },
+    "0x1e": {
+     "raw_hex": "ffc00000",
+     "raw_iq24": -4194304,
+     "rpm": -240.0,
+     "value_deg_s": -40.0
+    }
+   },
+   "J6": {
+    "0x1c": {
+     "raw_hex": "00006666",
+     "raw_iq24": 26214,
+     "rpm": 1.5,
+     "value_deg_s": 0.25
+    },
+    "0x1d": {
+     "raw_hex": "00400000",
+     "raw_iq24": 4194304,
+     "rpm": 240.0,
+     "value_deg_s": 40.0
+    },
+    "0x1e": {
+     "raw_hex": "ffc00000",
+     "raw_iq24": -4194304,
+     "rpm": -240.0,
+     "value_deg_s": -40.0
+    }
+   }
+  },
+  "ok": true,
+  "elapsed_s": 10.89,
+  "msg": "零扭矩使能/读核/成链检查通过；已切 S 曲线保持"
+ },
+ "end_effector": "flange",
+ "payload_kg": 0.0,
+ "capacities": {
+  "J1": null,
+  "J2": 7.64,
+  "J3": 6.5,
+  "J4": 2.3,
+  "J5": 2.3,
+  "J6": null
+ },
+ "hold_failure": null,
+ "ecb_lock": {
+  "held": true,
+  "holder": {
+   "pid": 52621,
+   "host": "tianchengdeMac-mini.local",
+   "started": "2026-11-26T22:55:52",
+   "ip": "192.168.1.30:2000",
+   "script": "executor.py"
+  },
+  "path": "/Users/frank/robot-arm/arm-control/.ecb.lock"
+ },
+ "takeover": {
+  "took_over": false,
+  "enabled_count": 0,
+  "blocked": "latch",
+  "msg": "已经失能过（同一次上电不再使能/接管）：请拉空开断电后重上电"
+ },
+ "disabled_latch": {
+  "disabled_latch": true,
+  "at": "2026-11-26T23:15:42",
+  "reason": "J6 失能",
+  "msg": "已经失能过：这一次上电里不再使能任何关节，请拉空开断电后重上电"
+ },
+ "hold_guard": {
+  "active": false,
+  "since_s": null,
+  "resent": []
+ },
+ "read_tick_hz": 18.4,
+ "hold": {
+  "ratio": 0.0,
+  "since_s": null,
+  "warn": "",
+  "threshold": 0.7
+ },
+ "idle": {
+  "enabled": false,
+  "remaining_s": 0.0,
+  "limit_s": 600.0,
+  "park_s": 0.0,
+  "blocked": "",
+  "triggered": false
+ },
+ "flow": {
+  "phase": "aborted",
+  "label": "分步下降 z=165.0",
+  "park_phase": "dropped_onto_shelf"
+ },
+ "park": {
+  "_comment": "18.1/18.3 搁架与停机。park_side=-1：臂沿 −y（人的右手边），+1：沿 +y。尺寸单位 mm、角度 deg。PC 已用 build123d 建模，这里只是网页占位外形和停机点。",
+  "park_side": 1,
+  "shelf": {
+   "name": "park_rest v3 (P08, Mac local)",
+   "base_x": 100.0,
+   "base_y": 122.0,
+   "top_x": 80.0,
+   "top_y": 44.0,
+   "height": 127.0,
+   "taper_top_z": 100.0,
+   "groove_tip_z": 109.0,
+   "groove_width": 36.0,
+   "groove_depth": 18.0,
+   "center": [
+    -37.3,
+    290.0
+   ],
+   "rotate_deg": 90.0,
+   "eva_mm": 2.0,
+   "tube_axis_z": 136.6,
+   "foot_holes": [
+    [
+     -35.0,
+     -56.0
+    ],
+    [
+     35.0,
+     -56.0
+    ],
+    [
+     -35.0,
+     56.0
+    ],
+    [
+     35.0,
+     56.0
+    ]
+   ],
+   "note": "P08 2026-11-10：底座本体 100（沿铝管=B系y）×96（横向），4 个 16×16 脚耳在 ±x 侧面；含脚耳横向实际 122（孔心 ±56、Ø9×3 沉孔要包住孔口，外缘到 60.5；文档的 118 装不下 Ø9 沉孔）。V 槽/顶部/总高不变（槽尖 109、口宽 36、沿管 80、顶 80×44、总高 127）。volume 131.1 cm³（Mac 本地模型）。"
+  },
+  "poses": {
+   "tuck": [
+    92.1786,
+    30.0,
+    30.0,
+    90.0,
+    0.0,
+    0.0
+   ],
+   "pre": [
+    92.1786,
+    76.5,
+    13.5,
+    45.4724,
+    0.0024,
+    0.0012
+   ],
+   "park": [
+    92.1786,
+    82.4759,
+    1.6699,
+    53.642,
+    0.0073,
+    0.0012
+   ]
+  },
+  "catch_ratio": 0.5,
+  "settle_s": 1.0,
+  "sample_n": 20,
+  "disable_order": [
+   "J6",
+   "J5",
+   "J4",
+   "J3",
+   "J2",
+   "J1"
+  ],
+  "disable_gap_s": 0.5,
+  "disable_check_deg": 1.0,
+  "restart_check_deg": 2.0,
+  "pre_park_heights": {
+   "j4_axis_z": 168.0,
+   "j4_axis_y": -370.9
+  },
+  "descent_step_mm": 1.0,
+  "descent_min_j4_z": 130.5,
+  "descent_note": "18.3 第 4/5 步：从预停机点按 1 mm/步下降（q2+q3=90，J4 轴按 z 公式）；腕部 J4/J5/J6 默认用教的 park 点 (poses.park[3:6]，现在 J4≈45.5°, J5≈0°) 复现教的斜腕，也可用 descent_q4_deg/descent_j5_deg/descent_j6_deg 覆盖；J2 电流 ≤0.5·I₀ 算接住；最低 z=130.5（J2≈87.3°，安全限位 ±88°）。",
+  "park_taught": true,
+  "park_taught_at": "2026-11-26T21:27:29",
+  "park_taught_source": "web: current actual q",
+  "version": "2026-11-12.1",
+  "descent_j5_deg": null,
+  "descent_j6_deg": null,
+  "descent_q4_deg": null,
+  "contact_j4_z": 163.0,
+  "contact_j4_z_at": "2026-11-26T09:00:00",
+  "_comment_a9": "A9 2026-11-17：收拢点/预停机点的 q1 统一取教的停机位置 q1（92.181°）；park_side 由它符号推出；接住高度记进 contact_j4_z，以后差 >5 mm 就原地保持。",
+  "park_consistency": {
+   "ok": true,
+   "problems": []
+  },
+  "descent": {
+   "start_z": 168.0,
+   "min_z": 130.5,
+   "step_mm": 1.0,
+   "note": "教的点：J1 决定左右侧、J4–J6 决定腕姿；下降高度按固定公式从 z=168 到 130.5，每 1 mm 一步"
+  },
+  "step": {
+   "phase": "dropped_onto_shelf",
+   "reason": "用户按停",
+   "z": 165.0,
+   "step": 2,
+   "I0": {
+    "J2": 1.4869,
+    "J3": -1.6582
+   },
+   "I2": 1.4918,
+   "I1": null,
+   "contact_z": null,
+   "disabled": [
+    "J6",
+    "J5",
+    "J4",
+    "J3",
+    "J2",
+    "J1"
+   ],
+   "q": [
+    92.18,
+    77.37,
+    12.6,
+    53.64,
+    0.01,
+    0.0
+   ]
+  },
+  "check": {
+   "has_parked": true,
+   "ok": false,
+   "reason": "上次不是正常停机（扶持停机，或 18.3 没走完），不比对数值；请看实物后点“已确认”解除",
+   "parked_q": [
+    92.181,
+    78.521,
+    11.322,
+    53.6432,
+    0.0061,
+    -0.0018
+   ],
+   "ts": "2026-11-26 22:43:21"
+  },
+  "block": null
+ },
+ "kt": {
+  "rows": [],
+  "kt": {}
+ },
+ "sweep": {
+  "active": false,
+  "phase": "idle",
+  "joint": null,
+  "samples": 0,
+  "fit": null
+ },
+ "programs": {
+  "names": [],
+  "recorded": [],
+  "loaded": null,
+  "replay": {
+   "active": false,
+   "phase": "idle",
+   "name": "",
+   "loops": 0,
+   "loop": 0,
+   "point": 0,
+   "reason": "",
+   "started": null,
+   "finished": null
+  }
+ },
+ "collision": {
+  "enabled": true,
+  "phase": "idle",
+  "label": "",
+  "samples": 1731,
+  "flags": 38,
+  "last_summary": [
+   {
+    "time": "2026-11-26T23:15:30",
+    "label": "3b J2 到预停机点",
+    "joint": "J2",
+    "max_residual_a": 0.8898,
+    "threshold_a": 0.5,
+    "exceed_samples": 44,
+    "flagged": 1,
+    "samples": 76
+   },
+   {
+    "time": "2026-11-26T23:15:30",
+    "label": "3b J2 到预停机点",
+    "joint": "J3",
+    "max_residual_a": 2.924,
+    "threshold_a": 0.4,
+    "exceed_samples": 76,
+    "flagged": 1,
+    "samples": 76
+   },
+   {
+    "time": "2026-11-26T23:15:30",
+    "label": "3b J2 到预停机点",
+    "joint": "J4",
+    "max_residual_a": 0.6339,
+    "threshold_a": 0.5,
+    "exceed_samples": 49,
+    "flagged": 1,
+    "samples": 76
+   },
+   {
+    "time": "2026-11-26T23:15:30",
+    "label": "3b J2 到预停机点",
+    "joint": "J5",
+    "max_residual_a": 0.146,
+    "threshold_a": 0.5,
+    "exceed_samples": 0,
+    "flagged": 0,
+    "samples": 76
+   }
+  ],
+  "log": "/Users/frank/robot-arm/arm-control/runs/collision_20261126.csv",
+  "error": ""
+ },
+ "control": {
+  "owner": "web-6fd62085",
+  "age_s": 81930.95,
+  "stale_s": 0.0,
+  "timeout_s": 0.5
+ },
+ "config_stale": false,
+ "config_stale_msg": "",
+ "limits_used": {
+  "J1": {
+   "a": 3.0,
+   "source": "回读"
+  },
+  "J2": {
+   "a": 4.0,
+   "source": "回读"
+  },
+  "J3": {
+   "a": 8.0,
+   "source": "回读"
+  },
+  "J4": {
+   "a": 10.0,
+   "source": "回读"
+  },
+  "J5": {
+   "a": 10.0,
+   "source": "回读"
+  },
+  "J6": {
+   "a": 10.0,
+   "source": "回读"
+  }
+ }
+}

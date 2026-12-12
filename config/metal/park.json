@@ -3,7 +3,7 @@
   "park_side": -1,
   "shelf": {
     "name": "v5（U 形托，实测版位置，47.1 c）",
-    "model": "打印件/搁架_v5/park_rest_v5.py",
+    "model": "结构件/打印件/搁架_v5/park_rest_v5.py",
     "bxf": 90.0,
     "byf": 40.0,
     "height": 168.5,

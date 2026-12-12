@@ -7,7 +7,7 @@
     角度从 +X 量向 +Z（atan2(z,x)）。
 
 运行（需要 OCP）：
-    PYTHONPATH=../innfos-backup/_tools/pylibs python3 tools/probe_model.py
+    PYTHONPATH=../旧资料/innfos-backup/_tools/pylibs python3 tools/probe_model.py
 
 输出：
     models/probe_L90.step

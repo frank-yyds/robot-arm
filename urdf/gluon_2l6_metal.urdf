@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <!--
   GLUON 2L6 复刻臂·金属件版(肩部 v9.5 + J3 往后 v3.1 + 手腕支架 v1)。空法兰。
-  生成:sim/metal_arm_params.py,上臂数 53.30 / B0→F1 58.0 / 前臂数 100.00(数据源 = 运动学参数_金属臂.md)。
+  生成:sim/metal_arm_params.py,上臂数 53.10 / B0→F1 59.6 / 前臂数 100.00(数据源 = 运动学参数_金属臂.md)。
   约定同 ros2/gluon_2l6.urdf:单位 m / rad;所有 link 系零位时和 B 系平行;关节正方向 = 运动学参数 §3;
   电机转向的 sign 由执行器处理,不写在这里;限位 = 运动中实际用的安全限位(J3 ±125°:机械限位 ±137°);
   velocity 60°/s;effort 是占位值。几何 = 每件铝板的包围盒 / 电机圆柱,visual 和 collision 相同,偏保守。
@@ -9,18 +9,18 @@
   旧版 gluon_2l6.urdf 之后 Mac 那边加的探针碰撞体等,要在这一版上重新加。
 -->
 <robot name="gluon_2l6">
-  <!-- 导入：tools/metal_urdf_import.py，原文件 sha256 f5d44b6fdbd5adbac6c6f49bd6f668cfe02be8c8eeadc97c63dd057ac7ebaa6a。只把 base_link→base、joint1..6→J1..J6、joint6-flange→flange、flange→flange_link，几何不变。 -->
+  <!-- 导入：tools/metal_urdf_import.py，原文件 sha256 855b07ab23ec3f788c1071e6ad59c727ba95f28fd0e9f075bd9b08cee497fc63。只把 base_link→base、joint1..6→J1..J6、joint6-flange→flange、flange→flange_link，几何不变。 -->
   <material name="grey"><color rgba="0.75 0.75 0.78 1"/></material>
 
   <link name="base">
-    <inertial><origin xyz="-0.00004 -0.00004 0.04303"/><mass value="2.2251"/><inertia ixx="3.748e-03" ixy="-2.438e-08" ixz="-3.240e-06" iyy="3.902e-03" iyz="-3.240e-06" izz="4.723e-03"/></inertial>
+    <inertial><origin xyz="-0.00004 -0.00004 0.04395"/><mass value="2.2251"/><inertia ixx="3.794e-03" ixy="-2.438e-08" ixz="-3.317e-06" iyy="3.948e-03" iyz="-3.317e-06" izz="4.723e-03"/></inertial>
     <!-- 底座 B0+立柱+F1+盖环 -->
-    <visual><origin xyz="0.00000 0.00000 0.04205"/><geometry><box size="0.1300 0.1260 0.0841"/></geometry><material name="grey"/></visual>
-    <collision><origin xyz="0.00000 0.00000 0.04205"/><geometry><box size="0.1300 0.1260 0.0841"/></geometry></collision>
+    <visual><origin xyz="0.00000 0.00000 0.04285"/><geometry><box size="0.1300 0.1260 0.0857"/></geometry><material name="grey"/></visual>
+    <collision><origin xyz="0.00000 0.00000 0.04285"/><geometry><box size="0.1300 0.1260 0.0857"/></geometry></collision>
   </link>
   <joint name="J1" type="revolute">
     <parent link="base"/><child link="link1"/>
-    <origin xyz="0.00000 0.00000 0.14000"/><axis xyz="0 0 1"/>
+    <origin xyz="0.00000 0.00000 0.14160"/><axis xyz="0 0 1"/>
     <limit lower="-2.3213" upper="2.3213" velocity="1.0472" effort="20"/>
   </joint>
 
@@ -58,7 +58,7 @@
   </joint>
 
   <link name="link2">
-    <inertial><origin xyz="0.00000 -0.00171 0.08482"/><mass value="0.8804"/><inertia ixx="5.433e-03" ixy="6.184e-08" ixz="-2.085e-07" iyy="4.253e-03" iyz="-3.374e-04" izz="1.550e-03"/></inertial>
+    <inertial><origin xyz="0.00000 -0.00171 0.08475"/><mass value="0.8803"/><inertia ixx="5.424e-03" ixy="6.184e-08" ixz="-2.082e-07" iyy="4.243e-03" iyz="-3.371e-04" izz="1.550e-03"/></inertial>
     <!-- A板 -->
     <visual><origin xyz="0.00000 -0.04950 0.01925"/><geometry><box size="0.0700 0.0080 0.1055"/></geometry><material name="grey"/></visual>
     <collision><origin xyz="0.00000 -0.04950 0.01925"/><geometry><box size="0.0700 0.0080 0.1055"/></geometry></collision>
@@ -75,26 +75,26 @@
     <visual><origin xyz="0.00000 0.00000 0.08800"/><geometry><cylinder radius="0.0290" length="0.0080"/></geometry><material name="grey"/></visual>
     <collision><origin xyz="0.00000 0.00000 0.08800"/><geometry><cylinder radius="0.0290" length="0.0080"/></geometry></collision>
     <!-- F3 -->
-    <visual><origin xyz="0.00000 -0.03225 0.19105"/><geometry><box size="0.0400 0.0125 0.0715"/></geometry><material name="grey"/></visual>
-    <collision><origin xyz="0.00000 -0.03225 0.19105"/><geometry><box size="0.0400 0.0125 0.0715"/></geometry></collision>
+    <visual><origin xyz="0.00000 -0.03225 0.19085"/><geometry><box size="0.0400 0.0125 0.0715"/></geometry><material name="grey"/></visual>
+    <collision><origin xyz="0.00000 -0.03225 0.19085"/><geometry><box size="0.0400 0.0125 0.0715"/></geometry></collision>
     <!-- R3 -->
-    <visual><origin xyz="0.00000 0.06050 0.18205"/><geometry><box size="0.0400 0.0080 0.0735"/></geometry><material name="grey"/></visual>
-    <collision><origin xyz="0.00000 0.06050 0.18205"/><geometry><box size="0.0400 0.0080 0.0735"/></geometry></collision>
+    <visual><origin xyz="0.00000 0.06050 0.18185"/><geometry><box size="0.0400 0.0080 0.0735"/></geometry><material name="grey"/></visual>
+    <collision><origin xyz="0.00000 0.06050 0.18185"/><geometry><box size="0.0400 0.0080 0.0735"/></geometry></collision>
     <!-- D3 -->
-    <visual><origin xyz="0.00000 0.00750 0.15030"/><geometry><box size="0.0400 0.0980 0.0100"/></geometry><material name="grey"/></visual>
-    <collision><origin xyz="0.00000 0.00750 0.15030"/><geometry><box size="0.0400 0.0980 0.0100"/></geometry></collision>
+    <visual><origin xyz="0.00000 0.00750 0.15010"/><geometry><box size="0.0400 0.0980 0.0100"/></geometry><material name="grey"/></visual>
+    <collision><origin xyz="0.00000 0.00750 0.15010"/><geometry><box size="0.0400 0.0980 0.0100"/></geometry></collision>
     <!-- 上臂管 -->
-    <visual><origin xyz="0.00000 0.00000 0.11865"/><geometry><cylinder radius="0.0175" length="0.0533"/></geometry><material name="grey"/></visual>
-    <collision><origin xyz="0.00000 0.00000 0.11865"/><geometry><cylinder radius="0.0175" length="0.0533"/></geometry></collision>
+    <visual><origin xyz="0.00000 0.00000 0.11855"/><geometry><cylinder radius="0.0175" length="0.0531"/></geometry><material name="grey"/></visual>
+    <collision><origin xyz="0.00000 0.00000 0.11855"/><geometry><cylinder radius="0.0175" length="0.0531"/></geometry></collision>
   </link>
   <joint name="J3" type="revolute">
     <parent link="link2"/><child link="link3"/>
-    <origin xyz="0.00000 0.00000 0.20680"/><axis xyz="0 1 0"/>
+    <origin xyz="0.00000 0.00000 0.20660"/><axis xyz="0 1 0"/>
     <limit lower="-2.1817" upper="2.1817" velocity="1.0472" effort="10"/>
   </joint>
 
   <link name="link3">
-    <inertial><origin xyz="0.00000 0.00495 0.07544"/><mass value="0.8442"/><inertia ixx="5.533e-03" ixy="2.351e-22" ixz="-1.034e-22" iyy="5.246e-03" iyz="3.505e-04" izz="6.122e-04"/></inertial>
+    <inertial><origin xyz="0.00000 0.00495 0.07544"/><mass value="0.8442"/><inertia ixx="5.533e-03" ixy="2.351e-22" ixz="-6.328e-22" iyy="5.246e-03" iyz="3.505e-04" izz="6.122e-04"/></inertial>
     <!-- A3 -->
     <visual><origin xyz="0.00000 -0.02750 -0.00025"/><geometry><box size="0.0580 0.0080 0.0575"/></geometry><material name="grey"/></visual>
     <collision><origin xyz="0.00000 -0.02750 -0.00025"/><geometry><box size="0.0580 0.0080 0.0575"/></geometry></collision>
@@ -135,8 +135,8 @@
   <link name="link4">
     <inertial><origin xyz="0.00002 0.07335 -0.00400"/><mass value="0.2931"/><inertia ixx="2.342e-04" ixy="3.261e-08" ixz="-1.773e-07" iyy="1.830e-04" iyz="1.992e-05" izz="1.780e-04"/></inertial>
     <!-- S4 -->
-    <visual><origin xyz="0.00000 0.03250 0.00198" rpy="1.5707963 0 0"/><geometry><cylinder radius="0.0161" length="0.0100"/></geometry><material name="grey"/></visual>
-    <collision><origin xyz="0.00000 0.03250 0.00198" rpy="1.5707963 0 0"/><geometry><cylinder radius="0.0161" length="0.0100"/></geometry></collision>
+    <visual><origin xyz="0.00000 0.03250 0.00197" rpy="1.5707963 0 0"/><geometry><cylinder radius="0.0161" length="0.0100"/></geometry><material name="grey"/></visual>
+    <collision><origin xyz="0.00000 0.03250 0.00197" rpy="1.5707963 0 0"/><geometry><cylinder radius="0.0161" length="0.0100"/></geometry></collision>
     <!-- V5 -->
     <visual><origin xyz="0.00000 0.04350 0.00225"/><geometry><box size="0.0380 0.0120 0.0425"/></geometry><material name="grey"/></visual>
     <collision><origin xyz="0.00000 0.04350 0.00225"/><geometry><box size="0.0380 0.0120 0.0425"/></geometry></collision>
