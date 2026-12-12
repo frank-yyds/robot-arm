@@ -331,6 +331,10 @@ class TraceSampler:
                         vel = None
                         if v and len(v) >= 4:
                             rpm = struct.unpack(">i", v)[0] / IQ24 * VELOCITY_FULL_RPM
+                            # 52.5 第 6 条：sign 是空的（没标定方向）不算速度、报原文，不当 +1
+                            if cfg.sign is None:
+                                raise RuntimeError(
+                                    f"{n} 还没标定方向（sign 是空的）：先做 47.3 第 3 条 a")
                             vel = cfg.sign * rpm * DEG_PER_MOTOR_TURN / 60.0
                         e = got.get((mid, R_ERROR))
                         err = None
@@ -366,6 +370,10 @@ class TraceSampler:
                         vel = None
                         if v and len(v) >= 4:
                             rpm = struct.unpack(">i", v)[0] / IQ24 * VELOCITY_FULL_RPM
+                            # 52.5 第 6 条：sign 是空的（没标定方向）不算速度、报原文，不当 +1
+                            if cfg.sign is None:
+                                raise RuntimeError(
+                                    f"{n} 还没标定方向（sign 是空的）：先做 47.3 第 3 条 a")
                             vel = cfg.sign * rpm * DEG_PER_MOTOR_TURN / 60.0
                         e = got.get((mid, R_ERROR))
                         err = None

@@ -35,7 +35,7 @@ URDF / FK / IK / 围栏             arm/kinematics.py, arm/fence.py
 | 名字 | 配置目录 | URDF |
 |---|---|---|
 | `old` | `config/`（和以前一样，内容没动） | `urdf/gluon_2l6_4l3.urdf` |
-| `metal` | `config/metal/`（名义版，**只能 mock**） | `urdf/gluon_2l6_metal.urdf` |
+| `metal` | `config/metal/`（实测版，2026-12-09；**47.3 标定完以前只开放校准工具**） | `urdf/gluon_2l6_metal.urdf` |
 
 选法：命令行 `--arm old|metal`，或者环境变量 `ARM_CONFIG=old|metal`（进程一启动就生效，
 run 脚本和自检也一样）。选了哪个写进日志和 `/api/config` 的 `machine`。
@@ -44,13 +44,15 @@ run 脚本和自检也一样）。选了哪个写进日志和 `/api/config` 的 
 cd arm-control
 python3 -m arm.executor --arm old --port 8770                 # 旧臂，真机
 python3 -m arm.executor --arm old --mock --port 8770          # 旧臂，无硬件模拟
-python3 -m arm.executor --arm metal --mock --port 8770        # 金属臂（只允许 mock）
+python3 -m arm.executor --arm metal --mock --port 8770        # 金属臂，mock
+python3 -m arm.executor --arm metal --port 8770               # 金属臂，真机（标定完以前只开放 47.3 校准）
 ARM_CONFIG=metal python3 tools/metal_selfcheck.py             # 41.3 自检
 tools/reg16_4a_run.sh --arm old                               # 16.4a 全套（必须给 --arm）
 ```
 
 不选（或 `ARM_CONFIG` 写了不认识的名字）→ 执行器打印原因、退出码 2，不启动。
-`metal` 不带 `--mock` → 也拒绝启动（41.1：金属臂只进 mock，上真臂等 PC 实测版）。
+`metal` 不带 `--mock` → 真机（52 节 P39 起可以连；没标定完时门槛挡住：不进保持、拒绝一切运动，只开放 47.3 校准工具）。
+`executor.json` 两套都读 `config/executor.json`（52.5 第 1 条；`config/metal/executor.json` 只是一份留痕，不读）。
 
 - 执行器只读 `config/executor.json` 里的 ECB IP、端口、绑定地址、目录；搬到 Linux 小主机只改这个文件。
 - 网页只是执行器的一个客户端；关掉网页执行器仍在跑。网页不直接发 CAN/UDP。

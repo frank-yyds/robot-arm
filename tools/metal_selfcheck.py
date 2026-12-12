@@ -87,12 +87,10 @@ def main() -> int:
     motion.limits = (np.asarray(lo, float), np.asarray(hi, float))
     motion.mass_model = gravity.model_of("metal")
     motion.j2_bracket = jc["J2"].j2_bracket
-    # 和 mock 一样按“回读 3.0 A”（MockJointBus 的固定回读）：J2 容量 3×1.91 = 5.73 N·m，
-    # 这是最保守的一档；真机回到 6 A 时容量 11.46。
-    # 47.1 第 3 条：设 METAL_SELFCHECK_LIMIT_A=6 按真机口径跑一遍，看第 4 项规划能不能全过。
-    import os as _os
-    _lim = float(_os.environ.get("METAL_SELFCHECK_LIMIT_A", "3"))
-    motion.limit_a = {n: _lim for n in robot.joint_names}
+    # 52.5 第 2 条：mock 的限流回读改成按配置（J1 3 A、J2 6 A、J3 8 A、J4–J6 出厂值）
+    # 以后，这里也直接按 mock 的回读给（J2 容量 6×1.91 = 11.46 N·m；旧臂仍是 3.0 A）。
+    # METAL_SELFCHECK_LIMIT_A 开关去掉了（就是原来“3 A 回读”那一档，现在不成立）。
+    motion.limit_a = {n: v for n, v in bus.current_limit_readback.items() if v is not None}
     print(f"配置 {cfgmod.machine()}：{cfgmod.URDF.name}；安全限位 "
           + " ".join(f"{n}{a:.0f}/{b:.0f}" for n, a, b in zip(robot.joint_names, lo, hi)))
     print()

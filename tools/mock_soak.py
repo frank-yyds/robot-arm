@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """今晚第 9 项：mock 长跑（随机目标 + 随机按停 + 故障注入）。
@@ -27,7 +28,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+
 from arm import config as cfgmod
+def _reset_still_for_check(bus, allow_restart: bool = True):
+    """52.3 第 3 条：自检里“模拟断电后六颗都失能了”，再走启动序列。
+
+    enable_all 现在要求六颗读回都是失能（有在保持的会拒绝，安全修正）；自检在
+    memory 里造的 mock 是“直接使能着”的，所以先在 mock 上失能，再调 enable_all。
+    """
+    try:
+        bus.enabled = False
+        bus.off = set(getattr(bus, "order", []) or [])
+        bus.startup_done = False
+    except Exception:  # noqa: BLE001
+        pass
+    return allow_restart
 from arm.executor import Executor
 from arm.motion import MotionError
 from arm.sca import R_ERROR, R_MODE, R_POSITION, R_POWER
@@ -79,7 +94,8 @@ class Soak:
         self._timers: list[threading.Timer] = []
         self.e = Executor()
         self.e.connect("mock")
-        self.e.bus.enable_all(True, allow_restart=True)
+        # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+        self.e.bus.enable_all(True, allow_restart=_reset_still_for_check(self.e.bus))
         self.e.speed_scale = 0.5
         self.e._sync_motion_params()
         self.m = self.e.motion
@@ -174,7 +190,8 @@ class Soak:
                 pass
         if not getattr(e.bus, "startup_done", False):
             try:
-                e.bus.enable_all(True, allow_restart=True)
+                # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+                e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
             except Exception:  # noqa: BLE001
                 self.skipped += 1
                 return

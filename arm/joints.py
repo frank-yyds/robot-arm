@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import config as cfgmod
-from .sca import (DEG_PER_MOTOR_TURN, GEAR, IQ8, IQ10, IQ24,
+from .sca import (DEG_PER_MOTOR_TURN, GEAR, IQ8, IQ10, IQ24, R_TEMP_INV,
                   MODE_CURRENT, MODE_POSITION, MODE_PROFILE_POSITION,
                   R_CURRENT, R_CURRENT_LIMIT, R_CURRENT_MAX, R_ERROR,
                   R_MODE, R_POSITION, R_POS_LIMIT_H, R_POS_LIMIT_L, R_POWER,
@@ -71,6 +71,8 @@ class JointConfig:
     motion_accel_time_s: float
     required_current_limit_a: float | None
     current_check_max_a: float | None
+    # 出厂限流（金属臂配置里 J3 = 8 A 写了这一项；J4–J6 没写）。mock 的限流回读用它（52.5 第 2 条）
+    factory_current_limit_a: float | None = None
     j2_bracket: str = "PLA"
     zero_date: str = ""
     sign_checked: bool = False
@@ -179,6 +181,7 @@ def load_joint_configs(path=None) -> dict[str, JointConfig]:
             motion_accel_time_s=float(j["motion_accel_time_s"]),
             required_current_limit_a=j.get("required_current_limit_a"),
             current_check_max_a=j.get("current_check_max_a"),
+            factory_current_limit_a=j.get("factory_current_limit_a"),
             j2_bracket=str(j.get("j2_bracket", "PLA")),
             zero_date=j.get("zero_date", ""),
             sign_checked=bool(j.get("sign_checked", False)),
@@ -202,13 +205,17 @@ class JointBus:
 
     def __init__(self, ip: str = "192.168.1.30", port: int = 2000,
                  joint_configs: dict[str, JointConfig] | None = None,
-                 debug: bool = False):
+                 debug: bool = False, allow_force: bool = False):
         self.cfg = joint_configs or load_joint_configs()
         self.order = list(self.cfg)
         raw_cfg = cfgmod.load_joints()
         self.expected_count = int(raw_cfg.get("expected_count", len(self.order)))
         self.gripper_installed = bool(raw_cfg.get("gripper_installed", False))
-        self.link = EcbTransport(ip, port, debug=debug)
+        # 52.5 第 7 条：安全路径上的异常要在留痕以后抛出（见 _safe），不能在这里被静默吞掉
+        self.link = EcbTransport(ip, port, debug=debug, allow_force=bool(allow_force))
+        self.trace = None
+        self.safety_note = None
+        self.safety_hook = None
         self.motors = {n: ScaMotor(self.link, self.cfg[n].id) for n in self.order}
         self.discovered: dict[int, int] = {}
         self.connected = False
@@ -296,6 +303,19 @@ class JointBus:
         self.startup_report = report
         return report
 
+    def still_enabled(self) -> list[str]:
+        """52.3 第 3 条：读回还使能着的关节（读不到的按“还在保持”算，宁收不放）。"""
+        out: list[str] = []
+        for n in self.order:
+            m = self.motors.get(n)
+            try:
+                pw = m.power(timeout=0.08, retries=1) if m is not None else None
+            except Exception:  # noqa: BLE001
+                pw = None
+            if pw != 0:
+                out.append(n)
+        return out
+
     def enable_all(self, confirmed_supported: bool = False,
                    power_cycle_confirmed: bool = False,
                    allow_restart: bool = False) -> dict:
@@ -324,12 +344,29 @@ class JointBus:
                 "六颗已经在使能保持里（startup_done=True），不要重跑启动序列："
                 "启动序列会把电机里存着的旧目标当阶跃，可能报 0x0200。"
                 "要重新启动，请先正常停机、拉空开断电、再上电")
+        # 52.3 第 3 条：六颗读回都是失能，才能跑启动序列。有任何一颗还使能着就拒绝
+        # ——原来 enable_all 从 J6 到 J1 逐颗先切电流 0 A，轮到还在保持的关节就是
+        # 零扭矩，臂会掉（停机第 7 步中途中止以后最常见的状态：J6–J4 已失能、
+        # J3–J1 还在保持）。旧臂也改（安全修正）。
+        still_on = self.still_enabled()
+        if still_on:
+            raise StartupRefused(
+                "还有 " + "、".join(still_on) + " 在保持：请用户扶住臂，点“全部失能”"
+                "（或者断电），再启动")
+        # 52.3 第 3 条：park_stop 标记不拦“六颗都失能以后重新启动”——那就是完整启动
+        # 序列（逐颗零扭矩、核对、回读）；上面那条已经保证了没有一颗还在保持里。
+        # 真锁存（报警 / 自检不合格）照旧由下面的 disabled_latch 拦（要断电重上电）。
         if not self.connected:
             r = self.preflight()
             if not r["ok"]:
                 raise StartupRefused("预检未通过：" + "；".join(r.get("mismatch", [])))
 
         t_start = time.monotonic()
+        # 52.3 第 3 条：走到这里还没拒绝 = 启动成功，park_stop 标记这时候才清掉
+        self.park_stop_latch = False
+        self.park_stop_at = None
+        self.park_stop_reason = ""
+        self._persist_latch()
         report = {"enabled": [], "voltages": {}, "zero_torque": [],
                   "warnings": [], "chain": {}}
         positions: dict[str, float] = {}
@@ -721,7 +758,12 @@ class JointBus:
             ok &= self.motors[name].disable()
             self._enabled_cache[name] = False
         self.startup_done = False
-        self.latch_disabled(reason or "全部失能")
+        # 52.3 第 3 条：全部失能也是“正常停机”的一种（用户扶住、主动失能）：不置
+        # 27.2 第 3 条的真锁存，只把 park_stop 标记写上，之后走完整启动序列即可。
+        self.park_stop_latch = True
+        self.park_stop_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        self.park_stop_reason = f"全部失能（{reason or '用户'}）"
+        self._persist_latch()
         return ok
 
     def latch_disabled(self, reason: str = ""):
@@ -809,9 +851,11 @@ class JointBus:
             missing = [mid for mid, _ in ids if (mid, R_POSITION) not in pos]
             if missing:
                 self.pos_miss_count = getattr(self, "pos_miss_count", 0) + len(missing)
-                for mid in missing:
-                    d2 = self.link.read(mid, R_POSITION, 4, timeout=max(0.09, to),
-                                        retries=3)
+                # 52.5 第 4 条：补读**并发**一轮（一次发全部丢的、一起收），不再在总线锁里
+                # 逐颗串行等超时（每颗约 0.27 s）。
+                got2 = self.link.read_many([(mid, R_POSITION, 4) for mid in missing],
+                                           timeout=max(0.12, to), retries=2)
+                for mid, d2 in got2.items():
                     if d2 is not None and len(d2) >= 4:
                         pos[(mid, R_POSITION)] = d2[:4]
                         self.pos_repair_count = getattr(self, "pos_repair_count", 0) + 1
@@ -942,6 +986,51 @@ class JointBus:
                 self._last_state[name] = st
         return out
 
+    # ---------------- 52.5 第 7 条：安全路径不许吞异常 ----------------
+    def _safe(self, what: str, fn, *a, **kw):
+        """写电机、切模式、使能失能这类调用外面不再 `except Exception: pass`。
+
+        出错就记一条事件（带异常原文）；在停机/校准/启动序列里（``safety_strict``）
+        就中止这一步、抛出去，让上层按那一步的规定保持或失能。
+        """
+        try:
+            return fn(*a, **kw)
+        except Exception as exc:  # noqa: BLE001
+            note = f"{what} 失败：{exc}"
+            self.safety_note = note
+            try:
+                if self.safety_hook is not None:
+                    self.safety_hook(note)
+            except Exception:  # noqa: BLE001
+                pass
+            if getattr(self, "safety_strict", False):
+                raise
+            return None
+
+    def read_inverter_temps(self) -> dict[str, float | None]:
+        """52.4 第 7 条：六颗的逆变器温度（0x60，1/256 ℃），HTTP 模式也能读到。
+
+        G1 原来只在脚本直连执行器对象时读，走 HTTP 时逆变器温度一律 None，
+        60 ℃ 判据就形同虚设。执行器每拍读一次、放进 /api/state 的 ``inverter_temp``。
+        """
+        out: dict[str, float | None] = {}
+        if getattr(self, "is_mock", False):
+            return out
+        try:
+            got = self.link.read_many([(self.motors[n].mid, R_TEMP_INV, 2)
+                                       for n in self.order],
+                                      timeout=0.05, retries=1)
+        except Exception:  # noqa: BLE001
+            return out
+        for n in self.order:
+            d = got.get((self.motors[n].mid, R_TEMP_INV))
+            try:
+                out[n] = (None if not d else
+                          round(int.from_bytes(d, "big", signed=True) / 256.0, 1))
+            except Exception:  # noqa: BLE001
+                out[n] = None
+        return out
+
     def read_cvp_all(self, timeout: float = 0.05, retries: int = 2,
                      names=None) -> dict[str, dict]:
         """26.2：六颗一轮用 0x94 同时取位置/速度/电流（输出端角度）。
@@ -966,6 +1055,12 @@ class JointBus:
                 vel_raw = struct.unpack(">h", d[3:5])[0]
                 cur_raw = struct.unpack(">h", d[5:7])[0]
                 c = self.cfg[name]
+                # 52.5 第 6 条：sign 是空的（还没标定方向）就报原文，不要当成 +1
+                if c.sign is None:
+                    # 52.5 第 6 条：报“还没标定方向”并拒绝，不抛 TypeError、不当 +1
+                    out[name] = {"ok": False, "reason": "sign_null",
+                                 "error": f"{name} 还没标定方向（sign 是空的）"}
+                    continue
                 vel_rpm = vel_raw / 16384.0 * VELOCITY_FULL_RPM
                 # 30.1：0x94 电流是 IQ14 × 满量程（0x53），不是 × 限流（0x59）
                 fs = self.current_full_scale_readback.get(name)
@@ -1188,7 +1283,7 @@ class JointBus:
         允许之后重新走启动序列（停机→离开搁架→干活不用再断电）。
         出事（报警、保持失效、自检失败）走的还是 latch_disabled，照样要断电。
         """
-        ok = bool(self.motors[name].disable())
+        ok = bool(self._safe(f"失能 {name}", self.motors[name].disable))
         self._enabled_cache[name] = False
         if park_stop:
             self.park_stop_latch = True
@@ -1205,6 +1300,24 @@ class JointBus:
             return ok
         self.latch_disabled(f"{name} 失能")
         return ok
+
+    def _persist_latch(self) -> None:
+        """52.3 第 3 条：把内存里的锁存（disabled_latch / park_stop）写进文件，
+        两个都是空的时候删掉文件。启动成功时调它清 park_stop。"""
+        if getattr(self, "is_mock", False):
+            return
+        try:
+            d = {}
+            if getattr(self, "disabled_latch", False):
+                d.update({"disabled_latch": True,
+                          "disabled_latch_at": self.disabled_latch_at,
+                          "disabled_latch_reason": self.disabled_latch_reason})
+            if getattr(self, "park_stop_latch", False):
+                d.update({"park_stop": True, "park_stop_at": self.park_stop_at,
+                          "park_stop_reason": self.park_stop_reason})
+            cfgmod.save_disabled_latch(d)
+        except Exception:  # noqa: BLE001
+            pass
 
     def enable_one_hold(self, name: str, pos_turns: float) -> bool:
         """把一颗重新使能到“目标 = 该位置”的 S 曲线保持（停机流程报警时用）。"""

@@ -50,6 +50,9 @@ class LogBus(MockJointBus):
     def __init__(self):
         super().__init__()
         self.log = []
+        # 这个自检只测规划/执行时序，用的是没标定过的配置（sign 是空）；52.5 第 6 条在
+        # 执行器那一侧照样拒绝，这里只让 mock 的读数能出来
+        self.cvp_sign_null_ok = True
 
     def read_all(self, full=False):
         d = super().read_all(full)
@@ -103,6 +106,9 @@ def run_thread(fn):
 # 1. 一段、模式 6、单目标
 # --------------------------------------------------------------------------- #
 bus = LogBus()
+# 52.5 第 4 条：读位置丢失 0.5 s 就中止（P39 从 1.5 s 改回）。LogBus 在内存里造，
+# 回读节拍一般 50 ms 一次，抓得住的；真机 / mock 里 J1 这类读出明显更慢的，
+# 这里先把那颗的“读数更新时间”记到命令开始那一刻（相当于“刚读到过”）。
 m = mk_motion(bus)
 segs = m._plan_move([0] * 6, [-90, 30, 30, 90, 0, 0], "21.6 收拢")
 check("21.4.1 普通动作只规划 1 段", len(segs) == 1, f"{len(segs)} 段，T={segs[0]['T']} s")

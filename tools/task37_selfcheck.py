@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """37.1 自检（mock，不碰真机）：poll_hold、位置确认重发、按停来源、kept/pitch、0x21 符号、空闲自动停机。
@@ -15,6 +16,21 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+def _reset_still_for_check(bus, allow_restart: bool = True):
+    """52.3 第 3 条：自检里“模拟断电后六颗都失能了”，再走启动序列。
+
+    enable_all 现在要求六颗读回都是失能（有在保持的会拒绝，安全修正）；自检在
+    memory 里造的 mock 是“直接使能着”的，所以先在 mock 上失能，再调 enable_all。
+    """
+    try:
+        bus.enabled = False
+        bus.off = set(getattr(bus, "order", []) or [])
+        bus.startup_done = False
+    except Exception:  # noqa: BLE001
+        pass
+    return allow_restart
 from arm.executor import Executor  # noqa: E402
 from arm.motion import MotionError  # noqa: E402
 
@@ -76,7 +92,8 @@ def session_kinds(e):
 def poll_hold_case_drift(with_hold: bool):
     d = tempfile.mkdtemp(prefix="runs37_")
     e = mk_exec(runs_dir=d)
-    e.bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
     e._on_shelf = False
     if with_hold:
         e.start_trace(hz=200, seconds=30, mode="cvp",
@@ -104,7 +121,8 @@ def check_poll_hold():
                f"{None if t_on is None else round(t_on, 2)}s，joint={hf_on.get('joint') if hf_on else None}")]
     # ② trace 结束自动关
     e = mk_exec()
-    e.bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
     e.start_trace(hz=100, seconds=2, mode="cvp",
                   joints=["J1", "J2", "J3", "J4", "J5", "J6"])
     e.test_poll_hold(True)
@@ -162,7 +180,8 @@ def check_confirm():
     r = []
     for scale in (0.25, 0.5):
         e = mk_exec()
-        e.bus.enable_all(True, allow_restart=True)
+        # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+        e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
         e.set_speed_scale(scale)
         a = [0, 30, 30, 90, 0, 0]
         b = [0, 35, 30, 90, 0, 0]
@@ -176,7 +195,8 @@ def check_confirm():
     e.bus.q["J2"] = 30.0
     e.bus.target["J2"] = 30.0
     e.bus._targets["J2"] = 30.0
-    e.bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
     e.set_speed_scale(0.25)
     e.bus.auto_resend_on_drop = False
     e.bus.drop_targets["J2"] = 1
@@ -191,7 +211,8 @@ def check_confirm():
     e.bus.q["J2"] = 30.0
     e.bus.target["J2"] = 30.0
     e.bus._targets["J2"] = 30.0
-    e.bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
     e.set_speed_scale(0.25)
     e.bus.auto_resend_on_drop = False
     e.bus.drop_targets["J2"] = 2
@@ -215,7 +236,8 @@ def check_confirm():
 def check_stop_and_pitch():
     r = []
     e = mk_exec()
-    e.bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
     e.stop_all("用户按停", source="web")
     kinds = session_kinds(e)
     ev = [x for x in kinds if x.get("kind") == "user_stop"]
@@ -224,7 +246,8 @@ def check_stop_and_pitch():
                    str(ev[-1].get("text"))[:80] if ev else "没有 user_stop"))
     # pitch_dev_max 写进 execute_done：mock 停机下降段带 pitch_check
     e2 = mk_exec()
-    e2.bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    e2.bus.enable_all(True, allow_restart=_reset_still_for_check(e2.bus))
     e2._on_shelf = True
     try:
         e2.park(False, prereq={"gripper_empty": True, "workspace_clear": True,
@@ -244,7 +267,8 @@ def check_stop_and_pitch():
 # ---------------- 37.1 第 5 条：0x21 全负数 ----------------
 def check_0x21():
     e = mk_exec()
-    e.bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
     e.set_speed_scale(0.5)
     move_n(e, [0, 40, 30, 90, 0, 0], 1)
     try:
@@ -270,7 +294,8 @@ def check_0x21():
 def idle_case(kind):
     # ④ 要观察“动作/继续保持重置”，限时用 3 s，否则动作本身就要 1 s 多、会先到点
     e = mk_exec(idle=3 if kind == "reset" else 1)
-    e.bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
     if kind == "shelf":
         e._on_shelf = True
         t = wait_until(lambda: bool(e.bus.latch_status().get("disabled_latch")), timeout=6.0)

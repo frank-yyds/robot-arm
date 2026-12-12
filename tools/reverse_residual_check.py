@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """35.2 第 3 条：残留速度模型重放 + 第 1、2 条自检（mock，不碰真机）。
@@ -13,6 +14,21 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+def _reset_still_for_check(bus, allow_restart: bool = True):
+    """52.3 第 3 条：自检里“模拟断电后六颗都失能了”，再走启动序列。
+
+    enable_all 现在要求六颗读回都是失能（有在保持的会拒绝，安全修正）；自检在
+    memory 里造的 mock 是“直接使能着”的，所以先在 mock 上失能，再调 enable_all。
+    """
+    try:
+        bus.enabled = False
+        bus.off = set(getattr(bus, "order", []) or [])
+        bus.startup_done = False
+    except Exception:  # noqa: BLE001
+        pass
+    return allow_restart
 from arm.mock import MockJointBus  # noqa: E402
 
 
@@ -59,7 +75,8 @@ def replay(name, seq, expect, decel_negative=True, q0_deg=30.0):
     推算反向应当没有；False 时走 35.2 的旧模型（正数减速度，每段带残留）。
     """
     bus = MockJointBus()
-    bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    bus.enable_all(True, allow_restart=_reset_still_for_check(bus))
     bus.set_decel_negative(decel_negative)
     bus.residual_model = True
     # 真机起点：J3 在 30°
@@ -98,7 +115,8 @@ def replay(name, seq, expect, decel_negative=True, q0_deg=30.0):
 def check_switch_carry():
     """36.1 第 4 条：正数→负数切换后的那一段仍带上一段残留，再下一段就没有。"""
     bus = MockJointBus()
-    bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    bus.enable_all(True, allow_restart=_reset_still_for_check(bus))
     bus.residual_model = True
     j = "J3"
     bus.q[j] = 30.0
@@ -137,7 +155,8 @@ def check_switch_carry():
 def check_hold_window():
     """第 1 条自检：3b 中止，J3 在窗口里、残留 2.4°/s → 位置变化 ≤0.1°。"""
     bus = MockJointBus()
-    bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    bus.enable_all(True, allow_restart=_reset_still_for_check(bus))
     bus.residual_model = True
     j = "J3"
     bus.q[j] = 13.56
@@ -157,7 +176,8 @@ def check_hold_window():
 def check_accel_floor():
     """第 2 条自检：故意让第 1 条不生效，J3 残留 2.4°/s、加速度下限 40°/s² → 漂移 ≤0.2°。"""
     bus = MockJointBus()
-    bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    bus.enable_all(True, allow_restart=_reset_still_for_check(bus))
     bus.residual_model = True
     j = "J3"
     bus.q[j] = 13.56

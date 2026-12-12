@@ -35,7 +35,9 @@ import threading
 import time
 from pathlib import Path
 
+from . import calibration
 from . import config as cfgmod
+from . import park_calib as park_calib_mod
 from .joints import load_joint_configs
 from .sca import (DEG_PER_MOTOR_TURN, MODE_CURRENT, MODE_HOMING,
                   MODE_PROFILE_POSITION, ScaMotor, describe_error, out_deg_to_turns)
@@ -248,21 +250,25 @@ class CalibSession:
             batt = "读不到" if bt is None else f"{bt:.2f}V"
             return f"power={pw}, mode={md}, error={err}, 母线={volt}, 电池={batt}"
 
+        # 52.2 第 9 条：读不到位置时**不要先清报警**，先记下错误原文、停下
         pos = read_pos()
         if pos is None:
-            # 个别驱动清报警后会短暂不回答位置；先看错误位，再清一次并重试
-            er0 = m.error()
-            if er0:
-                m.clear_error()
-                time.sleep(0.3)
-                pos = read_pos(8)
-        if pos is None:
+            er0 = None
+            try:
+                er0 = m.error()
+            except Exception:  # noqa: BLE001
+                pass
             info = diag_text()
+            err_txt = ("没读回报警码" if er0 is None else
+                       f"0x{int(er0):04X} {describe_error(int(er0))}")
             m.disable()
             t.close()
+            self.ex._calib_active = False
+            self._set(stage="error",
+                      msg=(f"{joint} 零扭矩使能后读不到位置；错误原文：{err_txt}；{info}"))
             raise RuntimeError(
-                f"{joint} 零扭矩使能后读不到位置（{info}）；"
-                "先检查这颗的 CAN/编码器线是否插好，必要时断电重插后再试")
+                f"{joint} 零扭矩使能后读不到位置；错误原文：{err_txt}（{info}）。"
+                "按 47.3 第 1 条记下错误原文、停下，不要先改电机参数（连报警也不清）")
         mode = m.mode()
         cur = m.current_a()
         if mode is not None and mode != MODE_CURRENT:
@@ -338,6 +344,8 @@ class CalibSession:
     # ---------------- 设零 ----------------
     @busy_op
     def set_zero(self, joint: str) -> dict:
+        # 52.1 第 2 条：金属臂下 16.3 的旧流程整个关掉（API 也拒）
+        _assert_old_arm_flow("16.3 设零")
         self._require(joint, ("ready", "zeroed", "jogged"))
         m = self.motor
         cfg = load_joint_configs()[self.joint]
@@ -432,6 +440,7 @@ class CalibSession:
     # ---------------- 方向核对 ----------------
     @busy_op
     def jog(self, delta: float = 5.0) -> dict:
+        _assert_old_arm_flow("16.3 点动")
         self._require(self.joint, ("zeroed", "jogged"))
         m = self.motor
         assert m is not None
@@ -469,6 +478,7 @@ class CalibSession:
 
     @busy_op
     def confirm_sign(self, sign: int) -> dict:
+        _assert_old_arm_flow("16.3 方向核对")
         self._require(self.joint, ("jogged",))
         if sign not in (-1, 1):
             raise RuntimeError("sign 只能是 +1 或 -1")
@@ -601,7 +611,9 @@ J4_NO_STOP = {
 }
 
 # 47.3 第 4 条：和 §7 的 EEPROM 那一列比，取较窄的
-EEPROM_CAP_DEG = {"J1": 140.0, "J2": 95.0, "J3": 140.0, "J4": 140.0, "J5": 140.0, "J6": 170.0}
+# 52.2 第 6 条（P39）：J3 是 ±132（原来写成 140——行程比设计宽时会写出比 132 宽的限位，
+# J3 过了 137° 再转 3°，前臂管就碰叉底板）；其余照 §7。
+EEPROM_CAP_DEG = {"J1": 140.0, "J2": 95.0, "J3": 132.0, "J4": 140.0, "J5": 140.0, "J6": 170.0}
 WIRE_MARGIN_DEG = 10.0   # 线绷紧的角度往里收 10°
 SOFT_INSET_DEG = 5.0     # 软件限位比 EEPROM 再往里 5°
 SAFE_INSET_DEG = 2.0     # 运动中安全限位再往里 2°（§7 的规则）
@@ -610,12 +622,35 @@ REPEAT_TOL_DEG = 0.3     # 47.3 第 3 条 d：两次行程差 ≤ 0.3°
 ZERO_REQ_DEG = 0.05      # 16.3 第 5 条：设零回读 |q| < 0.05°
 
 
+def limits_turns(name: str, joint_lo: float, joint_hi: float,
+                 sign: int | None = None, offset: float = 0.0) -> tuple[float, float]:
+    """52.2 第 6 条：关节坐标的限位 → 电机坐标的限位（电机圈数，按小、大排好）。
+
+    电机角 = sign × (关节角 + offset)；sign = −1 时上下限对调。
+    （以前写 EEPROM 都不乘 sign：两边对称时看不出来，两边不一样时 sign = −1 的
+    关节会上下颠倒。）sign 还是 None 就报错，不要当成 +1。
+    """
+    if sign is None:
+        raise CalibError(f"{name} 还没标定方向（sign 是空的），不能写限位")
+    t_lo = out_deg_to_turns(int(sign) * (float(joint_lo) + float(offset)))
+    t_hi = out_deg_to_turns(int(sign) * (float(joint_hi) + float(offset)))
+    return (t_lo, t_hi) if t_lo <= t_hi else (t_hi, t_lo)
+
+
 def _r2(x):
     return None if x is None else round(float(x), 2)
 
 
 def _r3(x):
     return None if x is None else round(float(x), 3)
+
+
+def _assert_old_arm_flow(what: str):
+    """52.1 第 2 条：16.3 的旧校准流程在金属臂下整个关掉。"""
+    if cfgmod.machine() == "metal":
+        raise CalibError(
+            f"金属臂不用 {what}（16.3 旧流程）：那会写预填的限位、J2 直接写 6 A、切位置模式"
+            "自己转。走 47.3 面板（零扭矩手拨）")
 
 
 def _assert_metal_config():
@@ -699,23 +734,47 @@ class CalibError(RuntimeError):
 
 
 class Calib473:
-    """47.3 的测量与写参数。由 CalibSession 持有（共用同一个 motor/transport）。"""
+    """47.3 的测量与写参数。由 CalibSession 持有（共用同一个 motor/transport）。
+
+    52.2（P39）改的地方：
+    * 方向：手拨两次、方向一样才记；两次相反就清掉这一颗已选的方向、从头来；
+      屏幕同时给原始读数和乘过 sign 的读数；
+    * 记两头、复测两头：q+、q− 都由程序从电机直接读（用户扶住、点“记”），不让手填；
+      复测另存一组，不覆盖第一次的（重复性才有意义）；
+    * J1、J6（没有机械限位）走“目测设零 → 往正方向转约 10° 复核 → 记两头线绷紧”；
+    * 设零：清 Homing → 设零 → 回读 → **存 EEPROM → 回读比对**，全部成功才写配置；
+      任何一步失败：这一颗失能、配置不写、屏幕显示错误原文、停在这一颗；
+    * offset：复测两头以后 offset = (q+ + q−)/2 写进配置（52.2 第 5 条）；
+    * EEPROM 限位：J3 的上限是 ±132（不是 140），换成电机坐标再写（乘 sign、
+      减 offset，sign = −1 时上下限对调），写前写后各读一次位置（差 ≤0.05° 才算
+      零点没动），失败就这一颗失能、配置不写、停下（不把旧限位写回去）；
+    * 搁架标定（52.2 第 7 条）见 park_calib47()；从零开始（第 9 条）见 reset_all()。
+    """
 
     def __init__(self, session):
         self.s = session
         self.lock = threading.RLock()
-        # 当前这颗的测量结果（一次会话里逐颗清）
         # J4 有没有打印挡块：用户 2026-12-12 说装了、走机械限位分支；以配置里的记录为准
         self.j4_has_stop = _j4_has_stop_from_cfg()
-        self.sign_votes: list[float] = []
-        self.sign_chosen: int | None = None
-        self.q_plus: float | None = None
-        self.q_minus: float | None = None
-        self.limits: dict | None = None
-        self.re: dict | None = None
+        self._park_result: dict | None = None
         self.records: list[dict] = []
+        self._reset_measure()
 
     # ---------- 工具 ----------
+    def _reset_measure(self):
+        # 当前这颗的测量结果（一次会话里逐颗清）
+        self.sign_votes: list[float] = []      # 起点、第一次、第二次的原始读数
+        self.sign_steps: list[int] = []        # 两次增量各自的方向（+1 / −1）
+        self.sign_chosen: int | None = None
+        self.q_plus: float | None = None       # 第一次两头（乘过初始 sign 才读得到“正负”）
+        self.q_minus: float | None = None
+        self.first_pair: dict | None = None    # 第一次两头另存一组
+        self.re: dict | None = None            # 复测（第二次两头）结果
+        self.limits: dict | None = None
+        self.zero_ok = False
+        self.eyeball_checks: list[dict] = []
+        self.offset_deg: float | None = None
+
     def _motor(self):
         m = self.s.motor
         if m is None or self.s.power != 1:
@@ -731,26 +790,26 @@ class Calib473:
             time.sleep(0.1)
         raise CalibError("读不到位置")
 
+    def _sign_for_read(self) -> int | None:
+        """读两头用的 sign：还没核方向就先按“选好”的判断来，没选好返回 None。"""
+        return self.sign_chosen
+
     def _out(self, raw_deg: float, sign: int | None = None, offset: float = 0.0) -> float:
         s = self.sign_chosen if sign is None else sign
         return (1 if s is None else int(s)) * raw_deg + offset
 
-    def reset_joint(self, j4_has_stop: bool = True):
+    def reset_joint(self, j4_has_stop: bool | None = None):
         with self.lock:
-            self.j4_has_stop = bool(j4_has_stop)
-            self.sign_votes = []
-            self.sign_chosen = None
-            self.q_plus = None
-            self.q_minus = None
-            self.limits = None
-            self.re = None
+            if j4_has_stop is not None:
+                self.j4_has_stop = bool(j4_has_stop)
+            self._reset_measure()
 
     def info(self) -> dict:
         j = self.s.joint
         if not j:
             return {}
         mech = joint_mech(j, self.j4_has_stop)
-        out = {
+        return {
             "joint": j,
             "has_mech": mech["has_mech"],
             "design_deg": mech["design_deg"],
@@ -760,36 +819,65 @@ class Calib473:
             "positive": POSITIVE_DIR[j],
             "eyeball": EYEBALL_REF.get(j, ""),
             "wire_stop_deg": mech.get("wire_stop_deg"),
+            "eeprom_cap_deg": EEPROM_CAP_DEG[j],
+            "group": ("has_mech" if mech["has_mech"] else "no_mech"),
         }
-        return out
 
     def snapshot(self) -> dict:
         with self.lock:
+            raw_now = None
+            try:
+                if self.s.motor is not None and self.s.power == 1:
+                    raw_now = self._raw_out()
+            except Exception:  # noqa: BLE001
+                raw_now = None
             return {
                 "sign_votes": [_r2(v) for v in self.sign_votes],
+                "sign_steps": list(self.sign_steps),
                 "sign_chosen": self.sign_chosen,
+                "raw_now_deg": None if raw_now is None else _r3(raw_now),
+                "signed_now_deg": (None if raw_now is None or self.sign_chosen is None
+                                   else _r3(self.sign_chosen * raw_now)),
                 "q_plus": _r2(self.q_plus),
                 "q_minus": _r2(self.q_minus),
+                "first_pair": self.first_pair,
                 "limits": self.limits,
                 "remeasure": self.re,
+                "zero_ok": bool(self.zero_ok),
+                "offset_deg": self.offset_deg,
+                "eyeball_checks": list(self.eyeball_checks),
                 "records": list(self.records)[-40:],
                 "info": self.info(),
                 "j4_has_stop": self.j4_has_stop,
+                "motor_ok": bool(self.s.motor is not None and self.s.power == 1),
             }
+
+    def _raw_out(self) -> float:
+        """原始读数换算到输出端（不乘 sign，不减 offset）。"""
+        m = self.s.motor
+        if m is None:
+            raise CalibError("没有零扭矩使能的关节")
+        p = m.pos_turns(timeout=0.25, retries=2)
+        if p is None:
+            raise CalibError("读不到位置")
+        return float(p) * DEG_PER_MOTOR_TURN
 
     # ---------- 47.3 第 3 条 a：手拨核方向 ----------
     def measure_sign(self) -> dict:
         """记一次手拨读数。用户把关节往正方向拨 10–20°，点一次。
 
-        和上一次的读数比：变大 → +1，变小 → −1。转两次，两次一样才记（47.3 第 3 条 a）。
+        52.2 第 1 条：两次手拨方向一样才记；两次相反就清掉这一颗已选的方向、
+        读数也清，从头来（现在只清读数、“记 q±”照样能点）。屏幕同时有原始读数
+        （``raw_now_deg``）和乘过 sign 的读数（``signed_now_deg``）。
         """
         with self.lock:
-            raw = self._read_raw()
+            raw = self._raw_out()
             if not self.sign_votes:
-                self.sign_votes.append(raw)
-                self.s._set(msg=(f"起点读数 {raw:+.2f}°（电机原始方向）。现在把 {self.s.joint} "
-                                 f"按正方向慢慢拨 10–20°，然后点“记第二次”"),
-                            stage="sign1")
+                self.sign_votes = [raw]
+                self.s._set(msg=(f"起点读数 {raw:+.2f}°（电机原始方向，sign 还没定，"
+                                 f"屏幕上的“乘过 sign 的读数”就是它）。现在把 "
+                                 f"{self.s.joint} 按正方向慢慢拨 10–20°，再点“记下一次手拨读数”"),
+                            stage="sign_pending")
                 return self.snapshot()
             prev = self.sign_votes[-1]
             d = raw - prev
@@ -798,128 +886,297 @@ class Calib473:
                                  f"再拨一次，读数没记")
             vote = 1 if d > 0 else -1
             self.sign_votes.append(raw)
-            votes = [1 if self.sign_votes[i + 1] - self.sign_votes[i] > 0 else -1
-                     for i in range(len(self.sign_votes) - 1)]
+            self.sign_steps.append(vote)
+            votes = list(self.sign_steps)
             if len(set(votes)) > 1:
-                self.sign_votes = [raw]
-                self.s._set(msg=(f"两次方向相反（{votes}）：既不像正也不像反，"
-                                 f"照 16.7 停下。读数已清，重新拨"),
-                            stage="sign_conflict")
-                raise CalibError("两次手拨方向不一致：停下检查（16.7），不要猜 sign")
+                # 两次相反：既不像正也不像反 —— 这一颗从头来
+                self._reset_measure()
+                self.s._set(stage="sign_conflict",
+                            msg=("两次手拨方向相反：这一颗已选的方向和读数全部清掉，从头来"
+                                 "（47.3 第 3 条 a）。先看臂是不是被别的东西挡着；"
+                                 "看清以后重新点“记起点读数”"))
+                raise CalibError("两次手拨方向不一致：这一颗从头来（16.7），不要猜 sign")
+            if len(self.sign_steps) < 2:
+                self.sign_chosen = vote
+                self.s._set(msg=(f"第 1 次：读数{'变大' if vote > 0 else '变小'} {d:+.2f}° → "
+                                 f"暂时 sign = {vote:+d}。再拨一次（同样往正方向 10–20°），"
+                                 f"两次一样才算数"),
+                            stage="sign_pending")
+                return self.snapshot()
             self.sign_chosen = vote
-            self.s._set(msg=(f"方向：读数{'变大' if vote > 0 else '变小'} {d:+.2f}° → "
-                             f"sign = {vote:+d}。再拨一次确认，或者直接“按两头限位量行程”"),
+            self.s._set(msg=(f"方向：两次手拨都是读数{'变大' if vote > 0 else '变小'} "
+                             f"→ sign = {vote:+d}（两次数值：["
+                             + "，".join(f"{v:+.2f}" for v in self.sign_votes) + "]）"),
                         stage="signed")
             return self.snapshot()
 
     def confirm_sign2(self) -> dict:
-        """第二次手拨再核一遍（拨完点这里）。"""
+        """（旧接口）等价于再记一次手拨读数。"""
         return self.measure_sign()
 
-    # ---------- 47.3 第 3 条 b：量两头 ----------
-    def measure_limit(self, which: str) -> dict:
-        """记一头机械限位读数（轻轻碰到就停，不要压）。
+    # ---------- 47.3 第 3 条 b / d：记两头（程序读，不手填） ----------
+    def measure_limit(self, which: str, phase: str = "auto") -> dict:
+        """记一头的限位读数（轻轻碰到就停，不要压）。
 
-        which = "plus" / "minus"，相对**当前零点**的读数（乘过 sign），这是 47.3 第 3 条 b 的 q+、q−。
+        which = "plus" / "minus"。phase：
+          - "first"/"auto"：没复测过就是第一次；设零以后自动记到“复测”那一组；
+          - "remeasure"：设零以后的复测（另存一组，不覆盖第一次的）。
+        程序直接从电机读（52.2 第 2 条），不让用户手填。
         """
         which = str(which).lower()
         if which not in ("plus", "minus"):
             raise CalibError('which 只能是 "plus" 或 "minus"')
         if self.sign_chosen is None:
-            raise CalibError("还没核方向：先做 47.3 第 3 条 a（手拨两次记方向）")
+            raise CalibError("还没核方向：先做 47.3 第 3 条 a（手拨两次、方向一样）")
         with self.lock:
-            raw = self._read_raw()
-            val = self._out(raw)
-            if which == "plus":
-                self.q_plus = val
+            cfg = load_joint_configs().get(self.s.joint)
+            # 两头读数用“乘过 sign 的读数 − offset”（offset 之前是 0，复测以后才是算出来的）
+            off = (cfg.offset_deg if cfg is not None else 0.0) or 0.0
+            val = self._out(self._raw_out(), self.sign_chosen, -off)
+            stage = self.s.stage or ""
+            is_remeasure = (phase == "remeasure") or (phase == "auto" and (
+                "remeasur" in stage or stage == "zeroed_m47"))
+            if is_remeasure:
+                re = dict(self.re or {})
+                re["q_plus_new" if which == "plus" else "q_minus_new"] = round(val, 3)
+                self.re = re
             else:
-                self.q_minus = val
-            msg = f"{self.s.joint} {which} 读数 {val:+.2f}°"
-            mid = None
-            if self.q_plus is not None and self.q_minus is not None:
-                mid = (self.q_plus + self.q_minus) / 2.0
-                travel = self.q_plus - self.q_minus
-                mech = joint_mech(self.s.joint, self.j4_has_stop)
-                msg += f"；两端都量了：行程 {travel:.2f}°，中点 {mid:+.2f}°"
-                if mech["design_deg"]:
-                    design = 2 * mech["design_deg"]
-                    tol = mech["travel_tol"] or 4.0
-                    dd = travel - design
-                    msg += f"（设计 {design:g}°，差 {dd:+.2f}°{'' if abs(dd) <= tol else '，超了：再碰一次；还超就照实记下接着做、回报'}）"
-                if self.s.joint in ("J1", "J6"):
-                    msg += "（线量：和线的角度比，按 47.3 第 4 条）"
-            self.s._set(msg=msg, stage="limits" if mid is not None else "limit_one")
+                if which == "plus":
+                    self.q_plus = val
+                else:
+                    self.q_minus = val
+            msg = f"{self.s.joint} {which} 读数 {val:+.2f}°（程序读的）"
+            if not is_remeasure:
+                if self.q_plus is not None and self.q_minus is not None:
+                    travel = self.q_plus - self.q_minus
+                    mid = (self.q_plus + self.q_minus) / 2.0
+                    self.first_pair = {"q_plus": _r2(self.q_plus),
+                                       "q_minus": _r2(self.q_minus),
+                                       "travel_deg": _r2(travel),
+                                       "midpoint_deg": _r2(mid)}
+                    mech = joint_mech(self.s.joint, self.j4_has_stop)
+                    msg += f"；行程 {travel:.2f}°，中点 {mid:+.2f}°"
+                    if mech["design_deg"]:
+                        design = 2 * mech["design_deg"]
+                        tol = mech["travel_tol"] or 4.0
+                        dd = travel - design
+                        msg += (f"（设计 {design:g}°，差 {dd:+.2f}°"
+                                f"{'' if abs(dd) <= tol else '，超了：再碰一次；还超就照实记下接着做、回报'}）")
+                    self.s._set(stage="limits")
+                else:
+                    self.s._set(stage="limit_one")
+            else:
+                have = (self.re or {}).get("q_plus_new") is not None and \
+                       (self.re or {}).get("q_minus_new") is not None
+                if have:
+                    msg += "（复测：两头都记了，点“算 offset 和重复性”）"
+                    self.s._set(stage="remeasured_raw")
+                else:
+                    self.s._set(stage="remeasure_one")
+            over_msg = None
+            if self.s.joint == "J2" and not is_remeasure and \
+                    self.q_plus is not None and self.q_minus is not None:
+                if (self.q_plus - self.q_minus) / 2.0 < 88.0:
+                    over_msg = ("J2 行程的一半小于 88°：停机分步下降的下限 151.9（J2 87.1°）"
+                                "会超，照 47.3 第 4 条的办法照写、但停机一直拒绝、要告诉 PC")
+                    self.s._set(msg=msg + "；" + over_msg)
+                    return self.snapshot()
+            self.s._set(msg=msg)
             return self.snapshot()
 
-    # ---------- 47.3 第 3 条 c：以中点设零 ----------
+    # ---------- 52.2 第 3 条：J1、J6 目测设零 + 复核 ----------
+    def eyeball_zero(self) -> dict:
+        """没有机械限位的 J1、J6：用户照 §2 目测摆好，扶住不动，点这里设零。
+
+        流程同 47.3 第 3 条 c：清 Homing → 设零 → 回读 |q| < 0.05° → 存 EEPROM →
+        回读比对（52.2 第 4 条）；全部成功才写配置（零点方式“目测 + 日期”）。
+        """
+        j = self.s.joint
+        if j not in EYEBALL_REF:
+            raise CalibError(f"{j} 有机械限位，按“记两头 → 以中点设零”做（47.3 第 3 条 c）")
+        if self.sign_chosen is None:
+            raise CalibError("还没核方向：先做 47.3 第 3 条 a")
+        with self.lock:
+            self._do_set_zero(scale=1, offset_now=_cfg_offset(j), method="目测（47.3 第 3 条 b）",
+                              sign=self.sign_chosen)
+            self.s._set(stage="zeroed_m47",
+                        msg=(f"{j} 目测零点已设（{_dt.date.today().isoformat()}）；"
+                             "下一步往正方向转约 10° 复核，再转到两头记线绷紧的角度"))
+            return self.snapshot()
+
+    def eyeball_check(self) -> dict:
+        """J1、J6：往正方向转约 10° 以后点一次，看乘过 sign 的读数是不是 +10 左右。"""
+        j = self.s.joint
+        if j not in EYEBALL_REF:
+            raise CalibError(f"{j} 不按目测复核做")
+        with self.lock:
+            if not self.zero_ok:
+                raise CalibError("还没设零：先照 §2 目测摆好、点“目测设零”")
+            signed = self._out(self._raw_out(), self.sign_chosen, 0.0)
+            ok = 6.0 <= signed <= 15.0
+            row = {"signed_deg": _r2(signed), "ok": ok}
+            self.eyeball_checks.append(row)
+            msg = (f"{j} 复核：乘过 sign 的读数 {signed:+.2f}°"
+                   + ("（+10 左右，方向对）" if ok else
+                      "（不是 +10 左右：方向或零点不对，停下问 hasee/PC，别猜）"))
+            self.s._set(msg=msg, stage="eyeball_checked" if ok else "eyeball_bad")
+            if not ok:
+                raise CalibError(msg)
+            return self.snapshot()
+
     def zero_guide(self) -> dict:
-        """给网页显示“读数 − m”，并按 16.3 第 3–7 条把当前位置设为零。"""
+        """给网页显示“读数 − m”，并按 16.3 第 3–7 条把当前位置设为零（46.3 第 3 条 c）。"""
         with self.lock:
             if self.q_plus is None or self.q_minus is None:
                 raise CalibError("还没量两头：先记 q+ 和 q−")
             m = (self.q_plus + self.q_minus) / 2.0
-            raw = self._read_raw()
-            return {"midpoint_deg": _r3(m), "raw_out_deg": _r3(self._out(raw)),
-                    "delta_deg": _r3(self._out(raw) - m),
-                    "ok": abs(self._out(raw) - m) <= MIDPOINT_TOL_DEG,
-                    "msg": f"把 {self.s.joint} 转到 读数 − m = "
-                           f"{self._out(raw) - m:+.2f}°（|…| ≤ {MIDPOINT_TOL_DEG}°），"
-                           f"扶住不动，再点“以中点设零”"}
+            off = _cfg_offset(self.s.joint)
+            val = self._out(self._raw_out(), self.sign_chosen, -off)
+            return {"midpoint_deg": _r3(m), "raw_out_deg": _r3(self._raw_out()),
+                    "delta_deg": _r3(val - m),
+                    "ok": abs(val - m) <= MIDPOINT_TOL_DEG,
+                    "msg": f"把 {self.s.joint} 转到 读数 − m = {val - m:+.2f}°"
+                           f"（|…| ≤ {MIDPOINT_TOL_DEG}°），扶住不动，再点“以中点设零”"}
 
     def set_zero_midpoint(self) -> dict:
+        """47.3 第 3 条 c + 52.2 第 4 条：设零，存 EEPROM 回读比对成功才写配置。"""
         _assert_metal_config()
         with self.lock:
             if self.q_plus is None or self.q_minus is None:
                 raise CalibError("还没量两头：先记 q+ 和 q−")
+            if self.sign_chosen is None:
+                raise CalibError("还没核方向：先做 47.3 第 3 条 a")
             m = (self.q_plus + self.q_minus) / 2.0
-            raw = self._read_raw()
-            delta = self._out(raw) - m
+            off = _cfg_offset(self.s.joint)
+            delta = self._out(self._raw_out(), self.sign_chosen, -off) - m
             if abs(delta) > MIDPOINT_TOL_DEG:
                 raise CalibError(f"现在离中点还差 {delta:+.2f}°（> {MIDPOINT_TOL_DEG}°）："
                                  f"请把关节转到显示 |读数 − m| ≤ {MIDPOINT_TOL_DEG}° 再点")
-            mtr = self._motor()
-            try:
-                mtr.set_mode(MODE_HOMING)
-                time.sleep(0.25)
-                if not mtr.clear_homing():
-                    raise CalibError("清除 Homing 数据发送失败；不继续")
-                time.sleep(0.1)
-                if not mtr.set_home_turns(0.0):
-                    raise CalibError("设零命令发送失败")
-                time.sleep(0.15)
-                p = mtr.pos_turns()
-                if p is None:
-                    raise CalibError("设零后读不到位置")
-                out = p * DEG_PER_MOTOR_TURN
-                if abs(out) >= ZERO_REQ_DEG:
-                    self.s._set(stage="error",
-                                msg=f"设零后回读 {out:.3f}°，未到 0（要求 |q|<{ZERO_REQ_DEG}°），不存")
-                    raise CalibError(f"设零后回读 {out:.3f}°，未到 0，不存 EEPROM")
-                mtr.set_mode(MODE_CURRENT)
-                mtr.set_current_a(0.0)
-            finally:
-                try:
-                    self._motor().set_mode(MODE_CURRENT)
-                    self._motor().set_current_a(0.0)
-                except Exception:  # noqa: BLE001
-                    pass
-            today = _dt.date.today().isoformat()
-            patch_joint(self.s.joint, zero_date=today, sign=int(self.sign_chosen))
-            self.s.ex.refresh_config_version()
-            self.s._set(stage="zeroed",
-                        msg=f"{self.s.joint} 已按两头中点设零（m = {m:+.2f}°，sign = "
-                            f"{self.sign_chosen:+d}，{today}）。下一步复测两头（d）")
+            self._do_set_zero(scale=int(self.sign_chosen), offset_now=0.0,
+                              method=("中点（两头机械限位，47.3 第 3 条 c）"
+                                      if joint_mech(self.s.joint, self.j4_has_stop)["has_mech"]
+                                      else "中点（目测两头的线，47.3 第 3 条 d）"),
+                              sign=int(self.sign_chosen), midpoint=m)
+            self.s._set(stage="zeroed_m47",
+                        msg=(f"{self.s.joint} 已按两头中点设零（m = {m:+.2f}°，sign = "
+                             f"{self.sign_chosen:+d}，{_dt.date.today().isoformat()}；"
+                             "EEPROM 已存、回读比对过）。下一步复测两头"))
             return self.snapshot()
 
+    def _do_set_zero(self, scale: int, offset_now: float, method: str, sign: int,
+                     midpoint: float | None = None):
+        """公共的设零：清 Homing → 设零 → 回读 |q|<0.05° → 存 EEPROM → 回读比对。
+
+        52.2 第 4 条：**全部成功以后**才写配置；任何一步失败：这一颗失能、配置不写、
+        屏幕显示错误原文、停在这一颗。
+        存 EEPROM 的内容：Homing 数据 + 这一颗的**设计** §7 EEPROM 限位（换成电机坐标）
+        + 限流 + 限速。限位等第 4 条按实测再写一次（那时有 offset）。
+        """
+        j = self.s.joint
+        mtr = self._motor()
+        cfg = load_joint_configs()[j]
+        design = _design_limits(j)
+        try:
+            mtr.set_mode(MODE_HOMING)
+            time.sleep(0.25)
+            if not mtr.clear_homing():
+                raise CalibError("清除 Homing 数据发送失败；不继续")
+            time.sleep(0.1)
+            if not mtr.set_home_turns(0.0):
+                raise CalibError("设零命令发送失败")
+            time.sleep(0.15)
+            p = mtr.pos_turns()
+            if p is None:
+                raise CalibError("设零后读不到位置")
+            out = p * DEG_PER_MOTOR_TURN
+            if abs(out) >= ZERO_REQ_DEG:
+                raise CalibError(f"设零后回读 {out:.3f}°，未到 0（要求 |q|<{ZERO_REQ_DEG}°）")
+            # 存 EEPROM：Homing + 设计限位（电机坐标）+ 限流 + 限速
+            cur_target = cfg.required_current_limit_a
+            lo_t, hi_t = limits_turns(j, design[0], design[1], sign=sign,
+                                      offset=offset_now)
+            mtr.set_pos_limits_turns(lo_t, hi_t)
+            if cur_target is not None:
+                mtr.set_current_limit_a(float(cur_target))
+            mtr.set_speed_limit_out_deg_s(cfg.eeprom_speed_limit_out_deg_s)
+            mtr.save()
+            time.sleep(0.4)
+            lim2 = mtr.pos_limits_turns()
+            pos2 = mtr.pos_turns()
+            cur2 = mtr.current_limit_a()
+            probs = []
+            if pos2 is None or abs(pos2 * DEG_PER_MOTOR_TURN) >= ZERO_REQ_DEG:
+                probs.append(f"位置回读 {pos2}")
+            if lim2 is None or abs(lim2[0] - lo_t) > 0.01 or abs(lim2[1] - hi_t) > 0.01:
+                probs.append(f"限位回读 {lim2}")
+            if cur_target is not None and (cur2 is None or abs(cur2 - float(cur_target)) > 0.05):
+                probs.append(f"限流回读 {cur2}")
+            if probs:
+                raise CalibError("存 EEPROM 后回读不符：" + "；".join(probs))
+            # 最后切回电流模式 0 A（零扭矩，让手继续转）
+            mtr.set_mode(MODE_CURRENT)
+            mtr.set_current_a(0.0)
+        except Exception as exc:  # noqa: BLE001
+            # 52.2 第 4 条：失败 → 这一颗失能、配置不写、停下
+            try:
+                mtr.disable()
+            except Exception as exc2:  # noqa: BLE001
+                # 52.5 第 7 条：失能失败要记下来（不能当成失能了）
+                self.s._set(msg=f"{j} 设零失败，而且失能也失败：{exc2}；请用户扶住臂、断电")
+                raise CalibError(f"{j} 设零失败（{exc}），失能也失败（{exc2}）："
+                                 "请用户扶住臂、断电") from None
+            self.s._set(stage="error", msg=f"{j} 设零失败（配置没写，这一颗已失能）：{exc}")
+            raise CalibError(f"{j} 设零失败（配置没写，这一颗已失能）：{exc}") from None
+        # 全部成功：现在才写配置。设零以后读数就是 0 (q=0)：sign 在这里定下来，
+        # 所以先写 sign / sign_checked / zero_date（52.1 第 3 条：这几项也是“设零成功”的一部分）
+        today = _dt.date.today().isoformat()
+        patch_joint(j, sign=int(sign), sign_checked=True, zero_date=today,
+                    zero_source=method)
+        _patch_calibration_record(j, sign=int(sign), sign_votes=_sign_votes(self),
+                                  zero_method=method, zero_date=today,
+                                  zero_midpoint_deg=_r3(midpoint),
+                                  zero_offset_deg=_r3(offset_now),
+                                  zero_eeprom_at=_now())
+        self.zero_ok = True
+        self.s.ex.refresh_config_version()
+        if cur2 is not None and getattr(self.s.ex, "bus", None) is not None:
+            try:
+                self.s.ex.bus.current_limit_readback[j] = float(cur2)
+            except Exception:  # noqa: BLE001
+                pass
+
     # ---------- 47.3 第 3 条 d：复测两头 ----------
-    def remeasure(self, q_plus_new: float, q_minus_new: float) -> dict:
-        """设零后复测两头，算软件零位 offset 和重复性。"""
+    def remeasure(self, q_plus_new: float | None = None,
+                  q_minus_new: float | None = None) -> dict:
+        """设零后复测两头，算软件零位 offset 和重复性（52.2 第 2、5 条）。
+
+        q+、q− 由程序读（上面 measure_limit 的“复测”那一组）；为了兼容旧接口，
+        调用时传了数就只用来对照（不再当成读数）。复测另存一组，不覆盖第一次的。
+        """
         _assert_metal_config()
         with self.lock:
-            if self.q_plus is None or self.q_minus is None:
-                raise CalibError("没有第一次的两头读数")
-            qpn, qmn = float(q_plus_new), float(q_minus_new)
-            travel1 = self.q_plus - self.q_minus
+            if not self.first_pair:
+                if q_plus_new is None or q_minus_new is None:
+                    raise CalibError("没有第一次的两头读数：先记 q+ / q−（第一次）")
+                # 只传数的调用（旧自检）：没有第一次那组，就用传进来的数补上，标清楚
+                self.first_pair = {"q_plus": float(q_plus_new), "q_minus": float(q_minus_new),
+                                   "travel_deg": float(q_plus_new) - float(q_minus_new),
+                                   "midpoint_deg": (float(q_plus_new) + float(q_minus_new)) / 2.0,
+                                   "source": "手填（兼容旧接口）"}
+            re = dict(self.re or {})
+            if re.get("q_plus_new") is None or re.get("q_minus_new") is None:
+                if q_plus_new is None or q_minus_new is None:
+                    raise CalibError("复测的两头还没记全：请分别点“记 q+”和“记 q−”（复测）")
+                # 兼容只传数的调用（旧自检）：按 52.2 第 2 条只留作对照，不算读数
+                re["typed_only"] = {"q_plus": q_plus_new, "q_minus": q_minus_new}
+                re["q_plus_new"] = float(q_plus_new)
+                re["q_minus_new"] = float(q_minus_new)
+            qpn = float(re["q_plus_new"])
+            qmn = float(re["q_minus_new"])
+            if q_plus_new is not None or q_minus_new is not None:
+                re["typed_ignored"] = {"q_plus": q_plus_new, "q_minus": q_minus_new,
+                                       "note": "52.2 第 2 条：读数由程序读，手填的数只留作对照"}
+            travel1 = float(self.first_pair["travel_deg"])
             travel2 = qpn - qmn
             off = (qpn + qmn) / 2.0
             rep = abs(travel2 - travel1)
@@ -930,61 +1187,85 @@ class Calib473:
                 problems.append(f"两次行程差 {rep:.2f}° > {REPEAT_TOL_DEG}°")
             if qpn <= 0 or qmn >= 0:
                 problems.append(f"两头符号不对（q+={qpn:+.2f}，q−={qmn:+.2f}）：方向和零点没对上")
-            self.re = {
-                "q_plus_new": _r2(qpn), "q_minus_new": _r2(qmn),
-                "travel_new_deg": _r2(travel2), "travel_first_deg": _r2(travel1),
-                "repeat_diff_deg": _r2(rep), "offset_deg": _r2(off),
-                "ok": not problems, "problems": problems,
-            }
+            re.update({"q_plus_new": _r2(qpn), "q_minus_new": _r2(qmn),
+                       "travel_new_deg": _r2(travel2), "travel_first_deg": _r2(travel1),
+                       "repeat_diff_deg": _r2(rep), "offset_deg": _r2(off),
+                       "ok": not problems, "problems": problems})
+            self.re = re
             if problems:
                 self.s._set(stage="remeasure_fail",
                             msg=f"{self.s.joint} 复测不过：" + "；".join(problems)
                                 + "。再碰一次；还这样照 47.3 第 3 条 d 停下回报")
                 return self.snapshot()
-            self.limits = limits_from_measure(
-                self.s.joint, travel2,
-                wire_stop=min(abs(qpn), abs(qmn)) if self.s.joint in ("J1", "J6") else None,
-                j4_has_stop=self.j4_has_stop)
-            # 注意：不再写 offset_deg。设零已经把中点写进电机 Homing，配置里的
-            # offset_deg 始终 0（16.1：offset 0 就是“零点已按中点设好”）；写进去会和
-            # JointConfig.out_deg 再叠一次。复测算出来的 offset 只记在 offset_new_deg。
-            patch_joint(self.s.joint,
+            # 52.2 第 5 条：offset = (q+ + q−)/2 写进配置；以后显示和运动都用
+            # “乘过 sign 的读数 − offset”（配置里的 offset_deg 放在这里）
+            patch_joint(self.s.joint, offset_deg=_r3(off), sign_checked=True,
                         raw_q_plus_deg=_r2(qpn), raw_q_minus_deg=_r2(qmn),
-                        sign_checked=True,
-                        offset_new_deg=_r2(off))
+                        offset_new_deg=_r3(off),
+                        travel_first_deg=_r2(travel1), travel_remeasured_deg=_r2(travel2),
+                        repeat_diff_deg=_r2(rep))
+            _patch_calibration_record(self.s.joint, offsets="47.3 第 3 条 d（复测两头）",
+                                      offset_deg=_r3(off),
+                                      offset_at=_now(),
+                                      first_pair=dict(self.first_pair),
+                                      remeasure=dict(re))
+            self.offset_deg = _r3(off)
             self.s.ex.refresh_config_version()
+            self.limits = self._plan_limits(travel2, qpn, qmn, off)
             self.s._set(stage="remeasured",
-                        msg=f"{self.s.joint} 复测过：offset = {off:+.2f}°，行程 {travel2:.2f}°，"
-                            f"重复性 {rep:.2f}°。下一步算限位、写 EEPROM（47.3 第 4 条）")
+                        msg=(f"{self.s.joint} 复测过：offset = {off:+.2f}°（已写进配置），"
+                             f"行程 {travel2:.2f}°，重复性 {rep:.2f}°。"
+                             "下一步算限位、写 EEPROM（47.3 第 4 条）"))
             return self.snapshot()
+
+    def _plan_limits(self, travel: float, qpn: float, qmn: float, off: float) -> dict:
+        j = self.s.joint
+        wire = None
+        if j in ("J1", "J6") or (j == "J4" and not self.j4_has_stop):
+            # 线绷紧的角度：复测两头里绝对值小的那边（已经减过 offset 的读数）
+            wire = min(abs(qpn), abs(qmn))
+        return limits_from_measure(j, travel, wire_stop=wire,
+                                   j4_has_stop=self.j4_has_stop)
 
     # ---------- 47.3 第 4 条：写三层限位 ----------
     def write_limits(self) -> dict:
+        """52.2 第 6 条：按“减过 offset 的关节角”写 EEPROM 限位，换到电机坐标再写。
+
+        - 有机械限位：±(行程/2 − 5°)，和 §7 取较窄；J3 的 §7 上限是 ±132；
+        - J1、J6（以及没挡块的 J4）：线绷紧角往里收 10°，和 §7 取较窄，两边可以不一样；
+        - 写之前、写之后各读一次位置，差 ≤0.05° 才算写的时候零点没动；
+        - 失败：这一颗失能、配置不写、停下（**不**把旧限位写回电机、不存储）；
+        - J2 的运动中限位 < 88°：照写，但标“下限要重算”，停机一直拒绝、告诉 PC。
+        """
         _assert_metal_config()
         with self.lock:
             if self.re is None or not self.re.get("ok"):
                 raise CalibError("还没完成复测（47.3 第 3 条 d）")
-            lim = self.limits or limits_from_measure(
-                self.s.joint, self.re["travel_new_deg"],
-                wire_stop=min(abs(self.re["q_plus_new"]), abs(self.re["q_minus_new"]))
-                if self.s.joint in ("J1", "J6") else None,
-                j4_has_stop=self.j4_has_stop)
+            if self.sign_chosen is None:
+                raise CalibError("还没核方向")
+            j = self.s.joint
+            cfg = load_joint_configs()[j]
+            off = float(cfg.offset_deg or 0.0)
+            lim = self.limits or self._plan_limits(
+                self.re["travel_new_deg"], self.re["q_plus_new"],
+                self.re["q_minus_new"], off)
             self.limits = lim
-            mtr = self._motor()
-            cfg = load_joint_configs()[self.s.joint]
             lo, hi = lim["eeprom_deg"]
-            old = {"limits": mtr.pos_limits_turns(),
-                   "current": mtr.current_limit_a(),
-                   "speed": mtr.speed_limit_rpm()}
-            # 47.3 第 4 条：J2 6 A 要用户点头后才写；其余不动
-            if self.s.joint == "J2" and not getattr(self.s, "j2_6a_confirmed", False):
-                cur_target = cfg.required_current_limit_a if cfg.required_current_limit_a else None
-                if cur_target is not None and abs(cur_target - 6.0) < 1e-9:
-                    cur_target = None   # 不写 = 出厂值不动
-            else:
-                cur_target = cfg.required_current_limit_a
+            mtr = self._motor()
+            lo_t, hi_t = limits_turns(j, lo, hi, sign=cfg.sign, offset=off)
+            cur_target = cfg.required_current_limit_a
+            # 52.1 第 2 条 / 47.3 第 4 条：J2 限流要换，要用户先说“换”（网页上勾了才算）
+            if j == "J2" and cur_target is not None:
+                lim_now = mtr.current_limit_a()
+                if (lim_now is None or abs(lim_now - float(cur_target)) > 0.05) \
+                        and not bool(getattr(self.s, "j2_6a_confirmed", False)):
+                    raise CalibError(
+                        f"J2 限流要改成 {float(cur_target):g} A（现在 {lim_now} A）："
+                        "先问用户；用户说“换”，在网页上勾上那一项再点“写限位”")
+            # 52.2 第 6 条：写之前读一次位置
+            p_before = mtr.pos_turns(timeout=0.25, retries=2)
             try:
-                mtr.set_pos_limits_turns(out_deg_to_turns(lo), out_deg_to_turns(hi))
+                mtr.set_pos_limits_turns(lo_t, hi_t)
                 if cur_target is not None:
                     mtr.set_current_limit_a(float(cur_target))
                 mtr.set_speed_limit_out_deg_s(cfg.eeprom_speed_limit_out_deg_s)
@@ -995,39 +1276,70 @@ class Calib473:
                 cur2 = mtr.current_limit_a()
                 spd2 = mtr.speed_limit_rpm()
                 problems = []
-                if (lim2 is None or abs(lim2[0] - out_deg_to_turns(lo)) > 0.01
-                        or abs(lim2[1] - out_deg_to_turns(hi)) > 0.01):
-                    problems.append(f"限位回读 {lim2}")
-                if (cur_target is not None
-                        and (cur2 is None or abs(cur2 - float(cur_target)) > 0.05)):
+                if p_before is None or pos2 is None:
+                    problems.append(f"写限位前后读不到位置（{p_before} → {pos2}）")
+                elif abs(pos2 - p_before) * DEG_PER_MOTOR_TURN > ZERO_REQ_DEG:
+                    problems.append(
+                        f"写限位前后位置变了 {abs(pos2 - p_before) * DEG_PER_MOTOR_TURN:.3f}°"
+                        f"（> {ZERO_REQ_DEG}°），写的时候零点动了")
+                if (lim2 is None or abs(lim2[0] - lo_t) > 0.01
+                        or abs(lim2[1] - hi_t) > 0.01):
+                    problems.append(f"限位回读 {lim2}（要写 {[round(lo_t, 4), round(hi_t, 4)]}）")
+                if cur_target is not None and (cur2 is None
+                                               or abs(cur2 - float(cur_target)) > 0.05):
                     problems.append(f"限流回读 {cur2}")
                 if spd2 is None or abs(spd2 - 360.0) > 1.0:
                     problems.append(f"速度限制回读 {spd2}")
-                if pos2 is None or abs(pos2 * DEG_PER_MOTOR_TURN) >= ZERO_REQ_DEG:
-                    problems.append(f"位置回读 {pos2}")
                 if problems:
-                    if old["limits"]:
-                        mtr.set_pos_limits_turns(*old["limits"])
-                    if old["speed"] is not None:
-                        mtr.set_speed_limit_out_deg_s(old["speed"] * DEG_PER_MOTOR_TURN / 60.0)
-                    if cur_target is not None and old["current"] is not None:
-                        mtr.set_current_limit_a(old["current"])
-                    mtr.save()
-                    raise CalibError("回读不符，已恢复原值：" + "；".join(problems))
-            except Exception:
-                raise
-            patch_joint(self.s.joint,
-                        sign=int(self.sign_chosen), sign_checked=True,
-                        eeprom_limits_deg=[_r2(lo), _r2(hi)],
+                    # 52.2 第 6 条：失败就这一颗失能、配置不写、停下；不把旧限位写回电机
+                    raise CalibError("回读不符（不恢复旧值、不存储）：" + "；".join(problems))
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    mtr.disable()
+                except Exception as exc2:  # noqa: BLE001
+                    self.s._set(msg=f"{j} 写限位失败，而且失能也失败：{exc2}；请用户扶住臂、断电")
+                    raise CalibError(f"{j} 写限位失败（{exc}），失能也失败（{exc2}）："
+                                     "请用户扶住臂、断电") from None
+                self.s._set(stage="error", msg=f"{j} 写限位失败（这一颗已失能，配置没写）：{exc}")
+                raise CalibError(f"{j} 写限位失败（这一颗已失能，配置没写）：{exc}") from None
+            j2_low_note = None
+            if j == "J2" and lim["safe_deg"][1] < 88.0:
+                j2_low_note = ("J2 的运动中限位 < 88°：停机分步下降的下限 151.9（J2 87.1°）"
+                               "超了，停机一直拒绝，要告诉 PC 重算下限")
+            _patch_calibration_record(
+                j, sign=int(cfg.sign), sign_votes=_sign_votes(self),
+                offset_deg=_r3(off), offsets=str(calib_rec().get("offsets") or "47.3"),
+                eeprom_limits_deg=[_r2(lo), _r2(hi)],
+                eeprom_turns=[round(lo_t, 5), round(hi_t, 5)],
+                eeprom_readback=[round(lim2[0], 5), round(lim2[1], 5)],
+                eeprom_written_at=_now(),
+                eeprom_current_limit_a=cur2,
+                soft_limits_deg=[_r2(lim["soft_deg"][0]), _r2(lim["soft_deg"][1])],
+                safe_limits_deg=[_r2(lim["safe_deg"][0]), _r2(lim["safe_deg"][1])],
+                travel_deg=_r2(self.re["travel_new_deg"]),
+                wire_stop_deg=(None if lim.get("wire_stop_deg") is None
+                               else _r2(lim["wire_stop_deg"])),
+                j2_descent_limit_blocked=bool(j2_low_note),
+                j2_descent_note=j2_low_note or "")
+            patch_joint(j, eeprom_limits_deg=[_r2(lo), _r2(hi)],
                         soft_limits_deg=[_r2(lim["soft_deg"][0]), _r2(lim["soft_deg"][1])],
                         safe_limits_deg=[_r2(lim["safe_deg"][0]), _r2(lim["safe_deg"][1])],
                         eeprom_source=f"47.3 实测（行程 {self.re['travel_new_deg']:.2f}°）")
+            if j2_low_note:
+                try:
+                    _patch_calibration(j2_descent_limit_blocked=True,
+                                       j2_descent_note=j2_low_note)
+                except Exception:  # noqa: BLE001
+                    pass
             self.s.ex.refresh_config_version()
             self.s._set(stage="calibrated",
-                        msg=(f"{self.s.joint} 三层限位已写：EEPROM {lo:+.1f}…{hi:+.1f}°，"
-                             f"软件 {lim['soft_deg'][0]:+.1f}…{lim['soft_deg'][1]:+.1f}°，"
+                        msg=(f"{j} 三层限位已写：EEPROM {lo:+.1f}…{hi:+.1f}°（电机坐标 "
+                             f"{lo_t:+.3f}…{hi_t:+.3f} 圈），软件 "
+                             f"{lim['soft_deg'][0]:+.1f}…{lim['soft_deg'][1]:+.1f}°，"
                              f"运动中 {lim['safe_deg'][0]:+.1f}…{lim['safe_deg'][1]:+.1f}°；"
-                             f"限流回读 {cur2}。可以合上这颗的会话"))
+                             f"限流回读 {cur2}"
+                             + ("；" + j2_low_note if j2_low_note else "")
+                             + "。这一颗完成，可以结束会话"))
             return self.snapshot()
 
     # ---------- 47.3 第 5 条：记读数 ----------
@@ -1044,11 +1356,11 @@ class Calib473:
     def record_raw(self, label: str = "", extra: dict | None = None) -> dict:
         """记当前 q 读数（零扭矩）。搁架标定（47.3 第 5 条）就靠这个记六个读数。"""
         with self.lock:
-            raw = self._read_raw()
+            raw = self._raw_out()
             cfg = load_joint_configs()[self.s.joint]
-            q = self._out(raw, cfg.sign, cfg.offset_deg)
-            row = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "joint": self.s.joint,
-                   "label": label, "raw_out_deg": _r2(raw), "q_deg": _r3(q)}
+            q = self._out(raw, cfg.sign, -float(cfg.offset_deg or 0.0))
+            row = {"at": _now(), "joint": self.s.joint, "label": label,
+                   "raw_out_deg": _r2(raw), "q_deg": _r3(q)}
             if extra:
                 row.update(extra)
             self.records.append(row)
@@ -1057,18 +1369,409 @@ class Calib473:
 
     # ---------- 47.3 第 4 条末：六颗都标完 ----------
     def finish(self, ok: bool) -> dict:
+        """52.1 第 3 条：门槛只认六颗的 47.3 记录，这里不再写 _calibrated 总开关。
+
+        六颗的记录都齐（每颗有 sign、sign 两次一致、零点方式+日期、offset、EEPROM 写入
+        和回读日期、三层限位、offset 来源）才算标定完；缺的照实报出来。
+        """
         _assert_metal_config()
-        path = cfgmod.CONFIG_DIR / "joints.json"
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        st = "calibrated" if ok else "uncalibrated"
-        raw.setdefault("calibration", {})
-        raw["calibration"].update({"state": st,
-                                   "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S") if ok else ""})
-        for n, j in raw["joints"].items():
-            j["_calibrated"] = bool(ok)
-            j["_calibrated_at"] = raw["calibration"]["finished_at"] if ok else ""
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(path)
+        st = calibration.status()
+        _patch_calibration(state=("calibrated" if st["done"] else "uncalibrated"),
+                           checked_at=_now(),
+                           checked_by="47.3 finish（按记录判，不写总开关）")
         self.s.ex.refresh_config_version()
-        return {"state": st, "finished_at": raw["calibration"]["finished_at"]}
+        return {"state": "calibrated" if st["done"] else "uncalibrated",
+                "missing": st["missing"], "done": st["done"],
+                "finished_at": _now() if st["done"] else ""}
+
+    # ---------- 52.2 第 7 条：第 5 条搁架标定 ----------
+    def park_calib(self, q: list | None = None, h3_mm: float | None = None,
+                   h4_mm: float | None = None, apply: bool = False) -> dict:
+        """47.3 第 5 条 + 52.2 第 7 条：手放好以后程序直接读六个位置，用户输两头长度，
+        当场算、判、存。
+
+        - q 不给就现在读六个位置（零扭矩会话里读；六个位置要分开读，见网页流程）；
+        - 算：h、r3、s1、s2、B 系外形（中线方向 = (cos q1, sin q1)，中心 = 中线方向 ×
+          (r3 + (s1 + s2)/2)，不再把 x 中心写死成 0）；
+        - 判据不过：什么都不存；
+        - 过了写入 park.json：poses.park = (q1, q2, q3, 90, 0, 0)、park_taught = true、
+          parked_q = 六个读数（标“手放”）、名义接住高度 = h、搁架外形、清掉 contact_j4_z。
+        """
+        _assert_metal_config()
+        if not apply:
+            raise CalibError("搁架标定要在网页上点“算并保存”（apply=True）")
+        with self.lock:
+            q = [float(v) for v in (q or [])]
+            if len(q) != 6:
+                raise CalibError(f"要六个读数，现在 {len(q)} 个")
+            if h3_mm is None or h4_mm is None:
+                raise CalibError("两头长度（H3 那头、H4 那头）都要填")
+            res = park_calib_mod.compute_park(q, float(h3_mm), float(h4_mm))
+            self._park_result = res
+            if not res["verdict"]["ok"]:
+                self.s._set(stage="park_fail",
+                            msg="搁架标定有一条判据不过：什么都不存，把读数和两个长度报给 PC\n"
+                                + "\n".join(res["verdict"]["lines"]))
+                return {"ok": False, "result": res}
+            self._write_park(res)
+            self.s._set(stage="park_done",
+                        msg=(f"搁架标定已存：q1p = {q[0]:+.2f}°，接住高度 "
+                             f"{res['seat_j3_axis_z']:.2f} mm，外形沿中线 "
+                             f"{res['end_faces_mm'][0]:.1f}…{res['end_faces_mm'][1]:.1f}"))
+            return {"ok": True, "result": res}
+
+    def _write_park(self, res: dict) -> None:
+        # 52.2 第 7 条：配置目录被换到别处（自检）时，park.json 也跟着配置目录走
+        path = Path(cfgmod.CONFIG_DIR) / "park.json"
+        base = json.loads(path.read_text(encoding="utf-8"))
+        q = res["q"]
+        poses = dict(base.get("poses") or {})
+        poses["park"] = [round(float(q[0]), 4), round(float(q[1]), 4),
+                         round(float(q[2]), 4), 90.0, 0.0, 0.0]
+        base["poses"] = poses
+        base["park_taught"] = True
+        base["park_taught_at"] = _now()
+        base["park_taught_source"] = "47.3 第 5 条 e：手放读数（用户把臂放到搁架上）"
+        base["park_side"] = -1 if float(q[0]) < 0 else 1
+        base["parked_q"] = {"q": [round(float(v), 4) for v in q],
+                            "source": "手放（47.3 第 5 条 a）", "ts": _now()}
+        base["nominal_contact_j4_z"] = res["seat_j3_axis_z"]
+        base["nominal_contact_j4_z_source"] = "47.3 第 5 条 e：用臂标定的接住高度"
+        base["contact_j4_z"] = None          # 52.3 第 1 条：接住记录等 47.4 第一次停机再写
+        base["contact_j4_z_at"] = ""
+        sh = dict(base.get("shelf") or {})
+        sh.update({
+            "height": res["top_z"],
+            "center": res["center"],
+            "u_floor_z": res["u_floor_z"],
+            "seat_axis_z": res["seat_j3_axis_z"],
+            "rotate_deg": res.get("rotate_deg", 0.0),
+            "place_lines": {"center_x": res["center"][0],
+                            "end_faces_y": [res["y_range_mm"][0], res["y_range_mm"][1]]},
+            "_calibrated_47_3": True,
+            "_source": "47.3 第 5 条 e：用臂标定（q1…q6 手放读数 + 两头长度）",
+        })
+        base["shelf"] = sh
+        base["auto_park_disabled"] = False
+        base["auto_park_disabled_reason"] = ("47.1 第 2 条 f / 52.3 第 4 条：搁架标定完以后，"
+                                             "空闲 10 分钟回零位等待（金属臂）；47.4 手动停机和"
+                                             "47.6 G2 都要能停机")
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(base, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+        self.s.ex.park_cfg = base
+        try:
+            self.s.ex._log_cfg_write("park.json", "poses.park / parked_q / nominal_contact_j4_z",
+                                     None, poses.get("park"), "47.3 第 5 条 搁架标定")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# =====================================================================
+# 52.2 第 9 条：从零开始（清空要重标的项，先把整份配置备份）
+# =====================================================================
+TO_CLEAR_JFIELDS = ("sign", "offset_deg", "eeprom_limits_deg", "soft_limits_deg",
+                    "safe_limits_deg", "zero_date", "sign_checked", "raw_q_plus_deg",
+                    "raw_q_minus_deg", "offset_new_deg", "eeprom_source",
+                    "travel_first_deg", "travel_remeasured_deg", "repeat_diff_deg",
+                    "_calibrated", "_calibrated_at")
+FACTORY_SAFE = {"J1": 133.0, "J2": 88.0, "J3": 125.0, "J4": 133.0, "J5": 133.0,
+                "J6": 163.0}
+
+
+def reset_all(reason: str = "47.3 第 1 条：从零开始") -> dict:
+    """52.2 第 9 条：把 47.3 第 1 条列的项在金属臂配置里清空。
+
+    清之前把整份配置备份一份（``backup_<日期时间>_before_47_3/``）；
+    清的东西：六颗的 sign / 零点 / offset / EEPROM 限位（设计值留
+    ``eeprom_limits_design_deg``）/ 三层限位、47.3 记录、``poses.park``、``parked_q``、
+    ``contact_j4_z``、搁架外形的标定值。旧臂配置不动。
+    """
+    _assert_metal_config()
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    bak = cfgmod.BACKUP_DIR / f"backup_{stamp}_before_47_3"
+    bak.mkdir(parents=True, exist_ok=True)
+    for f in cfgmod.CONFIG_DIR.glob("*.json"):
+        if f.is_file():
+            (bak / f.name).write_bytes(f.read_bytes())
+    for d in cfgmod.CONFIG_DIR.glob("backup_*_before_47_3"):
+        # 早先版本把备份放在配置目录里，会让配置改动监控误报；搬去 BACKUP_DIR
+        try:
+            target = cfgmod.BACKUP_DIR / d.name
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                import shutil as _sh
+                _sh.move(str(d), str(target))
+        except Exception:  # noqa: BLE001
+            pass
+    jpath = cfgmod.CONFIG_DIR / "joints.json"
+    raw = json.loads(jpath.read_text(encoding="utf-8"))
+    for n, j in (raw.get("joints") or {}).items():
+        design = j.get("eeprom_limits_deg") or j.get("eeprom_limits_design_deg")
+        for k in TO_CLEAR_JFIELDS:
+            if k in j:
+                j[k] = None if k in ("sign", "offset_deg", "eeprom_limits_deg",
+                                     "raw_q_plus_deg", "raw_q_minus_deg",
+                                     "offset_new_deg") else (
+                    "" if k in ("zero_date", "eeprom_source") else
+                    (False if k in ("sign_checked", "_calibrated") else None))
+        j["eeprom_limits_deg"] = None
+        j["offset_deg"] = 0.0
+        j["sign"] = None
+        j["sign_checked"] = False
+        j["zero_date"] = ""
+        if design:
+            j["eeprom_limits_design_deg"] = design
+        # 门槛不看这几项；启动检查读得懂的值用工厂默认（16.3 会按 §7 的规则再收窄）
+        j["soft_limits_deg"] = [-FACTORY_SAFE[n], FACTORY_SAFE[n]]
+        j["safe_limits_deg"] = [-FACTORY_SAFE[n], FACTORY_SAFE[n]]
+    raw["calibration"] = {"state": "uncalibrated", "started_at": _now(),
+                          "finished_at": "", "reset_at": _now(), "reset_reason": reason,
+                          "j4_has_stop": bool((raw.get("calibration") or {}).get("j4_has_stop",
+                                                                               True)),
+                          "j4_has_stop_at": (raw.get("calibration") or {}).get("j4_has_stop_at",
+                                                                               _dt.date.today().isoformat()),
+                          "note": "52.1 第 3 条：门槛只认六颗 47.3 的记录；这一块不再放总开关"}
+    tmp = jpath.with_suffix(".json.tmp")
+    # 和配置目录里其它文件一个排版（indent=1），免得 git 里整份变样（52.6 第 1 条：读写的都是真文件）
+    tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    tmp.replace(jpath)
+    # 配置目录被换成别处（自检）时，PARK 也要跟着换
+    ppath = Path(cfgmod.CONFIG_DIR) / "park.json"
+    park = json.loads(ppath.read_text(encoding="utf-8"))
+    plain = _parked_q_of(park)
+    poses = dict(park.get("poses") or {})
+    q1 = -90.0 * float(park.get("park_side", -1) or -1)
+    poses["park"] = [q1, 85.0, 5.0, 90.0, 0.0, 0.0]
+    park["poses"] = poses
+    park["park_taught"] = False
+    park["park_taught_at"] = ""
+    park["parked_q"] = None
+    park.pop("parked_q_old_list", None)
+    # 52.2 第 9 条：把第一版写错位置（顶层 parked_q 一直是列表）的值也清掉
+    if plain is not None and len(plain) == 6:
+        park["parked_q_old_list"] = {"q": plain,
+                                     "note": "清空前的 parked_q（52.2 第 9 条从零开始时留痕）"}
+    park["contact_j4_z"] = None
+    park["contact_j4_z_at"] = ""
+    sh = dict(park.get("shelf") or {})
+    for k in ("_calibrated_47_3",):
+        sh.pop(k, None)
+    # 外形回到 47.1 第 2 条 c 的临时值（只给 mock 用）
+    sh.update({"center": [0.0, -303.0], "height": 168.5, "u_floor_z": 138.5,
+               "seat_axis_z": 156.0,
+               "place_lines": {"center_x": 0.0, "end_faces_y": [-323.0, -283.0]},
+               "_source": "47.1 c 临时值（mock 用）；47.3 第 5 条标定后取代"})
+    park["shelf"] = sh
+    park["auto_park_disabled"] = True
+    park["auto_park_disabled_reason"] = "47.1 第 2 条 f：搁架没标定（47.3 第 5 条）之前不自动停机"
+    tmp = ppath.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(park, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(ppath)
+    return {"backup": str(bak), "joints": str(jpath), "park": str(ppath)}
+
+
+# =====================================================================
+# 52.2 第 8 条：断电重上电以后核零点没丢
+# =====================================================================
+def check_zero_after_power(q: list | None = None, tol: float = 0.5) -> dict:
+    """读六个位置，和 47.3 第 5 条的 ``parked_q``（手放）逐颗比，≤0.5° 算过，写进会话。
+
+    q 不给就调用方自己去读（执行器零扭矩读完再传进来）。
+    """
+    _assert_metal_config()
+    # 52.6 第 1 条：读**真实**的 park.json（不经 load_park 的缓存/合并）
+    park = json.loads((Path(cfgmod.CONFIG_DIR) / "park.json").read_text(encoding="utf-8"))
+    from arm.executor import _parked_q_list  # 52.2 第 7 条：{"q": [...]} 和旧版的 {"list": [...]} 都认
+    parked = _parked_q_list(park)
+    if not parked:
+        raise CalibError("park.json 里没有 parked_q（47.3 第 5 条还没存“手放”读数）：先做第 5 条")
+    if q is None:
+        raise CalibError("没有读数")
+    q = [float(v) for v in q]
+    diffs = {f"J{i+1}": round(abs(float(a) - float(b)), 3)
+             for i, (a, b) in enumerate(zip(q, parked))}
+    worst = max(diffs.values()) if diffs else None
+    return {"ok": bool(worst is not None and worst <= float(tol)), "tol_deg": float(tol),
+            "q": [round(v, 3) for v in q], "parked_q": [float(v) for v in parked],
+            "diffs_deg": diffs, "max_diff_deg": worst}
+
+
+# =====================================================================
+# 小工具
+# =====================================================================
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _cfg_offset(joint: str) -> float:
+    try:
+        return float(load_joint_configs()[joint].offset_deg or 0.0)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _parked_q_of(park: dict) -> list[float] | None:
+    """52.2 第 9 条：清空前的“手放”读数（{"q": [...]} 和旧版 {"list": [...]} 都认）。"""
+    pq = (park or {}).get("parked_q")
+    if isinstance(pq, dict):
+        for k in ("q", "list"):
+            if isinstance(pq.get(k), (list, tuple)) and len(pq[k]) == 6:
+                return [float(v) for v in pq[k]]
+        return None
+    if isinstance(pq, (list, tuple)) and len(pq) == 6:
+        return [float(v) for v in pq]
+    return None
+
+
+def _design_limits(joint: str) -> list[float]:
+    """§7 的 EEPROM 那一列（配置里的 eeprom_limits_design_deg；没有就用代码里的上限表）。"""
+    try:
+        raw = json.loads((cfgmod.CONFIG_DIR / "joints.json").read_text(encoding="utf-8"))
+        v = ((raw.get("joints") or {}).get(joint) or {}).get("eeprom_limits_design_deg")
+        if v and len(v) == 2:
+            return [float(v[0]), float(v[1])]
+    except Exception:  # noqa: BLE001
+        pass
+    cap = float(EEPROM_CAP_DEG[joint])
+    return [-cap, cap]
+
+
+def _sign_votes(m) -> list:
+    return [[round(float(v), 3), int(st)] for v, st in zip(m.sign_votes, m.sign_steps)]
+
+
+def calib_rec() -> dict:
+    try:
+        raw = json.loads((cfgmod.CONFIG_DIR / "joints.json").read_text(encoding="utf-8"))
+        return dict((raw.get("calibration") or {}).get("_current") or {})
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _patch_calibration_record(joint: str, **kw) -> None:
+    """原子地改 calibration.<关节>（52.1 第 3 条的记录）。每颗独立一块。"""
+    _assert_metal_config()
+    path = cfgmod.CONFIG_DIR / "joints.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    blk = raw.setdefault("calibration", {})
+    rec = blk.get(joint)
+    if not isinstance(rec, dict):
+        rec = {}
+    rec.update(kw)
+    rec["calibrated_by_47_3"] = True
+    rec["record_version"] = 1
+    blk[joint] = rec
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def write_park_calib_direct(executor, h3_mm: float, h4_mm: float,
+                            q: list | None = None) -> dict:
+    """52.2 第 7 条：网页“标定搁架”入口的直接实现。
+
+    - q 不给：依次对六颗做零扭矩读一次位置（不使能也能读；真机 uPD 断电也能读），
+      读完就失能，**不进位置模式**；
+    - 用户输两头长度（H3 那头、H4 那头）；
+    - 当场算、判、存（存的东西见 Calib473.park_calib → _write_park：poses.park、
+      park_taught、parked_q“手放”、名义接住高度、搁架外形、清掉 contact_j4_z）；
+    - --arm old 时拒绝（52.2 第 7 条）。
+    """
+    _assert_metal_config()
+    ex = executor
+    if q is None:
+        if ex.bus is None:
+            raise CalibError("还没连接：先连上（mock 或真机）")
+        q = []
+        for n in ex.robot.joint_names:
+            mm = ex.bus.motors.get(n)
+            p = mm.pos_turns(timeout=0.25, retries=2) if mm is not None else None
+            if p is None:
+                raise CalibError(f"{n} 读不到位置（零扭矩读一次）")
+            q.append(float(p) * DEG_PER_MOTOR_TURN)
+    res = park_calib_mod.compute_park(q, float(h3_mm), float(h4_mm))
+    if not res["verdict"]["ok"]:
+        return {"ok": False, "result": res,
+                "msg": "搁架标定有一条判据不过：什么都不存\n" + "\n".join(res["verdict"]["lines"])}
+    path = Path(cfgmod.CONFIG_DIR) / "park.json"
+    base = json.loads(path.read_text(encoding="utf-8"))
+    poses = dict(base.get("poses") or {})
+    poses["park"] = [round(float(q[0]), 4), round(float(q[1]), 4),
+                     round(float(q[2]), 4), 90.0, 0.0, 0.0]
+    base["poses"] = poses
+    base["park_taught"] = True
+    base["park_taught_at"] = _now()
+    base["park_taught_source"] = "47.3 第 5 条 e：手放读数（用户把臂放到搁架上）"
+    base["park_side"] = -1 if float(q[0]) < 0 else 1
+    base["parked_q"] = {"q": [round(float(v), 4) for v in q],
+                        "source": "手放（47.3 第 5 条 a）", "ts": _now()}
+    base["nominal_contact_j4_z"] = res["seat_j3_axis_z"]
+    base["nominal_contact_j4_z_source"] = "47.3 第 5 条 e：用臂标定的接住高度"
+    base["contact_j4_z"] = None
+    base["contact_j4_z_at"] = ""
+    sh = dict(base.get("shelf") or {})
+    sh.update({"height": res["top_z"], "center": res["center"],
+               "u_floor_z": res["u_floor_z"], "seat_axis_z": res["seat_j3_axis_z"],
+               "rotate_deg": res.get("rotate_deg", 0.0),
+               "place_lines": {"center_x": res["center"][0],
+                               "end_faces_y": [res["y_range_mm"][0], res["y_range_mm"][1]]},
+               "_calibrated_47_3": True,
+               "_source": "47.3 第 5 条 e：用臂标定（q1…q6 手放读数 + 两头长度）"})
+    base["shelf"] = sh
+    base["auto_park_disabled"] = False
+    base["auto_park_disabled_reason"] = ("47.1 第 2 条 f / 52.3 第 4 条：搁架标定完以后，"
+                                         "空闲 10 分钟回零位等待（金属臂）")
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(base, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    ex.park_cfg = base
+    try:
+        ex._log_cfg_write("park.json", "parked_q / nominal_contact_j4_z / poses.park",
+                          None, poses.get("park"), "47.3 第 5 条 搁架标定")
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": True, "result": res, "park": str(path)}
+
+
+
+def calibrate_all_mock(j4_has_stop: bool = True) -> dict:
+    """52.6 第 1 条：在**临时目录里的配置**上，用 47.3 工具自己的写盘函数生成一份“已标定”。
+
+    只给自检用（自检把 cfgmod.CONFIG_DIR 指向临时目录再调它）。不碰真电机：
+    每个关节按 §7 的设计行程造一组记录（sign = +1、offset 0、EEPROM 限位 = §7 和
+    行程取较窄、零点日期今天），全部经过 _patch_calibration_record + _patch_drive_fields。
+    """
+    _assert_metal_config()
+    today = _dt.date.today().isoformat()
+    for n in ("J1", "J2", "J3", "J4", "J5", "J6"):
+        design = _design_limits(n)
+        mech = joint_mech(n, j4_has_stop)
+        travel = (2 * mech["design_deg"] if mech["design_deg"] else 350.0)
+        lim = limits_from_measure(n, travel, j4_has_stop=j4_has_stop)
+        _patch_calibration_record(
+            n, sign=1, sign_votes=[[0.0, 1], [15.0, 1]],
+            zero_method="中点（两头机械限位）" if mech["design_deg"] else "目测（§2）",
+            zero_date=today, zero_midpoint_deg=0.0, zero_offset_deg=0.0,
+            zero_eeprom_at=_now(), offset_deg=0.0, offsets="47.3 第 3 条 d（复测两头）",
+            offset_at=_now(),
+            eeprom_limits_deg=lim["eeprom_deg"], eeprom_turns=list(
+                limits_turns(n, lim["eeprom_deg"][0], lim["eeprom_deg"][1], sign=1, offset=0.0)),
+            eeprom_readback=list(
+                limits_turns(n, lim["eeprom_deg"][0], lim["eeprom_deg"][1], sign=1, offset=0.0)),
+            eeprom_written_at=_now(),
+            soft_limits_deg=lim["soft_deg"], safe_limits_deg=lim["safe_deg"],
+            travel_deg=travel, first_pair={"q_plus": travel / 2, "q_minus": -travel / 2,
+                                           "travel_deg": travel, "midpoint_deg": 0.0},
+            remeasure={"q_plus_new": travel / 2, "q_minus_new": -travel / 2,
+                       "travel_new_deg": travel, "travel_first_deg": travel,
+                       "repeat_diff_deg": 0.0, "offset_deg": 0.0, "ok": True,
+                       "problems": []},
+            _selfcheck_generated=True)
+        patch_joint(n, sign=1, sign_checked=True, offset_deg=0.0,
+                    eeprom_limits_deg=[_r2(lim["eeprom_deg"][0]), _r2(lim["eeprom_deg"][1])],
+                    soft_limits_deg=[_r2(lim["soft_deg"][0]), _r2(lim["soft_deg"][1])],
+                    safe_limits_deg=[_r2(lim["safe_deg"][0]), _r2(lim["safe_deg"][1])],
+                    zero_date=today, eeprom_source="52.6 第 1 条 自检生成（临时目录）")
+    st = calibration.status()
+    return {"done": st["done"], "missing": st["missing"]}

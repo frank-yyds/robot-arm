@@ -90,11 +90,22 @@ class Fence:
             for row in self.custom_bodies:
                 name, link = str(row["name"]), str(row["link"])
                 origin = z[link]
+                # 52.5 第 3 条：每颗可以带自己的半径（例如按“电机圆柱”算的 J5/J6 用
+                # wrist.motor_cylinder_r_mm = 28.7），不再只有一份全局半径
+                r_spot = float(row.get("r") or 0.0)
+                # 52.5 第 3 条：围栏体的 p0/p1 是**零位时 B 系的绝对坐标**（和原来旧臂那份
+                # 一样），直接当 link 局部坐标用——零位时各 link 和 B 系平行、但原点不同
+                # （link4 原点在 J4 轴上 z 521.2），这里**不能**再减 zero_origins。
+                p0_b = np.asarray(row["p0"], float)
+                p1_b = np.asarray(row["p1"], float)
+                if bool(row.get("skip_ground_check", False)):
+                    ground = False
+                else:
+                    ground = bool(row.get("ground", True))
                 out.append(Body(name, link,
-                                np.asarray(row["p0"], float) - origin,
-                                np.asarray(row["p1"], float) - origin,
-                                float(row["r"]),
-                                ground=bool(row.get("ground", True)),
+                                p0_b,
+                                p1_b,
+                                r_spot, ground=ground,
                                 reach=bool(row.get("reach", True))))
             return out
         # (name, link, p0_B zero pose, p1_B, radius)
@@ -160,16 +171,19 @@ class Fence:
             Tb = frames[b.link]
             p0 = Tb[:3, :3] @ b.p0_local + Tb[:3, 3]
             p1 = Tb[:3, :3] @ b.p1_local + Tb[:3, 3]
+            # 41.1：金属臂的围栏体是 PC 按圆柱给的（§6），全套管端点的 480 水平距离会误报，
+            # 这一套只按 §9 第 4 条查“手腕到 J1 轴 ≤490”（下面那一行，两套都查）。
             if b.ground:
                 g = min(p0[2], p1[2]) - b.radius
                 min_ground = min(min_ground, g)
+            # 52.5 第 3 条：这个 continue 原来放在累加之后，等于不起作用。挪到离地之后再判：
+            # 两套围栏体都照上面的离地规则；金属臂这一套不参加旧臂那套“每个端点 ≤480”
+            # （41.1：只查手腕到 J1 轴 ≤490，在下面），reach 只作记录。
+            if self.custom_bodies:
+                continue
             if b.reach:
                 for p in (p0, p1):
                     max_reach = max(max_reach, math.hypot(p[0], p[1]))
-            # 41.1：金属臂的围栏体是 PC 按圆柱给的（§6），全套管端点的 480 水平距离会误报，
-            # 这一套只按 §9 第 4 条查“手腕到 J1 轴 ≤490”（下面那一行，两套都查）。
-            if self.custom_bodies:
-                continue
 
         # 探针是工具，不参加“运动件离地 25 mm”（TCP 另有 20/5 mm 规则）；
         # 探针锥面最低点只作为显示用的参考值，见 probe_min_z()。

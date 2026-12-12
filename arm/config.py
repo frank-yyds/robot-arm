@@ -23,6 +23,10 @@ CONFIG_DIR = ROOT / "config"
 URDF = ROOT / "urdf" / "gluon_2l6_4l3.urdf"
 PARK = CONFIG_DIR / "park.json"
 WEB_DIR = ROOT / "web"
+# 52.2 第 9 条：47.3“从零开始”清空配置之前，整份备份放这里（项目外，不占配置目录）。
+# 自检把 ROBOT_ARM_BACKUP_DIR 指到临时目录。
+BACKUP_DIR = Path(os.environ.get("ROBOT_ARM_BACKUP_DIR")
+                  or "~/robot-arm-data/配置备份").expanduser()
 RUNS_DIR = ROOT / "runs"
 MODELS_DIR = ROOT / "models"
 
@@ -34,6 +38,8 @@ MACHINES = {            # 名字 → (配置目录, URDF, 停机/搁架文件)
               CONFIG_DIR / "metal" / "park.json"),
 }
 MACHINE = "old"          # 由 select() 按环境变量填；没有 select() 过就按旧臂（老脚本用）
+# 52.5 第 8 条：这些是执行器自己写的运行时状态，配置改动监控不看它们
+RUNTIME_FILES = {"park_state.json", "disabled_latch.json"}
 MACHINE_SELECTED = False
 
 
@@ -90,7 +96,16 @@ def load_tcp() -> dict:
 
 
 def load_executor() -> dict:
-    return load_json(CONFIG_DIR / "executor.json", {})
+    """执行器配置（52.5 第 1 条：两套都从 config/executor.json 读，和哪套臂无关）。"""
+    return load_json(executor_path(), {})
+
+
+def executor_path() -> Path:
+    """52.5 第 1 条：executor.json 里是 ECB 地址、端口、目录这些，**和哪套臂无关**，
+    两套都从 config/executor.json 读。以前金属臂去 config/metal/ 找，找不到就全用
+    代码默认值（control_stale_s 变成 3.0，47.3 每个确认框都可能把校准会话踢掉）。"""
+    return CONFIG_DIR.parent / "executor.json"
+
 
 
 def load_park() -> dict:
@@ -141,6 +156,9 @@ def config_dir_shas() -> dict:
     try:
         for f in sorted(Path(CONFIG_DIR).glob("*")):
             if f.is_file() and not f.name.endswith((".tmp",)):
+                # 52.5 第 8 条：执行器自己的运行时文件不算配置
+                if f.name in RUNTIME_FILES:
+                    continue
                 key = f.name if MACHINE == "old" else f"{MACHINE}/{f.name}"
                 try:
                     out[key] = _sha(f)
@@ -176,6 +194,8 @@ def config_versions() -> dict:
         "park_sha": _sha(PARK),
         "joints_version": load_joints().get("version", ""),
         "tcp_version": load_tcp().get("version", ""),
+        # 52.5 第 1 条：执行器读的是哪个 executor.json（两套都读 config/executor.json）
+        "executor_json": str(executor_path()),
     }
 
 

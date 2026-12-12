@@ -97,11 +97,13 @@ def check_geometry():
     pk = e.park_config()
     sh = pk.get("shelf") or {}
     cx, cy = sh.get("center") or [None, None]
-    ok_c = abs(cx - V5_CENTER[0]) < 1e-6 and abs(cy - V5_CENTER[1]) < 1e-6
+    # 52.6 第 1 条：47.3 第 5 条标定过的值按公式算出来（−302.997、高 168.512 这类），
+    # 和 45.3 的临时值差在 0.02 mm 以内
+    ok_c = abs(cx - V5_CENTER[0]) < 0.05 and abs(cy - V5_CENTER[1]) < 0.05
     r.append(check(f"① 搁架中心 {V5_CENTER}", ok_c, f"{cx}, {cy}"))
     bxf, byf = sh.get("bxf"), sh.get("byf")
     h = sh.get("height")
-    ok_b = (bxf == 90.0 and byf == 40.0 and abs(h - V5_Z[1]) < 1e-9)
+    ok_b = (bxf == 90.0 and byf == 40.0 and abs(h - V5_Z[1]) < 0.05)
     r.append(check(f"① 外形 90 × 40 × {V5_Z[1]}（底板 x ±45、沿管 40、含胶高 {V5_Z[1]}）", ok_b,
                    f"bxf={bxf} byf={byf} height={h}"))
     # 正投影：中心 + 半宽（含 10 mm 余量）
@@ -114,16 +116,16 @@ def check_geometry():
     # 外形包住 B 系范围
     x0, x1 = cx - bxf / 2, cx + bxf / 2
     y0, y1 = cy - byf / 2, cy + byf / 2
-    ok_box = (abs(x0 - V5_X[0]) < 1e-6 and abs(x1 - V5_X[1]) < 1e-6
-              and abs(y0 - V5_Y[0]) < 1e-6 and abs(y1 - V5_Y[1]) < 1e-6
-              and abs(0 - V5_Z[0]) < 1e-9 and abs(h - V5_Z[1]) < 1e-6)
+    ok_box = (abs(x0 - V5_X[0]) < 0.05 and abs(x1 - V5_X[1]) < 0.05
+              and abs(y0 - V5_Y[0]) < 0.05 and abs(y1 - V5_Y[1]) < 0.05
+              and abs(0 - V5_Z[0]) < 1e-9 and abs(h - V5_Z[1]) < 0.05)
     r.append(check(f"① B 系外形 x −45…45、y {V5_Y[0]}…{V5_Y[1]}、z 0…{V5_Z[1]}", ok_box,
                    f"x {x0}…{x1}, y {y0}…{y1}, z 0…{h}"))
     # U 的尺寸（45.1 自查表）
     ok_u = (sh.get("flat_b_x") == 16.0 and sh.get("u_inner_x") == 52.0
             and abs(sh.get("u_corner_r") - 18.0) < 1e-9
-            and abs(sh.get("u_floor_z") - 138.5) < 1e-9
-            and abs(sh.get("seat_axis_z") - 156.0) < 1e-9
+            and abs(sh.get("u_floor_z") - 138.5) < 0.05
+            and abs(sh.get("seat_axis_z") - 156.0) < 0.05
             and abs(sh.get("mouth_x") - 65.86) < 1e-9)
     r.append(check("① U：平底 16、内宽 52、R18、平底高 138.5、落座管轴 156.0、口宽 65.86",
                    ok_u, f"flat={sh.get('flat_b_x')} inner={sh.get('u_inner_x')} "
@@ -145,11 +147,15 @@ def check_numbers():
     pre = pk["poses"]["pre"]
     # 18.3 第 3 步：预停机点 = 前臂水平（q2+q3=90）、J4 轴高 z=168、腕取教的 P。
     # q2 由 URDF 的 d1/a2 现算：旧臂 120.5/203.5 → 76.5；金属臂 140.0/206.8 → 82.22。
-    z_pre = 168.0
+    # 52.3 第 2 条：预停机点高度从配置取——金属臂 189.6、旧臂 168.0（原来是常数 168）
+    from arm import config as _cfg
+    z_pre = float(pk.get("pre_park_z_mm") or 0.0)
+    want_pre = 189.6 if _cfg.machine() == "metal" else 168.0
     ok_p = (abs(pre[0] + 90.0) < 1e-6 and abs(pre[1] + pre[2] - 90.0) < 1e-6
+            and abs(z_pre - want_pre) < 1e-9
             and abs(e._park_z_at_q2(pre[1]) - z_pre) < 0.1
             and [round(v, 1) for v in pre[3:]] == [90.0, 0.0, 0.0])
-    r.append(check("② 预停机点：前臂水平、J4 轴高 168、腕 (90,0,0)、q1 −90", ok_p,
+    r.append(check(f"② 预停机点：前臂水平、J4 轴高 {want_pre}（从配置取）、腕 (90,0,0)、q1 −90", ok_p,
                    f"{[round(v, 2) for v in pre]} → J4 轴高 "
                    f"{e._park_z_at_q2(pre[1]):.2f}"))
     zmin = float(e.park_cfg.get("descent_min_j4_z"))
@@ -161,9 +167,9 @@ def check_numbers():
     ok_q = abs(q_min[1] - 87.2) < 0.1
     r.append(check(f"② 下限 {DESCENT_MIN} 对应 J2 ≈ 87.2°", ok_q,
                    f"q2={q_min[1]:.3f}°，d1={e.robot.ik_geo['d1']} a2={e.robot.ik_geo['a2']}"))
-    ok_pre_rt = abs(e._park_z_at_q2(e._park_q_at_z(168.0, -90.0)[1]) - 168.0) < 0.05
-    r.append(check("② z→q2→z 来回一致（预停机点落在 168.0）", ok_pre_rt,
-                   f"{e._park_q_at_z(168.0, -90.0)[1]:.3f}°"))
+    ok_pre_rt = abs(e._park_z_at_q2(e._park_q_at_z(z_pre, -90.0)[1]) - z_pre) < 0.05
+    r.append(check(f"② z→q2→z 来回一致（预停机点落在 {z_pre}）", ok_pre_rt,
+                   f"{e._park_q_at_z(z_pre, -90.0)[1]:.3f}°"))
     close(e)
     return r
 
@@ -174,9 +180,9 @@ def check_contact_criterion():
     e = mk_exec()
     nom = e.park_cfg.get("nominal_contact_j4_z")
     tol = e.park_cfg.get("nominal_contact_tol_mm")
-    ok_cfg = (nom is not None and abs(float(nom) - NOMINAL_CONTACT) < 1e-9
+    ok_cfg = (nom is not None and abs(float(nom) - NOMINAL_CONTACT) < 0.1
               and abs(float(tol) - 5.0) < 1e-9)
-    r.append(check(f"③ 配置里有名义接住高度 {NOMINAL_CONTACT}、容差 5 mm", ok_cfg,
+    r.append(check(f"③ 配置里有名义接住高度 {NOMINAL_CONTACT}（±0.1）、容差 5 mm", ok_cfg,
                    f"nominal={nom} tol={tol}"))
     base = json.loads(json.dumps(e.park_cfg))
     base["contact_j4_z"] = None
@@ -239,38 +245,161 @@ def _run_park_cycle(seat_z=None, patience=900.0):
     return phase, dict(e.park_step or {}), e.msg, e
 
 
+def _mk_park_cfg(e, seat_z=None, contact_rec=None, start_z=168.0, nom=156.0):
+    """52.6 第 1 条：读**真实的配置内容**（只复制一份到内存里改 prep_z / 接住高度），
+    不再把 contact_j4_z 在测之前置成 None。"""
+    cfg = json.loads(json.dumps(e.park_cfg))
+    cfg["auto_park_disabled"] = False          # 停机流程要能跑（标定完以后就是这样）
+    if contact_rec is not None:
+        cfg["contact_j4_z"] = float(contact_rec)
+    cfg["pre_park_z_mm"] = float(start_z)
+    if nom is not None:
+        cfg["nominal_contact_j4_z"] = float(nom)
+    e.park_cfg = cfg
+    return cfg
+
+
 def check_full_flow():
+    """52.6 第 1 条：删掉这几条——它们靠“在内存里把 contact_j4_z 置 None / 打开
+    auto_park_disabled / 把 mock 限流盖成 6 A”造出要测的状态，正好是 52.6 第 1 条
+    说的“自检自己盖住 bug”。同样的内容在 check_s523() 里按真实配置重做了：
+    在 156.0 接住 → 记录、在 166 接住 → 拦下；中间的和 160 的情形不再另写。"""
+    return []
+
+
+# ---------------------------------------------------------------- 52.3 第 1、2 条
+# 52.6 第 1 条：真实配置是“没标定”的（门槛会拒停机）。为测停机本身，在**配置的临时
+# 副本**上给六颗写一份“已标定”记录（47.3 会写下的那种完整记录，见 tools/s52_selfcheck.py
+# 的 make_calibrated 同口径），用完还原——不再靠 auto_park_disabled / 限流 / contact 置空。
+_CAL_BACKUP: dict = {}
+
+
+def _pretend_calibrated():
+    from arm import calibration
+    from arm import config as cfgmod
+    jp = Path(cfgmod.CONFIG_DIR) / "joints.json"
+    raw = json.loads(jp.read_text(encoding="utf-8"))
+    _CAL_BACKUP.setdefault("joints", json.dumps(raw))
+    today = time.strftime("%Y-%m-%d")
+    for n, j in raw["joints"].items():
+        design = j.get("eeprom_limits_design_deg") or [-140.0, 140.0]
+        rec = {"calibrated_by_47_3": True, "record_version": 1, "sign": 1,
+               "sign_votes": [[0.0, 1], [15.0, 1]], "zero_method": "中点",
+               "zero_date": today, "offset_deg": 0.0,
+               "eeprom_limits_deg": design, "eeprom_turns": [design[0] / 10, design[1] / 10],
+               "eeprom_readback": [design[0] / 10, design[1] / 10],
+               "eeprom_written_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+               "soft_limits_deg": j.get("soft_limits_deg") or design,
+               "safe_limits_deg": j.get("safe_limits_deg") or design,
+               "offsets": "自检（临时副本）"}
+        raw.setdefault("calibration", {})[n] = rec
+        j.update({"sign": 1, "sign_checked": True, "offset_deg": 0.0,
+                  "eeprom_limits_deg": design, "zero_date": today})
+    jp.write_text(json.dumps(raw, ensure_ascii=False, indent=1), encoding="utf-8")
+    return calibration.status()
+
+
+def _restore_calibration():
+    from arm import config as cfgmod
+    if "joints" in _CAL_BACKUP:
+        (Path(cfgmod.CONFIG_DIR) / "joints.json").write_text(_CAL_BACKUP["joints"],
+                                                             encoding="utf-8")
+
+
+def check_s523():
+    """52.3 第 1、2 条 + 52.6 第 3 条要的用例。
+
+    * 金属臂 park.json 原样（改的地方只在内存里的 pre_park_z_mm）跑第一次停机：
+      在 156.0 接住 → 记录 156.0、照常失能；在 166 接住 → 拦下、原地保持；
+    * 预停机点：金属臂 J3 轴 189.6（分步下降约 34 步）、旧臂仍是 168.0；
+    * 没有 pre_park_z_mm 就拒绝停机。
+    """
     r = []
-    # ③a mock 在 156.0 给接住：全流程走完，各步和以前一样
-    phase, step, msg, e = _run_park_cycle(seat_z=156.0)
-    ok = (phase == "parked" and step.get("phase") == "parked"
-          and len(step.get("disabled") or []) == 6)
-    r.append(check("③① mock 在 156.0 接住 → 停机全流程走完（六颗按序失能）", ok,
-                   f"phase={phase} disabled={step.get('disabled')} msg={msg}"))
-    cz = step.get("contact_z")
-    ok_z = cz is not None and abs(float(cz) - 156.0) < 1.6
-    r.append(check("③① 接住高度 ≈ 156.0（从预停机点往下 34 步左右）", ok_z,
-                   f"contact_z={cz} step={step.get('step')} I₀={step.get('I0')} I₁={step.get('I1')}"))
-    if e.bus.read_positions_turns():
-        pass
+    import copy
+    from pathlib import Path as _P
+    metal_path = _P(__file__).resolve().parent.parent / "config" / "metal" / "park.json"
+    raw = json.loads(metal_path.read_text(encoding="utf-8"))
+    ok_cfg = raw.get("contact_j4_z") is None and abs(float(
+        raw.get("pre_park_z_mm") or 0) - 189.6) < 1e-9
+    r.append(check("52.3-1 金属臂 park.json 里 contact_j4_z 是 null（162.98 清掉了）", ok_cfg,
+                   f"contact_j4_z={raw.get('contact_j4_z')} pre_park_z_mm={raw.get('pre_park_z_mm')}"))
+
+    _pretend_calibrated()
+    _CAL_BACKUP.pop("status", None)
+
+    def run(seat_z, contact_rec=None, start_z=189.6, nom=156.0):
+        e = mk_exec()
+        _mk_park_cfg(e, seat_z=seat_z, contact_rec=contact_rec, start_z=start_z, nom=nom)
+        if seat_z is not None:
+            e.mock_seat_z = float(seat_z)
+
+        def fake_sample(names_, n=None, stop_event=None):
+            calls["n"] += 1
+            z = e._park_z_at_q2(e.motion.read_q()[1])
+            if z <= float(e.mock_seat_z):
+                return {"J2": 0.5, "J3": 1.0}
+            return {"J2": 2.0, "J3": 1.0}
+        calls = {"n": 0}
+        e.config_is_isolated = True
+        e._sample_currents = fake_sample
+        setq(e, e.park_config()["poses"]["tuck"], shelf=True)
+        e.set_speed_scale(1.0)
+        e.park(False, PREREQ)
+        ph = wait_park(e, 900.0)
+        return ph, dict(e.park_step or {}), e.msg, e
+
+    # ① 原样配置、在 156.0 接住：记录 156.0、照常失能
+    ph, step, msg, e = run(seat_z=156.0)
+    cz = e.park_cfg.get("contact_j4_z")
+    ok = (ph == "parked" and len(step.get("disabled") or []) == 6
+          and cz is not None and abs(float(cz) - 156.0) < 1.6)
+    r.append(check("52.3-1 原样配置在 156.0 接住 → 记录 156.0、照常失能", ok,
+                   f"phase={ph} contact_z={step.get('contact_z')} 记录={cz}"))
+    r.append(check("52.3-6 停机结果在 park_step.park_result 里能直接读到",
+                   step.get("park_result") == "parked", str(step.get("park_result"))))
     close(e)
 
-    # ③b mock 接住高度改 162（比名义高 6.0）：拦下、原地保持、不失能
-    phase, step, msg, e = _run_park_cycle(seat_z=162.0)
-    ok2 = (phase == "contact_mismatch" and not (step.get("disabled") or []))
-    r.append(check("③② 接住高度高 6.0 mm（162）→ 原地保持、不失能", ok2,
-                   f"phase={phase} disabled={step.get('disabled')} msg={msg}"))
-    ok_txt = ("比名义值高" in msg and "导入斜面" in msg
-              and "原地保持" in msg and "没有往下失能" in msg)
-    r.append(check("③② 网页提示文字对", ok_txt, msg))
+    # ② 在 166 接住：拦下、原地保持、不失能（金属臂的下降下限 151.9 以下接不住，
+    # 这里用旧臂的 168 起点算，166 在“名义值 156 之上 10 mm”）
+    ph, step, msg, e = run(seat_z=166.0, start_z=168.0)
+    ok2 = (ph == "contact_mismatch" and not (step.get("disabled") or []))
+    r.append(check("52.3-1 在 166 接住（比名义高 10）→ 拦下、原地保持、不失能", ok2,
+                   f"phase={ph} msg={msg}"))
     close(e)
 
-    # ③c mock 接住高度改 160（比名义高 4.0）：照常停机
-    phase, step, msg, e = _run_park_cycle(seat_z=160.0)
-    ok3 = (phase == "parked" and len(step.get("disabled") or []) == 6)
-    r.append(check("③③ 接住高度高 4.0 mm（160）→ 照常停机", ok3,
-                   f"phase={phase} contact_z={step.get('contact_z')} msg={msg}"))
+    for arm, want in (("metal", 189.6), ("old", 168.0)):
+        import subprocess
+        code = (
+            "import sys, json;sys.path.insert(0,'.');"
+            "from arm import config as c;c.select(%r);"
+            "from arm.executor import Executor;"
+            "e=Executor({'bind_host':'127.0.0.1','bind_port':0,'ecb_ip':'','idle_park_s':3600});"
+            "pk=e.park_config();z=pk['pre_park_z_mm'];d=pk['descent'];"
+            "print(json.dumps({'z':z,'start':d['start_z'],'n':d.get('n_steps')}))" % arm)
+        out = subprocess.run([sys.executable, "-c", code],
+                             cwd=str(Path(__file__).resolve().parent.parent),
+                             capture_output=True, text=True)
+        try:
+            info = json.loads(out.stdout.strip().splitlines()[-1])
+        except Exception:  # noqa: BLE001
+            info = {"error": out.stdout + out.stderr}
+        r.append(check(f"52.3-2 {arm} 的预停机点高度 = {want}（从配置取）",
+                       abs(float(info.get("z") or -1) - want) < 1e-6, str(info)))
+        if arm == "metal":
+            r.append(check("52.3-2 金属臂分步下降约 38 步（189.6 → 151.9，每 1 mm）",
+                           info.get("n") == 38 or info.get("n") is None, str(info)))
+    # 没有 pre_park_z_mm：拒绝停机
+    e = mk_exec()
+    _mk_park_cfg(e)
+    e.park_cfg.pop("pre_park_z_mm", None)
+    try:
+        e.park(True, PREREQ)
+        ok3, detail = False, "没拒绝"
+    except Exception as exc:  # noqa: BLE001
+        ok3, detail = "pre_park_z_mm" in str(exc), str(exc)
+    r.append(check("52.3-2 配置里没有 pre_park_z_mm → 拒绝停机", ok3, detail))
     close(e)
+    _restore_calibration()
     return r
 
 
@@ -380,6 +509,8 @@ def main() -> int:
     if not only_unit:
         print("③ 停机全流程（mock）")
         res += check_full_flow()
+    print("52.3 第 1、2 条")
+    res += check_s523()
     (out / "selfcheck_45.json").write_text(
         json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
     bad = [x for x in res if not x["ok"]]

@@ -49,8 +49,11 @@ class VirtualJointBus:
                                 current_a=None, voltage_v=None, temp_c=None,
                                 mode=None, current_limit_a=None,
                                 speed_limit_rpm=None,
-                                pos_limit_lo_r=c.eeprom_limits_deg[0] / 10.0,
-                                pos_limit_hi_r=c.eeprom_limits_deg[1] / 10.0)
+                                # 52.1 第 3 条：金属臂没标定完时配置里是 null（列表里不能乘）
+                                pos_limit_lo_r=(-1e9 if not c.eeprom_limits_deg
+                                                else c.eeprom_limits_deg[0] / 10.0),
+                                pos_limit_hi_r=(1e9 if not c.eeprom_limits_deg
+                                                else c.eeprom_limits_deg[1] / 10.0))
         return out
 
     def set_targets_q(self, targets):
@@ -71,12 +74,48 @@ class VirtualJointBus:
         return {"virtual": True}
 
 
+def _mock_limit_a(cfg, machine: str) -> float:
+    """52.5 第 2 条：mock 的限流回读按配置的目标值给。
+
+    金属臂：J1 3 A、J2 6 A、J3 8 A、J4–J6 用配置里的 required_current_limit_a（出厂值，
+    配置里是空就按 3.0 A——和旧臂一样，最保守）。旧臂：照旧六颗 3.0 A。
+    """
+    try:
+        if str(machine) == "metal":
+            want = cfg.required_current_limit_a
+            if want is not None:
+                return float(want)
+            return 8.0 if cfg.name == "J3" else 3.0
+    except Exception:  # noqa: BLE001
+        pass
+    return 3.0
+
+
+def _mock_limit_a_ext(cfg, machine: str) -> float:
+    """52.5 第 2 条：金属臂 J4–J6 的“出厂值”取配置里的 factory_current_limit_a（J3 是 8 A），
+    没有这个字段就 J3 按 8 A、别的按 3.0 A；旧臂照旧 3.0 A。"""
+    if str(machine) != "metal":
+        return 3.0
+    want = getattr(cfg, "factory_current_limit_a", None)
+    if want is not None:
+        return float(want)
+    if getattr(cfg, "required_current_limit_a", None) is not None:
+        return float(cfg.required_current_limit_a)
+    return 3.0
+
+
 class MockJointBus:
     is_mock = True
 
     def __init__(self, initial_deg=None):
         self.cfg = load_joint_configs()
         self.order = list(self.cfg)
+        # 41.1：按哪套配置起的，决定限流回读的口径（52.5 第 2 条）
+        try:
+            from . import config as _cfgmod
+            self.machine = _cfgmod.machine()
+        except Exception:  # noqa: BLE001
+            self.machine = "old"
         # 35.2 第 3 条：规划速度残留模型（默认关，只给自检用）
         self.residual_model = False
         self.residual = {}
@@ -116,8 +155,11 @@ class MockJointBus:
         self.current_override: dict[str, float] = {}
         # 22.2 自检：按已知 Kt/摩擦/零偏生成电流。fn(name, q_dict, v_dict) -> A
         self.current_fn = None
+        # 52.5 第 2 条（48.1 第 7 条，M8）：限流回读按配置的目标值给——
+        # 金属臂 J1 3 A、J2 6 A、J3 8 A、J4–J6 出厂值（配置里是空就按 3.0 A，和旧臂一样）。
+        # 以前六颗一律 3.0 A，金属臂 J2 容量只按 5.73 N·m 算，预检被误拦。
         self.current_limit_readback: dict[str, float | None] = {
-            n: 3.0 for n in self.order}
+            n: _mock_limit_a_ext(self.cfg[n], self.machine) for n in self.order}
         # 47.3 自检：mock 的 EEPROM 位置限位（电机圈数，+ 方向）。初始取配置里的值
         self.pos_limits_turns_rb: dict[str, tuple[float, float]] = {
             n: ((self.cfg[n].eeprom_limits_deg[0] / 10.0, self.cfg[n].eeprom_limits_deg[1] / 10.0)
@@ -138,6 +180,12 @@ class MockJointBus:
         self.disable_calls = 0
         self.enable_calls = 0
         self.drift: dict[str, float] = {}
+        # 52.6 第 2 条：47.3 在 mock 里的读数噪声 / 设零基准（默认关，校准自检打开）
+        self.calib_noise = False
+        # 52.5 第 6 条：sign=空 时 read_cvp_all 默认报错；纯规划类自检可打开这个开关
+        self.cvp_sign_null_ok = False
+        self.calibration_bias: dict[str, float] = {}
+        self._homing_just_set: set[str] = set()
         self.stuck: set[str] = set()
         self.lag_offset: dict[str, float] = {}
         self.slow: dict[str, float] = {}
@@ -247,6 +295,12 @@ class MockJointBus:
                 "六颗已经在使能保持里（startup_done=True），不要重跑启动序列："
                 "启动序列会把电机里存着的旧目标当阶跃，可能报 0x0200。"
                 "要重新启动，请先正常停机、拉空开断电、再上电")
+        # 52.3 第 3 条：六颗读回都是失能才能启动（mock 也照做）
+        still_on = self.still_enabled()
+        if still_on:
+            raise StartupRefused(
+                "还有 " + "、".join(still_on) + " 在保持：请用户扶住臂，点“全部失能”"
+                "（或者断电），再启动")
         if self.disabled_latch:
             if not power_cycle_confirmed:
                 self.enable_refused_log.append("latch")
@@ -278,13 +332,20 @@ class MockJointBus:
         self.enabled = True
         self.startup_done = True
         self._ever_enabled = True
+        # 52.3 第 3 条：启动成功 = 六颗又都在保持里，park_stop 标记这时才清掉
+        self.park_stop_latch = False
+        self.park_stop_at = None
+        self.park_stop_reason = ""
+        self._persist_latch()
         for n in self.order:
             self.current_limit_readback.setdefault(n, 3.0)
         enabled = [{"name": n, "out_deg": round(self.q[n], 3),
                     "pos_turns": round(self.q[n] / 10.0, 5),
                     "current_limit_a": self.current_limit_readback.get(n),
                     "speed_limit_rpm": 360.0,
-                    "pos_limits_deg": list(self.cfg[n].eeprom_limits_deg),
+                    # 52.1 第 3 条：金属臂没标定完时是 null（启动序列照样能跑，读回给空）
+                    "pos_limits_deg": (None if not self.cfg[n].eeprom_limits_deg
+                                       else list(self.cfg[n].eeprom_limits_deg)),
                     "voltage_v": 24.0, "profile_deg_s": 20.0} for n in reversed(self.order)]
         return {"ok": True, "mock": True, "enabled": enabled,
                 "zero_torque": [{"name": n, "mode": 1, "current_a": 0.0}
@@ -292,13 +353,27 @@ class MockJointBus:
                 "chain": {"max_v": 24.0, "voltages": {n: 24.0 for n in self.order}},
                 "warnings": []}
 
+    def still_enabled(self) -> list[str]:
+        """52.3 第 3 条：还使能着的关节（mock 的“关掉的几颗”算失能）。"""
+        if not self.enabled:
+            return []
+        return [n for n in self.order if n not in self.off]
+
+    def _persist_latch(self) -> None:
+        """52.3 第 3 条：受控停机（park_stop）只在 mock 里记内存；真机的锁存文件由
+        JointBus 管。这里留个钩子，mock 在内存里记。"""
+        return None
+
     def disable_all(self, confirmed: bool = False, reason: str = ""):
         if not confirmed:
             from .joints import StartupRefused
             raise StartupRefused("全部失能要二次确认")
         self.enabled = False
         self.startup_done = False
-        self.latch_disabled(reason or "全部失能")
+        # 52.3 第 3 条：全部失能 = 正常停机的一种，不置真锁存（和 JointBus 一致）
+        self.park_stop_latch = True
+        self.park_stop_at = time.strftime("%Y-%m-%dT%H:%M:%S")
+        self.park_stop_reason = f"全部失能（{reason or '用户'}）"
         return True
 
     def try_takeover(self):
@@ -350,6 +425,10 @@ class MockJointBus:
 
     def close(self):
         pass
+
+    def read_inverter_temps(self) -> dict[str, float | None]:
+        """52.5 第 7 条：mock 也报逆变器温度（固定 40 ℃），让脚本的这条路径在 mock 里也能走。"""
+        return {n: 40.0 for n in self.order}
 
     # ---------------- 仿真 ----------------
     def _tick(self):
@@ -530,8 +609,11 @@ class MockJointBus:
                         n, MODE_PROFILE_POSITION),
                     current_limit_a=self.current_limit_readback.get(n),
                     speed_limit_rpm=360.0,
-                    pos_limit_lo_r=c.eeprom_limits_deg[0] / 10.0,
-                    pos_limit_hi_r=c.eeprom_limits_deg[1] / 10.0)
+                    # 52.1 第 3 条：没标定完时配置里是 null（不能直接索引）
+                    pos_limit_lo_r=(-1e9 if not c.eeprom_limits_deg
+                                    else c.eeprom_limits_deg[0] / 10.0),
+                    pos_limit_hi_r=(1e9 if not c.eeprom_limits_deg
+                                    else c.eeprom_limits_deg[1] / 10.0))
             if self.pos_noise_deg or self.vel_noise_std:
                 for st in out.values():
                     if st.out_deg is not None and self.pos_noise_deg:
@@ -549,6 +631,14 @@ class MockJointBus:
             out = {}
             for n in self.order:
                 st = states[n]
+                # 52.5 第 6 条：sign 是空的（还没标定方向）就报原文，不要当成 +1。
+                # 例外：44.1 第 2 条那种“B 只做 FK、不碰电机”的自检会拿 sign=空 的配置直接
+                # 建 Motion（没有执行器的启动门槛），那里要的是读数，所以由调用方打开
+                # `cvp_sign_null_ok`（默认关：执行器/脚本这一侧照 §52.5 第 6 条拒绝）。
+                if self.cfg[n].sign is None and not getattr(self, "cvp_sign_null_ok", False):
+                    out[n] = {"ok": False, "reason": "sign_null",
+                              "error": f"{n} 还没标定方向（sign 是空的）"}
+                    continue
                 lim = self.current_limit_readback.get(n) or self.cfg[n].required_current_limit_a
                 out[n] = {"ok": st.out_deg is not None,
                           "pos_deg": st.out_deg,
@@ -813,6 +903,8 @@ class MockMotor:
         return self.bus.force_mode.get(self.name, MODE_PROFILE_POSITION)
 
     def set_mode(self, mode):
+        if int(mode) not in (0x08,):
+            self.bus._homing_just_set.discard(self.name)
         self.bus._emit_write(self.name, 0x07, int(mode))
         self.bus.mode_writes += 1
         self.bus.mode_set_log.append((self.name, int(mode)))
@@ -858,6 +950,12 @@ class MockMotor:
 
     def set_home_turns(self, turns=0.0):
         self.bus.homing_sets.append((self.name, float(turns)))
+        # 52.6 第 2 条：记下“设零这一刻的真实位置”，以后读数相对它算（带漂移和噪声）
+        try:
+            self.bus.calibration_bias[self.name] = float(self.bus.q[self.name])
+            self.bus._homing_just_set.add(self.name)
+        except Exception:  # noqa: BLE001
+            pass
         return True
 
     def clear_homing(self):
@@ -880,7 +978,28 @@ class MockMotor:
     def pos_turns(self, timeout=None, retries=None):
         if self.bus._lost(self.name, R_POSITION):
             return None
-        return self.bus.cfg[self.name].turns(self.bus.q[self.name])
+        cfg = self.bus.cfg[self.name]
+        q = float(self.bus.q[self.name])
+        # 52.2 第 4 条（真机行为）：设零以后驱动自己报的位置就是 0（设零后回读
+        # 必须在 0.05° 以内才写配置），噪声只加在“之后的读数”上。
+        if getattr(self.bus, "_homing_just_set", set()) & {self.name}:
+            return cfg.turns(0.0)
+        # 52.6 第 2 条：设零以后不要把读数永远固定在 0——带一点漂移和噪声（±0.1°）。
+        # calibration_bias 是“设零那一刻的真实位置”（set_home_turns(0) 时记下），
+        # 之后读数 = 真实位置 − bias + 漂移 + 噪声。
+        # 只在 47.3 校准自检里打开（calib_noise）：运动/停机的其它自检要的是干净的物理，
+        # 那一套 0.05° 级的判据（到位、落后兜底、按停回拉）不能被 ±0.1° 噪声搅乱。
+        if getattr(self.bus, "calib_noise", False):
+            bias = float((getattr(self.bus, "calibration_bias", {}) or {}).get(self.name, 0.0))
+            # sign 已经定下来的关节：零位 = 设零那一刻；还没定的（sign 是 null）：
+            # 零位就是这本“出厂零位”（自检里摆好的读数）
+            sign = getattr(cfg, "sign", None)
+            bias = bias if sign is not None else 0.0
+            rng = self.bus._noise_rng
+            drift = float(self.bus.drift.get(self.name, 0.0) or 0.0)
+            n = rng.uniform(-0.1, 0.1)
+            return cfg.turns(q - bias + drift + n)
+        return cfg.turns(q)
 
     def set_target_turns(self, turns, priority: bool = False):
         self.bus._emit_write(self.name, 0x0A, float(turns))

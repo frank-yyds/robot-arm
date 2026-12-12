@@ -90,7 +90,10 @@ class EcbTransport:
     """同步请求/应答 + 重试。线程安全（一把锁串行化请求）。"""
 
     def __init__(self, ip: str = DEFAULT_IP, port: int = DEFAULT_PORT,
-                 timeout: float = 0.25, retries: int = 3, debug: bool = False):
+                 timeout: float = 0.25, retries: int = 3, debug: bool = False,
+                 allow_force: bool = False):
+        """allow_force（52.1 第 6 条）：只在用户点“强制接管 ECB”的那一次连接上传 True，
+        这一个 EcbLock 用掉；不是类变量，不会漏给下一次连接。"""
         self.ip = ip
         self.port = int(port)
         self.timeout = float(timeout)
@@ -100,7 +103,8 @@ class EcbTransport:
         self._ecb_lock = None
         try:
             from .ecblock import EcbLock
-            lock = EcbLock(f"{ip}:{int(port)}", path=ECB_LOCK_PATH)
+            lock = EcbLock(f"{ip}:{int(port)}", path=ECB_LOCK_PATH,
+                           allow_force=bool(allow_force))
             lock.acquire()
             self._ecb_lock = lock
         except Exception as exc:  # noqa: BLE001

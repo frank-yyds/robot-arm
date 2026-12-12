@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """26.7 第 7 条 / 37.1 第 2 条：写目标重发改按位置判（mock，不碰真机）。
@@ -17,6 +18,21 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+def _reset_still_for_check(bus, allow_restart: bool = True):
+    """52.3 第 3 条：自检里“模拟断电后六颗都失能了”，再走启动序列。
+
+    enable_all 现在要求六颗读回都是失能（有在保持的会拒绝，安全修正）；自检在
+    memory 里造的 mock 是“直接使能着”的，所以先在 mock 上失能，再调 enable_all。
+    """
+    try:
+        bus.enabled = False
+        bus.off = set(getattr(bus, "order", []) or [])
+        bus.startup_done = False
+    except Exception:  # noqa: BLE001
+        pass
+    return allow_restart
 from arm.executor import Executor  # noqa: E402
 
 START = {"J1": 0.0, "J2": 30.0, "J3": 30.0, "J4": 90.0, "J5": 0.0, "J6": 0.0}
@@ -40,7 +56,8 @@ def mk():
     e.bus._targets.update(START)
     e.bus.pos_noise_deg = 0.005
     e.bus.vel_noise_std = 0.7
-    e.bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
     return e
 
 

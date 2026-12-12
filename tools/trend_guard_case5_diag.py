@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """37.3 第 2 条：`trend_guard_check` 第 5 个用例（落后 22° 但仍在追）逐次诊断。
@@ -25,6 +26,21 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+def _reset_still_for_check(bus, allow_restart: bool = True):
+    """52.3 第 3 条：自检里“模拟断电后六颗都失能了”，再走启动序列。
+
+    enable_all 现在要求六颗读回都是失能（有在保持的会拒绝，安全修正）；自检在
+    memory 里造的 mock 是“直接使能着”的，所以先在 mock 上失能，再调 enable_all。
+    """
+    try:
+        bus.enabled = False
+        bus.off = set(getattr(bus, "order", []) or [])
+        bus.startup_done = False
+    except Exception:  # noqa: BLE001
+        pass
+    return allow_restart
 from arm.executor import Executor  # noqa: E402
 
 MOVE = [0, 60, 0, 0, 0, 0]
@@ -79,7 +95,8 @@ def run_once(inject_after=1.2, window=5.0, tag="") -> dict:
     poll_hz = []
     try:
         ex.motion.speed_scale = 0.5
-        ex.bus.enable_all(True, allow_restart=True)
+        # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+        ex.bus.enable_all(True, allow_restart=_reset_still_for_check(ex.bus))
         ex.bus.set_targets_q({n: 0.0 for n in ex.bus.order}, confirm=False)
         ex.bus.target = {n: 0.0 for n in ex.bus.order}
         t_wait = time.monotonic()

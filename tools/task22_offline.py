@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """第二十二节 22.2 / 22.3 / 22.4 的 mock 自检（不连 ECB、不写真 config）。
@@ -17,6 +18,21 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+def _reset_still_for_check(bus, allow_restart: bool = True):
+    """52.3 第 3 条：自检里“模拟断电后六颗都失能了”，再走启动序列。
+
+    enable_all 现在要求六颗读回都是失能（有在保持的会拒绝，安全修正）；自检在
+    memory 里造的 mock 是“直接使能着”的，所以先在 mock 上失能，再调 enable_all。
+    """
+    try:
+        bus.enabled = False
+        bus.off = set(getattr(bus, "order", []) or [])
+        bus.startup_done = False
+    except Exception:  # noqa: BLE001
+        pass
+    return allow_restart
 
 from arm import config as cfgmod
 from arm import gravity
@@ -161,7 +177,8 @@ def test_scan(joint: str, speed: float):
     bus = PhysicsBus(params, offs)
     e = build_exec(bus)
     try:
-        e.bus.enable_all(True, allow_restart=True)
+        # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+        e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
         e.kt = {}
         runner = SweepRunner(e, joint, speed_deg_s=speed, save=False)
         e.sweep_runner = runner
@@ -192,7 +209,8 @@ def test_scan(joint: str, speed: float):
 def test_scan_paths():
     e = build_exec(MockJointBus())
     try:
-        e.bus.enable_all(True, allow_restart=True)
+        # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+        e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
         for joint in ("J2", "J3", "J4"):
             p = plan_sweep(e.motion, joint)
             if not p.get("ok"):
@@ -248,7 +266,8 @@ def test_program_roundtrip():
 
     e.motion.add_hook(hook)
     try:
-        e.bus.enable_all(True, allow_restart=True)
+        # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+        e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
         pts = program_points()
         record_points(e, pts)
         e.program_load("selftest5")
@@ -309,7 +328,8 @@ def test_collision_flag():
     bus = PhysicsBus(params)
     e = build_exec(bus)
     try:
-        e.bus.enable_all(True, allow_restart=True)
+        # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+        e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
         # 监视器用同一组标定值预测（摩擦/偏置已知），阈值下限 0.5 A
         e.kt = {n: {"kt_eff": p[0], "i_fric": p[1], "i_bias": p[2], "rms": 0.0}
                 for n, p in params.items()}
@@ -333,7 +353,8 @@ def test_collision_no_false():
     bus = PhysicsBus(params)
     e = build_exec(bus)
     try:
-        e.bus.enable_all(True, allow_restart=True)
+        # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+        e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
         e.kt = {n: {"kt_eff": p[0], "i_fric": p[1], "i_bias": p[2], "rms": 0.0}
                 for n, p in params.items()}
         n0 = len(e.collision.flag_events)
@@ -366,7 +387,8 @@ def test_collision_exception_and_speed():
     bus = PhysicsBus(params)
     e = build_exec(bus)
     try:
-        e.bus.enable_all(True, allow_restart=True)
+        # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+        e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
         e.kt = {n: {"kt_eff": p[0], "i_fric": p[1], "i_bias": p[2], "rms": 0.0}
                 for n, p in params.items()}
 
@@ -384,7 +406,8 @@ def test_collision_exception_and_speed():
             b = PhysicsBus(params)
             x = build_exec(b)
             try:
-                x.bus.enable_all(True, allow_restart=True)
+                # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+                x.bus.enable_all(True, allow_restart=_reset_still_for_check(x.bus))
                 x.collision.enabled = enabled
                 b.read_times.clear()
                 segs = x.motion._plan_move([0] * 6, [0, 20, 0, 0, 0, 0],

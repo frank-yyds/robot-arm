@@ -64,7 +64,8 @@ LIFT_Z_MM = 150.0
 UNPARK_J2_DEG = 30.0
 # 39.x：位置读数连续多久读不到才中止。真机 23:44 那次 0x06 丢包 0.5 s 就判"没应答"，
 # 结果两次"离开搁架"都被打断（位置一直没变、没报警）。0.5 s 对 UDP 重发来说太紧。
-POS_LOST_ABORT_S = 1.5
+# 52.5 第 4 条（P39）：改回 0.5 s（丢包补读改成并发读，见 JointBus 的补读）。
+POS_LOST_ABORT_S = 0.5
 SHELF_GUARD_Q2_DEG = 30.0
 # 搁架上方的判法：跑架采样点（前臂管、J4 电机、腕）的水平投影落在搁架外形
 # （含余量）里就算“在搁架上方”。外形用 park.json 的 shelf 正投影：
@@ -158,6 +159,8 @@ class Motion:
         self.j2_bracket = "PLA"          # P08-9：PLA 8 N·m / PETG100 12 N·m
         # 41.1：旧臂 / 金属臂质点表（执行器刷新时覆盖；自检直接造 Motion 也不出错）
         self.mass_model = gravity.model_of(None)
+        # 52.5 第 4 条：每次中止都重新赋值（有初值），并且不再自动从 aborted 回 idle
+        self.last_abort_comms = False
         self._stop = threading.Event()
         self._stop_reason = "用户按停"
         self._lock = threading.RLock()
@@ -688,7 +691,11 @@ class Motion:
         #   (q1p, 按 z=168 算出的 q2, 90°−q2, q4p, q5p, q6p)
         #   下降时的腕也取 q4p–q6p（descent_q4/j5/j6_deg 覆盖项仍然优先）。
         q1p = float(poses["park"][0])
-        q2p = park_q2_of_z(self.robot, PRE_PARK_Z_MM)
+        # 52.3 第 2 条：预停机点高度按配置取（金属臂 189.6、旧臂 168.0）；没有就报错
+        z_pre = pk.get("pre_park_z_mm")
+        if z_pre is None:
+            raise MotionError("配置里没有预停机点高度 pre_park_z_mm：拒绝停机")
+        q2p = park_q2_of_z(self.robot, float(z_pre))
         pre_pose = [q1p, q2p, 90.0 - q2p, q4, q5, q6]
         park_pose = list(poses["park"])
         park_pose[0] = q1p
@@ -808,9 +815,11 @@ class Motion:
         """
         sh = (park or {}).get("shelf") or {}
         cx, cy = (sh.get("center") or [0.0, 0.0])[:2]
+        # 52.2 第 7 条：用臂标定的搁架带 rotate_deg（= q1 + 90°）；没标定过的照配置里的值
+        rotate = float(sh.get("rotate_deg") or 0.0)
         if sh.get("bxf") and sh.get("byf"):
-            half_side = float(sh["bxf"]) / 2.0 + SHELF_GUARD_MARGIN_MM
-            half_along = float(sh["byf"]) / 2.0 + SHELF_GUARD_MARGIN_MM
+            half_side = float(sh["bxf"]) / 2.0 + SHELF_GUARD_MARGIN_MM   # 横向（B 系 x）
+            half_along = float(sh["byf"]) / 2.0 + SHELF_GUARD_MARGIN_MM  # 沿管（B 系 y）
         else:
             base_x = float(sh.get("base_x") or 100.0)     # 沿管方向
             base_y = float(sh.get("base_y") or 122.0)     # 横向（含脚耳）
@@ -821,14 +830,22 @@ class Motion:
         return {"cx": float(cx), "cy": float(cy),
                 "half_along": half_along,
                 "half_side": half_side,
-                "rotate_deg": float(sh.get("rotate_deg") or 0.0)}
+                "rotate_deg": rotate,
+                # 52.3 第 5 条：判定区“横竖反了”的按转角修：rotate_deg ≠ 0 时沿中线 = 转角，
+                # 横向 = 转角 + 90°；转角是 0 或 180 时中线就是 y，横向就是 x。
+                "midline_deg": (90.0 + rotate) % 180.0}
 
     @staticmethod
     def _inside_footprint(p, fp: dict) -> bool:
-        th = math.radians(-fp["rotate_deg"])
+        """52.3 第 5 条：沿搁架中线（midline_deg）用 half_along、横向用 half_side。
+
+        原来的写法把 rotate_deg 当转角，rotate_deg = 0 时 x 比 half_along、y 比 half_side，
+        金属臂搁架（横 90 在 x、沿管 40 在 y）就横竖反了：判定区成了 x ±30、y ±55。
+        """
+        th = math.radians(-(float(fp.get("midline_deg", 90.0 + fp["rotate_deg"])) - 90.0))
         dx, dy = p[0] - fp["cx"], p[1] - fp["cy"]
-        u = dx * math.cos(th) - dy * math.sin(th)
-        v = dx * math.sin(th) + dy * math.cos(th)
+        u = dx * math.cos(th) - dy * math.sin(th)      # 沿中线
+        v = dx * math.sin(th) + dy * math.cos(th)      # 横向
         return abs(u) <= fp["half_along"] and abs(v) <= fp["half_side"]
 
     def shelf_overhead(self, q_deg, park: dict | None = None) -> dict:
@@ -1018,7 +1035,8 @@ class Motion:
 
     def _abort(self, reason: str):
         """中止 = 原地保持；只有六颗全部读不到（通信完全断）才全部失能。"""
-        # 39.x：标记中止原因是不是“读位置丢包”，执行器据此自动恢复一次保持
+        # 52.5 第 4 条：每次中止都重新赋值（不再只在 _abort 里赋值、沿用上一次的 True）；
+        # 只给记录用，执行器不再据此自动从 aborted 回 idle
         self.last_abort_comms = ("没应答" in reason or "位置读数" in reason)
         self._trend_log("中止")
         # 22.3：先给记录钩子一个结束信号（不允许它影响中止流程）
@@ -1166,7 +1184,9 @@ class Motion:
                               "q0": float(q_from[i])}
         # 计划 T 只按匀速估，实际还有加速段/摩擦/轮询；给足余量
         timeout = max(5.0, seg["T"] * 1.5 + 3.0)
-        last_ok = {n: t0 for n in self.order}
+        # 52.5 第 4 条：计时从“第一次真读到位置”起——t0 之前可能已经有一段
+        # 读不到位置（上一段的后半），原来的写法会让第一拍就判“0.5 s 没应答”
+        last_ok = {n: None for n in self.order}
         consec = 0
         lag_ref_t = {n: None for n in self.order}
         err0 = {n: None for n in self.order}
@@ -1245,7 +1265,7 @@ class Motion:
                 if st.out_deg is None:
                     q.append(None)
                     errs[n] = None
-                    if now - last_ok[n] > POS_LOST_ABORT_S:
+                    if last_ok[n] is not None and now - last_ok[n] > POS_LOST_ABORT_S:
                         self._abort(f"{n} 位置读数 {POS_LOST_ABORT_S:g} s 没应答"
                                     "（通信丢包，不是关节故障）")
                     continue
@@ -1551,7 +1571,7 @@ class Motion:
                 if st.out_deg is None:
                     q.append(None)
                     errs[n] = None
-                    if now - last_ok[n] > POS_LOST_ABORT_S:
+                    if last_ok[n] is not None and now - last_ok[n] > POS_LOST_ABORT_S:
                         self._abort(f"{n} 位置读数 {POS_LOST_ABORT_S:g} s 没应答"
                                     "（通信丢包，不是关节故障）")
                     continue
@@ -1695,6 +1715,9 @@ class Motion:
             self._stop_reason = "用户按停"
         elif self._stop.is_set():
             self._abort(self._stop_reason or "启动前已按停")
+        # 52.5 第 4 条：每条命令开始时清零，之后的异常中止（比如“当前姿态和预演时
+        # 不一致”）不会沿用上一次的“通信中止”标记
+        self.last_abort_comms = False
         for seg in segments:
             self._check_q(seg["q_target"], seg.get("descend", False))
         with self._lock:

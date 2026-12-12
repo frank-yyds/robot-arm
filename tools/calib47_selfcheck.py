@@ -28,7 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from arm import config as cfgmod                 # noqa: E402
 from arm import calib as C                       # noqa: E402
-import park_calib as PC                          # noqa: E402
+from arm import calibration as CAL               # noqa: E402
+from arm import park_calib as PC                 # noqa: E402
 
 FAILS: list[str] = []
 
@@ -46,47 +47,33 @@ def main() -> int:
         print(f"47.3 校准自检是金属臂的；当前 ARM_CONFIG={cfgmod.machine()}，不适用。")
         return 0
 
-    # ---------------- A. 门槛 ----------------
-    print("== A. 47.1 e：没标定完只开放校准工具 ==")
-    jc = cfgmod.load_joint_configs() if hasattr(cfgmod, "load_joint_configs") else None
+    # ---------------- A. 门槛（52.1 第 3 条：按 47.3 的记录判） ----------------
+    print("== A. 47.1 e / 52.1：没标定完只开放校准工具 ==")
     from arm.joints import load_joint_configs
     cfg = load_joint_configs()
-    empty = [n for n, c in cfg.items()
-             if not (c.zero_date and c.sign_checked and c.sign is not None and c.eeprom_limits_deg)]
-    check("A1 金属臂配置起始是六颗都没标定（sign / 零点 / EEPROM 空）",
-          len(empty) == 6, f"缺 {empty}")
+    st = CAL.status()
+    check("A1 金属臂配置起始是六颗都没标定（没有 47.3 的记录）",
+          not st["done"] and len(st["missing"]) == 6, f"缺 {list(st['missing'])}")
     check("A2 sign 是空的（None），不是 0/1/−1",
           all(c.sign is None for c in cfg.values()),
           str({n: c.sign for n, c in cfg.items()}))
-    # §7 的 EEPROM 列是“出厂上限”，47.3 第 4 条写成 min(实测/2 − 5, §7)，所以这里不是空；
-    # “标定过没有”由已标定标记和门槛判（A1/A4/A6）。
-    check("A3 EEPROM 限位都还在 §7 的上限以内（没标定前只记，不写电机）",
-          all(c.eeprom_limits_deg is not None
-              and abs(c.eeprom_limits_deg[0]) <= C.EEPROM_CAP_DEG[n]
-              and abs(c.eeprom_limits_deg[1]) <= C.EEPROM_CAP_DEG[n]
-              for n, c in cfg.items()),
+    check("A3 eeprom_limits_deg 清成 null，§7 的设计值在 eeprom_limits_design_deg（门槛不看）",
+          all(c.eeprom_limits_deg is None for c in cfg.values())
+          and all(len(C._design_limits(n)) == 2 for n in cfg),
           str({n: c.eeprom_limits_deg for n, c in cfg.items()}))
-    # mock 里 calibrated() 恒 True（自检要在没标定的配置上跑）；这里直接验门槛函数
-    gate = _gate_from_cfg(cfg)
     check("A4 门槛：没标定 → done=False，提示“金属臂还没校准完：差 …”",
-          (not gate["done"]) and gate["text"].startswith("金属臂还没校准完：差 "))
-    # 六颗都填上 → 放行
-    filled = {}
-    for n, c in cfg.items():
-        c2 = type(c)(**{**c.__dict__})
-        c2.sign = -1
-        c2.sign_checked = True
-        c2.zero_date = "2026-12-09"
-        c2.eeprom_limits_deg = (-140.0, 140.0)
-        filled[n] = c2
-    check("A5 门槛：六颗都标完 → done=True", _gate_from_cfg(filled)["done"])
-    miss1 = dict(filled)
-    c5 = type(cfg["J5"])(**{**cfg["J5"].__dict__})
-    c5.eeprom_limits_deg = None
-    miss1["J5"] = c5
-    g = _gate_from_cfg(miss1)
-    check("A6 只差一颗的 EEPROM 限位也算没标定", (not g["done"]) and g["missing"] == ["J5"],
-          str(g["missing"]))
+          (not st["done"]) and st["text"].startswith("金属臂还没校准完：差 "))
+    src = (Path(__file__).resolve().parent.parent / "arm" / "executor.py").read_text(encoding="utf-8")
+    body = src.split("def calibrated(self)")[1].split("def prepare_calib_m47")[0]
+    check("A5 mock 也走同一个门槛（calibrated() 里没有按 mock 放行）",
+          'mode == "mock"' not in body and "calibration.status()" in body,
+          "calibrated() 直接问 arm/calibration.py 的记录门槛")
+    # 旧的自检用自己拼的记录算门槛，这里换成另一份变体：手填总开关不算
+    raw = dict(load_joint_configs())
+    filled = CAL.record_missing()
+    check("A6 缺哪几项写得清楚（记录 / sign 两次一致 / 零点 / offset / EEPROM / 三层限位）",
+          all(set(v) & {"记录"} or "sign 两次手拨一致" in v for v in filled.values()),
+          str({k: v[:3] for k, v in list(filled.items())[:2]}))
     print()
 
     # ---------------- B. 量两头 → 中点 → 复测 ----------------
@@ -157,7 +144,7 @@ def main() -> int:
 
     # ---------------- D. 搁架标定 ----------------
     print("== D. 47.3 第 5 条：从手放读数和两头长度算搁架 ==")
-    res = PC.compute_park(q=(-90.0, 86.0, 4.0, 90.0, 0.0, 0.0), h3_mm=40.4, h4_mm=19.6)
+    res = PC.compute_park([-90.0, 86.0, 4.0, 90.0, 0.0, 0.0], 40.4, 19.6)
     check("D1 接住高度 h = 156.0", abs(res["seat_j3_axis_z"] - 156.0) < 0.05,
           f"{res['seat_j3_axis_z']:.2f}")
     check("D2 平底高 138.5", abs(res["u_floor_z"] - 138.5) < 0.05, f"{res['u_floor_z']:.2f}")
@@ -175,13 +162,6 @@ def main() -> int:
     return 0 if not FAILS else 1
 
 
-def _gate_from_cfg(cfg: dict) -> dict:
-    """照 Executor.calibration_gate 的口径算（不起执行器、不碰 ECB）。"""
-    missing = [n for n, c in cfg.items()
-               if not (c.zero_date and c.sign_checked and c.sign is not None
-                       and c.eeprom_limits_deg)]
-    return {"metal": True, "done": not missing, "missing": missing,
-            "text": "" if not missing else "金属臂还没校准完：差 " + "、".join(missing)}
 
 
 if __name__ == "__main__":
