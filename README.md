@@ -55,6 +55,7 @@ tools/reg16_4a_run.sh --arm old                               # 16.4a 全套（�
 `executor.json` 两套都读 `config/executor.json`（52.5 第 1 条；`config/metal/executor.json` 只是一份留痕，不读）。
 
 - 执行器只读 `config/executor.json` 里的 ECB IP、端口、绑定地址、目录；搬到 Linux 小主机只改这个文件。
+  （52.5 第 1 条：**两套臂都读这一份**，`config/metal/executor.json` 不读，只是 52 节之前的留痕。）
 - 网页只是执行器的一个客户端；关掉网页执行器仍在跑。网页不直接发 CAN/UDP。
 - 端口、心跳、状态推送频率都在 `config/executor.json`。
 
@@ -72,11 +73,17 @@ tools/reg16_4a_run.sh --arm old                               # 16.4a 全套（�
 
 `config_version` = joints.json + tcp.json + URDF 三个文件的 sha256 前 12 位（按选中的配置算）。
 
-`config/metal/`（41.2，数都照 `运动学参数_金属臂.md`）：`joints.json`（§3 关节表、§7 限位、
-§8 限流：J2 6 A 且 `j2_bracket="6A"` → 启动阈值 6.5 A；围栏体 `fence_bodies`；`tcp_presets_expected`）、
+`config/metal/`（41.2 + 52 节，数都照 `运动学参数_金属臂.md` 实测版 `84f27914` / URDF `855b07ab`）：
+`joints.json`（§3 关节表；**52.1 第 3 条：`sign` 和 `eeprom_limits_deg` 留空/null，§7 的设计值放
+`eeprom_limits_design_deg`**，门槛不看设计值，只看 `calibration.<J>` 里 47.3 写下的记录；
+§8 限流：J2 6 A 且 `j2_bracket="6A"` → 启动阈值 6.5 A；`fence_bodies` 由
+`tools/fence_bodies_from_urdf.py --apply` 从 URDF 生成（J5/J6 半径 = `wrist.motor_cylinder_r_mm` 28.7）；
+`tcp_presets_expected`；`version` 已换成实测版）、
 `tcp.json`（L 不变；probe 仍是 40.4 实测 89.0，和 §4 的 90 对不上，启动时打一条提醒）、
-`park.json`（§9 的 P / 收拢点；`auto_park_disabled=true` → 停机回搁架关掉，只能扶持停机，
-网页停机按钮灰掉并写明原因；空闲 10 分钟自动停机也只报警、不动臂，等 PC 定）。
+`park.json`（§9 的 P / 收拢点；**52.3：`pre_park_z_mm=189.6`，`contact_j4_z=null`**（原来 162.98 是
+名义版推出来的、不是接住记录，已清）；`auto_park_disabled=true` → 停机回搁架关掉，只能扶持停机，
+网页停机按钮灰掉并写明原因；**52.3 第 4 条：空闲 10 分钟不管这一项开没开，都一步规划回零位、
+25% 速度、过力矩/围栏/路径碰撞，到了保持不失能**；G2 过了、PC 说了才改回停机回搁架）。
 `urdf/gluon_2l6_metal.urdf` 是 PC 给的原件用 `tools/metal_urdf_import.py` 只改了名字
 （base_link→base、joint1..6→J1..J6、joint6-flange→flange、flange→flange_link），几何没动。客户端拿控制权时比对，不一致拒绝一切运动命令。校准时 `zero_date`/`sign` 会改 joints.json，执行器会刷新版本，网页自动重新拿控制权。
 
@@ -109,10 +116,16 @@ tools/reg16_4a_run.sh --arm old                               # 16.4a 全套（�
 6. **47.3 第 4 条 三层限位**：EEPROM = min(行程/2 − 5°, §7)，软件再收 5°，运动中再收 2°；
    J1、J6 用“线绷紧角度 − 10°”和 §7 比。点“写 EEPROM 限位并回读比对”。
    J2 限流 6 A **要用户说“换”才写**（不点头就不动，回读照旧）。
-7. 六颗都做完：`/api/calib/m47/finish` 把配置标“已标定”，47.1 e 的门槛才放开
-   （在那之前真机不会进保持、拒绝一切运动命令，网页显示“金属臂还没校准完：差 …”）。
-8. **搁架标定（47.3 第 5 条）**：零扭矩下把臂放到搁架上，记六个读数 + 两头长度，用
-   `tools/park_calib.py --readings 读数.json [--apply]` 算 h / 外形；判据全过才写 `park.json`。
+7. 六颗都做完：`/api/calib/m47/finish` 写 `calibration.<J>` 的记录，47.1 e 的门槛才放开
+   （`arm/calibration.py` 的 `status()` / `require_calibrated()`；在那之前真机不会进保持、
+   拒绝一切运动命令，网页显示“金属臂还没校准完：差 …”）。记录字段见 `calibration.RECORD_FIELDS`。
+8. **搁架标定（47.3 第 5 条）**：零扭矩下把臂放到搁架上，网页 47.3 面板“读六个位置”+ 两头长度，
+   `POST /api/park/calib47` 算 h / 外形（`arm/park_calib.py`，中线方向 = (cos q1, sin q1)）；
+   判据全过才写 `park.json`（`poses.park`、`park_taught`、`parked_q`“手放”、名义接住高度、外形，
+   并清 `contact_j4_z`）。`tools/park_calib.py` 现在是它的薄壳。
+9. **断电重上电核零点**：`POST /api/calib/m47/check_zero`（六颗各零扭矩读一次、读完失能，
+   和 `parked_q` 逐颗比 ≤0.5°）。
+10. **从零开始**：`POST /api/calib/m47/reset_all`（清之前整份配置备份到 `~/robot-arm-data/配置备份/`）。
 
 J4 走**机械限位分支**（用户 2026-12-12 定：打印挡块已经装上）：按 ±146° 两头量，零点取中点；
 记录在 `config/metal/joints.json` 的 `calibration.j4_has_stop`（true）。真没装挡块时在面板上改成“没装”，
