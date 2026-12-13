@@ -749,23 +749,43 @@ class Executor:
                                 allow_force=allow_force)
             self.mode = "hw"
             self.ip = f"{ip}:{port}"
+            # 54.2 第 15 条：两套配置的 ID/SN 一样，预检会过；`--arm old` 连到金属臂上会被
+            # 当成"已经标定好的旧臂"。旧臂装回去以前，真机下 `--arm old` 一律拒绝连接。
+            if cfgmod.machine() == "old":
+                self.msg = ("这一套是旧臂配置（--arm old），但旧臂已经换成金属臂了："
+                            "真机下不许用 --arm old 连接。金属臂请用 --arm metal。"
+                            "（旧臂装回去以后删掉 executor.py 里的这条检查）")
+                raise MotionError(self.msg)
             rep = self.bus.preflight()
             self.connected = bool(rep.get("ok"))
             if self.connected:
                 # 30.6 第 4 条：重连时六颗还使能着 → 接管，不跑启动序列
+                # 54.2 第 13 条：接管会给六颗写"目标 = 当前位置"，是写电机入口，先过门槛
                 self.takeover_report = None
+                gate_err = ""
                 try:
-                    tk = self.bus.try_takeover()
-                except Exception as exc:  # noqa: BLE001
-                    tk = {"took_over": False, "enabled_count": 0,
-                          "msg": f"接管检查失败：{exc}"}
-                self.takeover_report = tk
-                if tk.get("took_over"):
-                    self.msg = str(tk.get("msg") or "已接管，原地保持")
-                elif tk.get("enabled_count"):
-                    self.msg = str(tk.get("msg") or "臂还使能着，但不能接管")
+                    self._require_gate("接管（写目标=当前位置）")
+                except calibration.GateRefused as exc:
+                    gate_err = str(exc)
+                if gate_err:
+                    # 54.2 第 13 条：没标定完就不做接管（它会写目标），但仍然把连接做完
+                    # （会话、记录、只读轮询照开，用户还能用 47.3 校准工具）
+                    self.takeover_report = {"took_over": False, "enabled_count": 0,
+                                            "msg": gate_err}
+                    self.msg = gate_err
                 else:
-                    self.msg = "ECB 已连接，ID↔SN 一致；六颗失能，等待使能"
+                    try:
+                        tk = self.bus.try_takeover()
+                    except Exception as exc:  # noqa: BLE001
+                        tk = {"took_over": False, "enabled_count": 0,
+                              "msg": f"接管检查失败：{exc}"}
+                    self.takeover_report = tk
+                    if tk.get("took_over"):
+                        self.msg = str(tk.get("msg") or "已接管，原地保持")
+                    elif tk.get("enabled_count"):
+                        self.msg = str(tk.get("msg") or "臂还使能着，但不能接管")
+                    else:
+                        self.msg = "ECB 已连接，ID↔SN 一致；六颗失能，等待使能"
             else:
                 self.msg = "预检未通过：" + "；".join(rep.get("mismatch", []))
         self.runs_dir.mkdir(parents=True, exist_ok=True)
@@ -783,6 +803,10 @@ class Executor:
                              recorder=self.recorder)
         # A2/A3/A5：读异常回调、写命令记录钩子（真机总线才有）
         if isinstance(self.bus, JointBus):
+            # 54.2 第 14 条：`_safe` 的钩子在这里接上（原来执行器从来没设，所以
+            # "安全路径吞异常改成记事件"只有自检自己设了钩子才生效）
+            self.bus.safety_hook = self._log_safety
+            self.bus.safety_strict = False
             self.bus.anomaly_hook = self._on_read_anomaly
             self.bus.write_resend_hook = self._on_write_resend
             self.bus.link.event_hook = self._on_bus_event
@@ -2034,6 +2058,8 @@ class Executor:
                      "label": (self.motion.status.get("label")
                                if self.motion else ""),
                      "park_phase": str((self.park_step or {}).get("phase") or "")},
+            # 54.2 第 16 条：读的是哪个 executor.json（原来只在 /api/config 里，state 没有）
+            "executor_json": str(cfgmod.executor_path()),
             "park": {**self.park_config(),
                      "step": dict(self.park_step),
                      "check": self._park_check(q),
@@ -3662,6 +3688,9 @@ class Executor:
 
     def park(self, preview: bool = False, prereq: dict | None = None) -> dict:
         self._reject_if_parking()
+        # 54.2 第 14 条：停机流程里 `_safe` 出错就中止这一步（不静默往下走）
+        if self.bus is not None and hasattr(self.bus, "safety_strict"):
+            self.bus.safety_strict = True
         if not preview:
             self._require_gate("停机")
             self._mark_operation("park")
@@ -4277,6 +4306,9 @@ class Executor:
                 except Exception:  # noqa: BLE001
                     pass
                 self.park_active = False
+                # 54.2 第 14 条：停机流程走完（含中止）就把 strict 关回去
+                if self.bus is not None and hasattr(self.bus, "safety_strict"):
+                    self.bus.safety_strict = False
 
         thread = threading.Thread(target=worker, daemon=True)
         self._park_thread = thread
@@ -5543,6 +5575,7 @@ class Handler(BaseHTTPRequestHandler):
                     "用户按停", source=body.get("source")))
             if p == "/api/test/write_profile":
                 EXEC.require_control(body)
+                EXEC._require_gate("/api/test/write_profile")   # 54.2 第 13 条
                 nd = body.get("negative_decel")
                 return self._json(200, EXEC.test_write_profile(
                     body.get("q"), None if nd is None else bool(nd)))
@@ -5552,6 +5585,7 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("joints"), body.get("cmds")))
             if p == "/api/test/write_targets":
                 EXEC.require_control(body)
+                EXEC._require_gate("/api/test/write_targets")   # 54.2 第 13 条
                 return self._json(200, EXEC.test_write_targets(body.get("q")))
             if p == "/api/test/skip_resend":
                 EXEC.require_control(body)
@@ -5612,6 +5646,7 @@ class Handler(BaseHTTPRequestHandler):
                     bool(body.get("free_yaw", True))))
             if p == "/api/clear_errors":
                 EXEC.require_control(body)
+                EXEC._require_gate("/api/clear_errors")         # 54.2 第 13 条
                 return self._json(200, EXEC.clear_errors(body.get("joint")))
             if p == "/api/ap1/pid_read":
                 EXEC.require_control(body)
@@ -5619,6 +5654,7 @@ class Handler(BaseHTTPRequestHandler):
                     str(body.get("joint") or "J3"), int(body.get("cmd") or 0x18)))
             if p == "/api/ap1/pid":
                 EXEC.require_control(body)
+                EXEC._require_gate("/api/ap1/pid")              # 54.2 第 13 条
                 return self._json(200, EXEC.write_pid_param(
                     str(body.get("joint") or "J3"), int(body.get("cmd") or 0x11),
                     float(body.get("value", 0.0001)), bool(body.get("confirmed"))))
@@ -5627,6 +5663,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, EXEC.readonly_params())
             if p == "/api/readonly/timing":
                 EXEC.require_control(body)
+                EXEC._require_gate("/api/readonly/timing")      # 54.2 第 13 条
                 return self._json(200, EXEC.readonly_timing(
                     int(body.get("n") or 500), bool(body.get("confirmed"))))
             if p == "/api/hold_failure/disable_joint":
@@ -5644,6 +5681,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, EXEC.drag_start(bool(body.get("confirmed"))))
             if p == "/api/drag/stop":
                 EXEC.require_control(body)
+                EXEC._require_gate("/api/drag/stop")            # 54.2 第 13 条
                 return self._json(200, EXEC.drag_stop())
             if p == "/api/measure/record":
                 EXEC.require_control(body)
@@ -5667,6 +5705,12 @@ class Handler(BaseHTTPRequestHandler):
                 EXEC.require_token(body)
             if p == "/api/calib/prepare":
                 EXEC.require_token(body)
+                # 54.2 第 13 条：16.3 的 prepare 在金属臂下也要拒（它会切模式、零扭矩使能
+                # 一颗，但走的是旧流程；47.3 用自己的 /api/calib/m47/prepare）
+                if calibration.metal():
+                    raise MotionError(
+                        "金属臂不用 16.3 的 /api/calib/prepare：走 47.3 面板"
+                        "（/api/calib/m47/prepare，零扭矩手拨）")
                 EXEC._calib_active = True      # 准备期间先停掉普通轮询，别跟它抢 ECB
                 try:
                     r = EXEC.calib.prepare(str(body.get("joint") or ""),
@@ -6144,6 +6188,8 @@ def main(argv=None) -> int:
         print(f"✗ 不启动：{exc}", file=sys.stderr)
         return 2
     print(f"配置：{arm}（{cfgmod.CONFIG_DIR}/，URDF {cfgmod.URDF.name}）", flush=True)
+    # 54.2 第 16 条：启动日志里写明读的是哪个 executor.json（两套臂都是 config/executor.json）
+    print(f"执行器配置：{cfgmod.executor_path()}", flush=True)
     # 47.1 第 2 条 e：金属臂真机已经不整机拒绝启动了（47.3 第一颗上电就要连真机）。
     # 没标定完时的限制在执行器内部：不进保持、拒绝一切运动命令、只开放校准工具。
     if arm == "metal" and not args.mock:
