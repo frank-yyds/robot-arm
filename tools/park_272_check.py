@@ -204,6 +204,10 @@ def main() -> int:
     # 是 189.6，比旧臂的 175 高，所以这里把上限抬到够用，只测"失能流程本身"
     if not ex.park_cfg.get("park_drop_max_j4_z_mm"):
         ex.park_cfg = dict(ex.park_cfg, park_drop_max_j4_z_mm=220.0)
+    elif METAL:
+        # 55.2 第 5 条：金属臂的上限 = 名义接住高度 + 允差（161），不看上面那个键。这里只测
+        # "失能流程本身"，在副本里把允差放到够用（156 + 64 = 220）；上限本身的用例是下面 ⑪–⑬
+        ex.park_cfg = dict(ex.park_cfg, nominal_contact_tol_mm=64.0)
     else:
         ex.park_cfg = dict(ex.park_cfg,
                            park_drop_max_j4_z_mm=max(
@@ -222,12 +226,12 @@ def main() -> int:
            and sorted(drop.get("disabled") or []) == sorted(
                ["J1", "J2", "J3", "J4", "J5", "J6"])
            and ex.bus.enable_calls == n_enable_before
-           # 39.x：就地失能（park_drop）属于 18.3 受控停机，记 park_stop、不置真锁存；
-           # 真锁存放给报警/自检失败（④⑩ 仍然验着）
-           and ex.bus.latch_status().get("park_stop")
-           and not ex.bus.latch_status().get("disabled_latch"))
+           # 55.2 第 5 条（2026-12-14 改）：就地失能不是"正常停机走完"，要置 27.2 的真锁存
+           # （要断电才能再使能），不再记 park_stop。原来这里要求相反。
+           and ex.bus.latch_status().get("disabled_latch")
+           and not ex.bus.latch_status().get("park_stop"))
     checks.append((
-        "⑤就地失能 J6→J1 全失能；期间其余关节动 5° 也不重新使能（记 park_stop，不算真锁存）",
+        "⑤就地失能 J6→J1 全失能；期间其余关节动 5° 也不重新使能（置真锁存，不记 park_stop）",
         bool(ok5),
         f"disabled={drop.get('disabled')} enable_calls {n_enable_before}"
         f"→{ex.bus.enable_calls} z={drop.get('j4_axis_z')}"))
@@ -327,7 +331,8 @@ def main() -> int:
     if METAL:
         # ---------- ⑪（55.2 第 5 条 / 55.2 第 8 条）金属臂的就地失能：回读、置真锁存、上限按配置、dq1 ≤ 1.5
         def _at_pre(ex_, dq1=0.0):
-            ex_.bus.enable_all(True, allow_restart=True)
+            if not ex_.bus.startup_done:
+                ex_.bus.enable_all(True, allow_restart=True)
             # 放在接住姿态上（J4 轴高 ≈ 名义接住高度 156，在上限 161 以内）；预停机点是 189.6，太高会被拒
             pre = [-90.0, 86.0, 4.0, 90.0, 0.0, 0.0]
             q = list(pre)
