@@ -23,6 +23,29 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# 54.2 第 12 条：金属臂下要在**临时目录里的已标定副本**上跑
+# （54.1 第 2 条以后 sign 是空时 turns()/out_deg() 会抛 CalibPending，未标定跑不了）
+import shutil as _shutil
+import tempfile as _tempfile
+
+
+def _use_temp_calibrated_if_metal():
+    from arm import config as _cfg
+    if _cfg.machine() != "metal":
+        return None
+    tmp = Path(_tempfile.mkdtemp(prefix="s54_cfg_"))
+    for f in _cfg.CONFIG_DIR.glob("*.json"):
+        _shutil.copy2(f, tmp / f.name)
+    _cfg.CONFIG_DIR = tmp
+    _cfg.BACKUP_DIR = Path(_tempfile.mkdtemp(prefix="s54_bak_"))
+    from arm.calib import calibrate_all_mock as _mk
+    _mk()
+    return tmp
+
+
+_use_temp_calibrated_if_metal()
+
 from arm.joints import JointBus, load_joint_configs
 from arm.sca import R_ERROR, R_POSITION
 
