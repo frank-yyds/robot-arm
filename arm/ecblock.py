@@ -136,7 +136,10 @@ class EcbLock:
                     "forced": True,
                 }
                 _write_holder(self.path, self.info, fd)
-                return
+                # 54.4 第 7 条：强制这一支原来 `return` 个 None、也没登记"锁被我拿着"、
+                # fd 还没人关。这里补上登记（release 才能释放），并返回 info。
+                _held_by_me[pid] = (self, 1)
+                return dict(self.info)
             while True:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

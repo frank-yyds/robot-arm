@@ -930,6 +930,8 @@ class Executor:
     def disconnect(self):
         # 52.1 第 5 条：断开就清掉全部强制继续令牌
         self.clear_force_tokens("断开连接")
+        # 54.4 第 7 条：ecb_allow_force 断开以后还挂着会让下一次连接又强制一次——断开就清
+        self.ecb_allow_force = False
         self._park_stop.set()
         # 37.3 第 2 条查到：_poll_loop 在 disconnect 后一直跑（20 Hz 预演算 FK/围栏），
         # 自检一次进程里反复 connect/disconnect 会越积越多、拖垮慢机器。这里停掉并 join。

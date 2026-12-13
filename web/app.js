@@ -2458,7 +2458,7 @@ function render473(c) {
     <div style="margin-top:4px">J4 有没有装挡块（47.2 第 3 条 f）：
       <select id="m47-j4stop" style="padding:3px 6px;border-radius:6px;background:#0b1219;color:#cfe0f0;border:1px solid #27384a">
         <option value="1"${m.j4_has_stop ? ' selected' : ''}>J4 装了打印挡块（按有机械限位做）</option>
-        <option value="0"${!m.j4_has_stop ? ' selected' : ''}>J4 没装（按目测零点 + 线限位做）</option>
+        <option value="0"${!m.j4_has_stop ? ' selected' : ''} disabled>J4 没装（按目测零点 + 线限位做；54.4 第 6 条：这一支暂不开放）</option>
       </select>
     </div>
     <div class="calib-actions" style="margin-top:6px">

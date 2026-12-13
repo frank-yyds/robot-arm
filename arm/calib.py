@@ -89,6 +89,33 @@ def patch_joint(name: str, **kw):
     tmp.replace(path)
 
 
+def _disable_checked(m, joint: str = "") -> tuple[bool, str]:
+    """54.4 第 3 条：失能要**看返回值 + 回读电源**；返回 (ok, 说明)。
+
+    校准、设零、写限位、中止这些入口原来直接 `m.disable()` 不管结果，
+    失能没成功也当成功了。这里统一：调两次、再读一次电源状态。
+    """
+    last = ""
+    for _ in range(2):
+        try:
+            if m.disable():
+                last = ""
+                break
+            last = "disable() 返回 False"
+        except Exception as exc:  # noqa: BLE001
+            last = f"disable() 抛异常：{exc}"
+        time.sleep(0.1)
+    try:
+        pw = m.power(timeout=0.1, retries=1)
+    except Exception:  # noqa: BLE001
+        pw = None
+    if pw != 0:
+        return False, (f"{joint or '这一颗'} 没失能（电源状态 "
+                       f"{'读不到' if pw is None else pw}）：{last or '回读不是 0'}；"
+                       "请拉空开断电，别用手掰")
+    return True, ""
+
+
 class CalibSession:
     def __init__(self, ex):
         self.ex = ex
@@ -1032,7 +1059,10 @@ class Calib473:
             is_remeasure = (phase == "remeasure") or (phase == "auto" and (
                 "remeasur" in stage or stage == "zeroed_m47"))
             if is_remeasure:
+                # 54.4 第 2 条：复测重做时旧的 offset 先当 0（原来会把上一次算出的 offset
+                # 再减一遍，读数越做越偏）
                 re = dict(self.re or {})
+                re["offset_deg"] = 0.0
                 re["q_plus_new" if which == "plus" else "q_minus_new"] = round(val, 3)
                 self.re = re
             else:
@@ -1218,13 +1248,11 @@ class Calib473:
                 raise CalibError(f"设零后切回电流模式没成功（回读模式 {mode_now}）")
         except Exception as exc:  # noqa: BLE001
             # 52.2 第 4 条：失败 → 这一颗失能、配置不写、停下
-            try:
-                mtr.disable()
-            except Exception as exc2:  # noqa: BLE001
-                # 52.5 第 7 条：失能失败要记下来（不能当成失能了）
-                self.s._set(msg=f"{j} 设零失败，而且失能也失败：{exc2}；请用户扶住臂、断电")
-                raise CalibError(f"{j} 设零失败（{exc}），失能也失败（{exc2}）："
-                                 "请用户扶住臂、断电") from None
+            # 54.4 第 3 条：失能要看返回值 + 回读电源
+            ok_off, why_off = _disable_checked(mtr, j)
+            if not ok_off:
+                self.s._set(msg=f"{j} 设零失败，而且{why_off}")
+                raise CalibError(f"{j} 设零失败（{exc}），而且{why_off}") from None
             self.s._set(stage="error", msg=f"{j} 设零失败（配置没写，这一颗已失能）：{exc}")
             raise CalibError(f"{j} 设零失败（配置没写，这一颗已失能）：{exc}") from None
         # 全部成功：现在才写配置。设零以后读数就是 0 (q=0)：sign 在这里定下来，
@@ -1417,12 +1445,10 @@ class Calib473:
                     # 52.2 第 6 条：失败就这一颗失能、配置不写、停下；不把旧限位写回电机
                     raise CalibError("回读不符（不恢复旧值、不存储）：" + "；".join(problems))
             except Exception as exc:  # noqa: BLE001
-                try:
-                    mtr.disable()
-                except Exception as exc2:  # noqa: BLE001
-                    self.s._set(msg=f"{j} 写限位失败，而且失能也失败：{exc2}；请用户扶住臂、断电")
-                    raise CalibError(f"{j} 写限位失败（{exc}），失能也失败（{exc2}）："
-                                     "请用户扶住臂、断电") from None
+                ok_off, why_off = _disable_checked(mtr, j)   # 54.4 第 3 条
+                if not ok_off:
+                    self.s._set(msg=f"{j} 写限位失败，而且{why_off}")
+                    raise CalibError(f"{j} 写限位失败（{exc}），而且{why_off}") from None
                 self.s._set(stage="error", msg=f"{j} 写限位失败（这一颗已失能，配置没写）：{exc}")
                 raise CalibError(f"{j} 写限位失败（这一颗已失能，配置没写）：{exc}") from None
             j2_low_note = None
@@ -1469,6 +1495,12 @@ class Calib473:
     def set_j4_has_stop(self, has_stop: bool) -> dict:
         """47.3：J4 有没有打印挡块，改了就写进配置留痕（用户 2026-12-12 定为“有”）。"""
         _assert_metal_config()
+        if not has_stop:
+            # 54.4 第 6 条：挡块已经装了，那一支（目测零点 + 线限位）没照 47.3 原文修过；
+            # 网页上不给选、API 也拒，等 PC 说了再做。
+            raise CalibError(
+                "J4 现在是装了打印挡块的（用户 2026-12-12 定）：走机械限位 ±146° 那一支。"
+                "“J4 没装”这一支还没照 47.3 原文修好（54.4 第 6 条），先不给选")
         with self.lock:
             self.j4_has_stop = bool(has_stop)
             _patch_calibration(j4_has_stop=bool(has_stop),
@@ -1631,7 +1663,9 @@ def reset_all(reason: str = "47.3 第 1 条：从零开始") -> dict:
     jpath = cfgmod.CONFIG_DIR / "joints.json"
     raw = json.loads(jpath.read_text(encoding="utf-8"))
     for n, j in (raw.get("joints") or {}).items():
-        design = j.get("eeprom_limits_deg") or j.get("eeprom_limits_design_deg")
+        # 54.4 第 1 条：**先取设计值字段**。原来优先取 `eeprom_limits_deg`（47.3 写进去的
+        # 实测值），再把它写回 design，等于把 §7 的设计值覆盖掉了。
+        design = j.get("eeprom_limits_design_deg") or j.get("eeprom_limits_deg")
         for k in TO_CLEAR_JFIELDS:
             if k in j:
                 j[k] = None if k in ("sign", "offset_deg", "eeprom_limits_deg",
@@ -1645,7 +1679,7 @@ def reset_all(reason: str = "47.3 第 1 条：从零开始") -> dict:
         j["sign_checked"] = False
         j["zero_date"] = ""
         if design:
-            j["eeprom_limits_design_deg"] = design
+            j["eeprom_limits_design_deg"] = list(design)   # 54.4 第 1 条：设计值不许被清/覆盖
         # 门槛不看这几项；启动检查读得懂的值用工厂默认（16.3 会按 §7 的规则再收窄）
         j["soft_limits_deg"] = [-FACTORY_SAFE[n], FACTORY_SAFE[n]]
         j["safe_limits_deg"] = [-FACTORY_SAFE[n], FACTORY_SAFE[n]]
