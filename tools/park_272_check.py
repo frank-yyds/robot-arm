@@ -40,9 +40,11 @@ def _use_temp_calibrated_if_metal():
     return tmp
 
 _use_temp_calibrated_if_metal()
+from arm import config as cfgmod  # noqa: E402
 from arm.executor import Executor  # noqa: E402
 
 PREREQ = {"gripper_empty": True, "workspace_clear": True, "shelf_ready": True}
+METAL = cfgmod.machine() == "metal"
 PARK_POSE = [92.181, 82.5527, 1.554, 45.4724, 0.0024, 0.0012]
 PRE_POSE = [92.181, 76.5, 13.5, 45.4724, 0.0024, 0.0012]
 
@@ -52,11 +54,18 @@ def new_exec(**faults) -> Executor:
     ex.connect("mock")
     base = copy.deepcopy(ex.park_cfg)
     base["park_taught"] = True
-    base["poses"]["park"] = list(PARK_POSE)
-    base["poses"]["pre"] = list(PRE_POSE)
-    base["poses"]["tuck"] = [92.181, 30.0, 30.0, 90.0, 0.0, 0.0]
-    base["park_side"] = 1
-    base["contact_j4_z"] = None
+    if METAL:
+        # 55.2 第 8 条：金属臂不套旧臂的 J1 +92.181 / park_side +1——姿态、侧别都用配置里的
+        # （实测版：−y 侧，park (−90, 85, 5, 90, 0, 0)、pre (−90, 76.6, 13.4, 90, 0, 0)）。
+        # mock 自检要让停机跑得起来，把“标定搁架前不许自动停机”那一份在副本里关掉。
+        base["auto_park_disabled"] = False
+        base["contact_j4_z"] = None
+    else:
+        base["poses"]["park"] = list(PARK_POSE)
+        base["poses"]["pre"] = list(PRE_POSE)
+        base["poses"]["tuck"] = [92.181, 30.0, 30.0, 90.0, 0.0, 0.0]
+        base["park_side"] = 1
+        base["contact_j4_z"] = None
     ex.park_cfg = copy.deepcopy(base)
     ex.bus.clear_faults()
     if faults:
@@ -315,6 +324,70 @@ def main() -> int:
     ok = all(c[1] for c in checks)
     for name, passed, detail in checks:
         print(f"  {'过' if passed else '没过'}：{name}\n        （{detail}）")
+    if METAL:
+        # ---------- ⑪（55.2 第 5 条 / 55.2 第 8 条）金属臂的就地失能：回读、置真锁存、上限按配置、dq1 ≤ 1.5
+        def _at_pre(ex_, dq1=0.0):
+            ex_.bus.enable_all(True, allow_restart=True)
+            # 放在接住姿态上（J4 轴高 ≈ 名义接住高度 156，在上限 161 以内）；预停机点是 189.6，太高会被拒
+            pre = [-90.0, 86.0, 4.0, 90.0, 0.0, 0.0]
+            q = list(pre)
+            q[0] = float(q[0]) + dq1
+            ex_.bus.set_targets_q({n: float(v) for n, v in zip(ex_.bus.order, q)}, confirm=False)
+            ex_.bus.target = {n: float(v) for n, v in zip(ex_.bus.order, q)}
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 5.0:
+                if max(abs(float(ex_.bus.q[n]) - q[i]) for i, n in enumerate(ex_.bus.order)) < 0.3:
+                    break
+                time.sleep(0.05)
+            return q
+
+        ex = new_exec()
+        zmax = ex.park_drop_z_max()
+        q_now = _at_pre(ex)
+        ex.park_step.update({"phase": "descending"})
+        r = ex.park_drop(confirmed=True)
+        lat = ex.bus.latch_status()
+        ok11 = (bool(r.get("ok")) and not ex.bus.startup_done
+                and bool(lat.get("disabled_latch"))
+                and (ex.park_step or {}).get("park_result") == "dropped_onto_shelf"
+                and len(r.get("disabled") or []) == 6
+                and float(r.get("j4_axis_z") or 999) <= zmax + 1e-6)
+        checks.append((
+            "⑪金属臂就地失能：六颗都失能、置真锁存、结果记 dropped_onto_shelf、J4 轴高 ≤ 名义接住高度+允差",
+            ok11, f"ok={r.get('ok')} disabled={len(r.get('disabled') or [])} latch={lat.get('disabled_latch')} "
+            f"z={r.get('j4_axis_z')} 上限={zmax:.1f} startup_done={ex.bus.startup_done}"))
+        ex.disconnect()
+
+        ex = new_exec()
+        _at_pre(ex, dq1=1.8)
+        ex.park_step.update({"phase": "descending"})
+        try:
+            ex.park_drop(confirmed=True)
+            r = {"ok": True}
+        except Exception as exc:  # noqa: BLE001
+            r = {"ok": False, "err": str(exc)}
+        ok12 = (not r.get("ok")) and "1.5°" in str(r.get("err")) and ex.bus.startup_done
+        checks.append((
+            "⑫金属臂就地失能：q1 偏 1.8°（>1.5°）拒绝，臂还使能着",
+            ok12, f"ok={r.get('ok')} err={str(r.get('err'))[:70]} startup_done={ex.bus.startup_done}"))
+        ex.disconnect()
+
+        ex = new_exec()
+        ex.park_cfg = copy.deepcopy(ex.park_cfg)
+        ex.park_cfg.pop("nominal_contact_tol_mm", None)
+        _at_pre(ex)
+        ex.park_step.update({"phase": "descending"})
+        try:
+            ex.park_drop(confirmed=True)
+            r = {"ok": True}
+        except Exception as exc:  # noqa: BLE001
+            r = {"ok": False, "err": str(exc)}
+        ok13 = (not r.get("ok")) and "算不出" in str(r.get("err")) and ex.bus.startup_done
+        checks.append((
+            "⑬金属臂就地失能：配置里没有允差算不出上限 → 拒绝（判不了就拦）",
+            ok13, f"ok={r.get('ok')} err={str(r.get('err'))[:70]} startup_done={ex.bus.startup_done}"))
+        ex.disconnect()
+
     print("结果：", "过" if ok else "没过")
     return 0 if ok else 1
 

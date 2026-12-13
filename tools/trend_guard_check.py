@@ -145,15 +145,22 @@ def main():
     shutil.rmtree(TRIAL_RUNS_DIR, ignore_errors=True)
     TRIAL_RUNS_DIR.mkdir(parents=True, exist_ok=True)
     results = {}
+    # 55.2 第 8 条：用例 3–5 注入的 J2 4 A 是按旧 mock 的 3 A 限流定的（ρ = 4/3）。
+    # 金属臂 J2 现在回读 6 A，同样的 4 A 只到 ρ = 67%，到不了“卡住”的 90%。
+    # 这里按这一颗配置的限流把注入电流等比放大（ρ 不变），判据一概不改。
+    _j2 = ((cfgmod.load_joints().get("joints") or {}).get("J2") or {})
+    _j2lim = float(_j2.get("required_current_limit_a") or 3.0)
+    _i_j2 = round(4.0 * _j2lim / 3.0, 3)
+    print(f"  （注入电流按 J2 限流缩放：限流 {_j2lim:g} A → 注入 {_i_j2:g} A，ρ 仍是 4/3）")
     cases = [
         ("1 落后 8° 但一直在追", [0, 60, 0, 0, 0, 0],
          {"slow": {"J2": 8.0}}, "no_abort"),
         ("2 J3 背离 13°/s 电流 0", [0, 0, 60, 0, 0, 0],
          {"drift": {"J3": -13.0}, "currents": {"J3": 0.0}}, "away0"),
-        ("3 J2 被推 5°/s ρ=1", [0, 60, 0, 0, 0, 0],
-         {"drift": {"J2": -5.0}, "currents": {"J2": 4.0}}, "away1"),
-        ("4 J2 堵住不动 ρ=1", [0, 60, 0, 0, 0, 0],
-         {"stuck": ["J2"], "currents": {"J2": 4.0}}, "stuck"),
+        ("3 J2 被推 5°/s ρ=4/3", [0, 60, 0, 0, 0, 0],
+         {"drift": {"J2": -5.0}, "currents": {"J2": _i_j2}}, "away1"),
+        ("4 J2 堵住不动 ρ=4/3", [0, 60, 0, 0, 0, 0],
+         {"stuck": ["J2"], "currents": {"J2": _i_j2}}, "stuck"),
         ("5 落后 22° 但仍在追", [0, 60, 0, 0, 0, 0],
          {"slow": {"J2": 3.0}}, "fallback"),
     ]

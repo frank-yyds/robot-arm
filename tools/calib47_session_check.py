@@ -294,8 +294,11 @@ def _run() -> int:
           lim["eeprom_deg"] == [-140.0, 140.0] and lim["soft_deg"] == [-135.0, 135.0]
           and lim["safe_deg"] == [-133.0, 133.0],
           f"{lim['eeprom_deg']}/{lim['soft_deg']}/{lim['safe_deg']}")
-    check("S13 电机里真的写了：位置限位 ±140°、存了 EEPROM",
-          abs(m.limits[0] + 140.0) < 1e-6 and abs(m.limits[1] - 140.0) < 1e-6
+    # 55.4 第 6 条：两头读数 = sign × 原始读数，offset（0.10）只来自这一次复测；写进电机的是
+    # “关节坐标 ±140 换到电机坐标”，所以跨度仍是 280、整体挪了一个 offset
+    check("S13 电机里真的写了：位置限位跨度 280°（关节坐标 ±140，电机坐标整体挪 offset）、存了 EEPROM",
+          abs((m.limits[1] - m.limits[0]) - 280.0) < 1e-6
+          and abs((m.limits[0] + m.limits[1]) / 2.0) < 0.2
           and ("save" in [w[0] for w in m.writes]),
           f"limits={m.limits} writes={[w[0] for w in m.writes][-6:]}")
     cfg = json.loads(JOINTS.read_text(encoding="utf-8"))["joints"]["J4"]
@@ -339,6 +342,7 @@ def _run() -> int:
     m3 = FakeMotor(0.0)
     s3.motor = m3
     m3_ = C.Calib473(s3)
+    m3_.sign_chosen = 1                 # 55.4 第 1 条：sign 没定就不记（不再当 +1）；这里先核过方向
     rec = m3_.record_raw("搁架 H3 那侧")["row"]
     check("S17 记读数（搁架标定用）：有时间和 q", rec["label"] == "搁架 H3 那侧" and "q_deg" in rec,
           str(rec))

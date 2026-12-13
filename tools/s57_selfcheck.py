@@ -434,8 +434,13 @@ def s57_4() -> None:
     bus.q["J3"] = 0.0
     msg = raises(lambda: m._out(10.0), "还没核方向")
     check("s57_4_1_out_sign_none_refused sign 没定时 _out 拒绝（不按 +1 算）", bool(msg), f"{msg[:40]}")
-    msg2 = raises(lambda: m.record_raw("自检"), "还没核方向")
-    check("s57_4_1_record_raw_sign_none_refused sign 没定时 record_raw 拒绝", bool(msg2), f"{msg2[:40]}")
+    _sg = ((cfgmod.load_joints().get("joints") or {}).get("J3") or {}).get("sign")
+    C.patch_joint("J3", sign=None, sign_checked=False)
+    try:
+        msg2 = raises(lambda: m.record_raw("自检"), "还没核方向")
+    finally:
+        C.patch_joint("J3", sign=_sg, sign_checked=True)
+    check("s57_4_1_record_raw_sign_none_refused 这次没核方向、配置里 sign 也是空 → record_raw 拒绝", bool(msg2), f"{msg2[:40]}")
     _sign_in(m, bus, "J3")
     # 第 6 条：两头读数不减配置里的 offset
     C.patch_joint("J3", offset_deg=5.0)

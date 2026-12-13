@@ -74,11 +74,11 @@ def busy_op(fn):
     两个慢操作叠着的时候，先做完的那个不会把 busy 清掉。
     """
     def wrapper(self, *args, **kwargs):
-        self._busy_enter()
+        _mark_busy(self, True)
         try:
             return fn(self, *args, **kwargs)
         finally:
-            self._busy_exit()
+            _mark_busy(self, False)
     return wrapper
 
 
@@ -87,12 +87,32 @@ def m47_busy_op(fn):
     把会话标成 busy：看门狗等它做完再判心跳。用户按停走的是 calib.abort()，不看 busy，照旧马上失能。
     """
     def wrapper(self, *args, **kwargs):
-        self.s._busy_enter()
+        _mark_busy(self.s, True)
+        self.s._op_enter = time.monotonic()      # 57.3 第 2 条：这次操作开始的时刻
         try:
             return fn(self, *args, **kwargs)
         finally:
-            self.s._busy_exit()
+            _mark_busy(self.s, False)
     return wrapper
+
+
+def _mark_busy(session, on: bool) -> None:
+    """有计数的会话用计数；自检里的假会话没有这两个方法，就退回置 busy 属性。"""
+    f = getattr(session, "_busy_enter" if on else "_busy_exit", None)
+    if callable(f):
+        f()
+    else:
+        session.busy = on
+
+
+def _stopped_during(session) -> bool:
+    """57.3 第 2 条：这次慢操作**开始以后**有没有按过停。
+
+    只看 abort() 的时刻是不是晚于这次操作开始的时刻；不看会话的 `_stop` 标志
+    （它在以前的流程里会残留成“已置位”，正常设零也会被当成按过停）。
+    """
+    return float(getattr(session, "_abort_at", 0.0) or 0.0) > float(
+        getattr(session, "_op_enter", 0.0) or 0.0)
 
 
 def patch_joint(name: str, **kw):
@@ -126,7 +146,7 @@ class CalibStopped(CalibError):
 
 
 def _raise_if_stopped(session, what: str, saved: bool):
-    if session._stop.is_set():
+    if _stopped_during(session):
         raise CalibStopped(session.joint or "这一颗", what, saved=saved)
 
 
@@ -180,6 +200,8 @@ class CalibSession:
         self._jog_from: float | None = None
         self._busy_n = 0                 # 57.3 第 4 条：慢操作计数
         self._m47_last: dict | None = None   # 最近一次拿到的 m47 快照（abort 不等 m47 锁时先用它）
+        self._abort_at = 0.0                  # 最近一次 abort() 的时刻
+        self._op_enter = 0.0                  # 最近一次慢操作开始的时刻
         # 47.3：从零完整校准的测量状态（同一会话里共用 motor/transport）
         self.m47 = Calib473(self)
         self.j2_6a_confirmed = False
@@ -686,6 +708,7 @@ class CalibSession:
         这颗已经松了）。
         """
         self._stop.set()
+        self._abort_at = time.monotonic()     # 57.3 第 2 条：按停的时刻（慢操作拿它判“做这一步时按过停”）
         m = self.motor
         not_off = ""
         if m is not None:
@@ -1430,7 +1453,7 @@ class Calib473:
         except CalibError:
             # 57.3 第 2 条：按停（abort）已经把连接关了、这一颗失能了，_motor() 会在 try 之前抛
             # “没有零扭矩使能的关节”——这时要报“已按停”，不是这条
-            if self.s._stop.is_set():
+            if _stopped_during(self.s):
                 raise CalibStopped(j, "设零", saved=False) from None
             raise
         cfg = load_joint_configs()[j]
@@ -1491,7 +1514,7 @@ class Calib473:
         except Exception as exc:  # noqa: BLE001
             # 52.2 第 4 条：失败 → 这一颗失能、配置不写、停下
             # 54.4 第 3 条：失能要看返回值 + 回读电源
-            if self.s._stop.is_set():
+            if _stopped_during(self.s):
                 raise CalibStopped(j, "设零", saved=saved) from None
             ok_off, why_off = _disable_checked(mtr, j)
             if not ok_off:
@@ -1504,7 +1527,8 @@ class Calib473:
         _raise_if_stopped(self.s, "设零", saved=saved)      # 57.3 第 2 条：按停以后不写配置
         today = _dt.date.today().isoformat()
         patch_joint(j, sign=int(sign), sign_checked=True, zero_date=today,
-                    zero_source=method)
+                    zero_source=method,
+                    offset_deg=0.0)      # 55.4 第 6 条：设零成功的同时把这一颗配置里的 offset 清成 0
         _patch_calibration_record(j, sign=int(sign), sign_votes=_sign_votes(self),
                                   zero_method=method, zero_date=today,
                                   zero_midpoint_deg=_r3(midpoint),
@@ -1664,7 +1688,7 @@ class Calib473:
             try:
                 mtr = self._motor()
             except CalibError:
-                if self.s._stop.is_set():       # 57.3 第 2 条，同 _do_set_zero
+                if _stopped_during(self.s):       # 57.3 第 2 条，同 _do_set_zero
                     raise CalibStopped(j, "写限位", saved=False) from None
                 raise
             lo_t, hi_t = limits_turns(j, lo, hi, sign=cfg.sign, offset=off)
@@ -1714,7 +1738,7 @@ class Calib473:
             except CalibStopped:
                 raise                                   # 57.3 第 2 条：按停，见 _do_set_zero
             except Exception as exc:  # noqa: BLE001
-                if self.s._stop.is_set():
+                if _stopped_during(self.s):
                     raise CalibStopped(j, "写限位", saved=saved) from None
                 ok_off, why_off = _disable_checked(mtr, j)   # 54.4 第 3 条
                 if not ok_off:
@@ -1785,8 +1809,13 @@ class Calib473:
         """记当前 q 读数（零扭矩）。搁架标定（47.3 第 5 条）就靠这个记六个读数。"""
         with self.lock:
             raw = self._raw_out()
-            # 55.4 第 1 条 / 第 6 条：按这一颗已核的 sign 算，不按配置里的（可能还是空的）sign
-            q = self._out(raw, self.sign_chosen)
+            # 55.4 第 1 条 / 第 6 条：先按这一颗这次已核的 sign；这次没核（比如搁架标定读数时）
+            # 就按配置里的 sign；两处都没有才拒绝（不按 +1 算）。不减配置里的 offset。
+            cfg = load_joint_configs()[self.s.joint]
+            sg = self.sign_chosen if self.sign_chosen is not None else cfg.sign
+            if sg is None:
+                raise CalibError(f"{self.s.joint} 还没核方向（sign 没定），读数不能当 +1 算：先做 47.3 第 3 条 a")
+            q = self._out(raw, int(sg))
             row = {"at": _now(), "joint": self.s.joint, "label": label,
                    "raw_out_deg": _r2(raw), "q_deg": _r3(q)}
             if extra:

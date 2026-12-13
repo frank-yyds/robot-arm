@@ -830,7 +830,10 @@ class Batcher:
                   "你点完以后脚本自动往下看结果。", flush=True)
             # 55.3 第 1 条：记下提示这一刻的停机 id，只认以后才开始的那一次（上一轮的 parked 不算）
             self.pending_park_manual = True
-            self._park_id0 = (self.park_step() or {}).get("park_id")
+            try:
+                self._park_id0 = (self.park_step() or {}).get("park_id")
+            except Exception:  # noqa: BLE001
+                self._park_id0 = None
             return
         self._post("/api/park", body)
 
