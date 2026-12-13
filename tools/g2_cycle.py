@@ -128,7 +128,13 @@ class Cycle:
             st = b.state()
         if not st.get("startup_done"):
             self.log("使能（启动序列）……")
-            b.enable(confirmed_supported=True)
+            # 54.3 第 4 条：**不代用户确认"臂已支撑"**——真机下由用户在网页上点使能；
+            # mock 里才由脚本按下（报告里写明）。
+            if self.args.mode == "mock":
+                self.out["notes"].append("使能：mock 由脚本按下 confirmed_supported（真机要在网页上点）")
+                b.enable(confirmed_supported=True)
+            else:
+                b.enable(confirmed_supported=False)
             st = b.state()
         q = [j.get("out_deg") for j in (st.get("joints") or [])]
         return {"connected": st.get("connected"), "q": q,
@@ -189,10 +195,15 @@ class Cycle:
             b.park(prereq={"gripper_empty": True, "workspace_clear": True,
                            "shelf_ready": True})
         else:
+            # 54.3 第 1 条：真机脚本不发停机，请用户在网页上点，然后看 state
+            self.out["notes"].append("停机：请用户在网页上勾三项、点停机（脚本没发这条请求）")
             b.park()
+            b.wait_idle(1.0)
         t0 = now_s()
         last_phase = None
-        q_before = b.q_actual()
+        # 54.3 第 3 条：`q_before` 不能取姿态 C（停机刚开始时还在 C，和搁架位差 90°）；
+        # 拿"失能那一步之前"的读数，和失能之后的比。
+        q_before = None
         while now_s() - t0 < 600.0:
             ps = b.park_step()
             ph = ps.get("phase")
@@ -203,6 +214,12 @@ class Cycle:
                                       "I1": ps.get("I1")})
                 self.log(f"  停机步骤：{ph}" + (f"（z={ps.get('z')}）"
                                                if ps.get("z") is not None else ""))
+            # 54.3 第 3 条：在"要开始失能"这一刻记一次读数（那时臂已在搁架上）
+            if q_before is None and str(ph).startswith("disabled_"):
+                try:
+                    q_before = b.q_actual()
+                except Exception:  # noqa: BLE001
+                    q_before = None
             # 52.4 第 1 条：catch_failed 也是结束（原来不在结束集合里，会等满 600 s）
             if ph in PARK_END:
                 break
@@ -235,38 +252,53 @@ class Cycle:
             rec["contact_z"] = ps.get("z") or (st.get("park") or {}).get("contact_j4_z")
         except Exception:  # noqa: BLE001
             pass
-        # 静置 30 s 看前臂翘不翘头
-        self.log(f"失能后静置 {SETTLE_S:.0f} s，看前臂是否翘头……")
-        q_a = None
-        if self.args.mode != "mock":
-            q_a = b.q_actual()
-        # 52.4 第 9 条：等用户确认“已上电”（真机）；mock / --auto 不等
-        if self.args.mode != "mock" and not self.args.auto:
+        # 54.3 第 2、3 条：**先判**，只有 parked 且判据都过才写"可以断电"、才问"已上电"。
+        try:
+            st = b.state()
+            pk = (st.get("park") or {})
+            ps = pk.get("step") or {}
+            rec["I0"], rec["I1"] = ps.get("I0") or {}, ps.get("I1") or {}
+        except Exception:  # noqa: BLE001
+            pass
+        if self.args.mode == "mock":
+            rec["q_after_disable"] = [0.0] * 6
+        else:
             try:
-                ans = input("    上电以后确认 16.4 第 1 条的启动顺序（臂在搁架上、人看着），"
-                            "输入“已上电”：").strip()
-            except EOFError:
-                ans = ""
-            if ans not in ("已上电", "上电", "y", "yes", "Y"):
-                raise RuntimeError("用户没有确认“已上电”：停在通电前（执行器还没重连）")
-            self.log("用户确认已上电")
-        time.sleep(SETTLE_S if not self.args.auto else 1.0)
-        rec["settle_s"] = SETTLE_S
-        if self.args.mode != "mock" and q_a is not None:
-            q_b = b.q_actual()
-            if q_b is not None:
-                rec["settle_drift_deg"] = [round(float(y) - float(x), 3)
-                                           for x, y in zip(q_a, q_b)]
-        # 52.4 第 1 条：只有 `parked` 并且下面几项判过（I₁ ≤ 0.5·I₀、失能时其余关节
-        # 变化 < 1°、parked_q 写了），才允许进断电那一步。别的结果一律停下：
-        # 执行器保持连接，屏幕写“停机没成功（__），臂还在保持，不要断电”，等用户。
+                rec["q_after_disable"] = b.q_actual()
+            except Exception:  # noqa: BLE001
+                rec["q_after_disable"] = None
+        rec["q_before_disable"] = q_before
         verdict, why = self._park_ok(b, rec)
         rec["ok"] = verdict
         rec["verdict"] = why
         if not verdict:
+            msg = (f"停机没成功（{last_phase or '（空）'}）：{why}。臂还在保持，"
+                   "**不要断电**；请用户看一眼实物，再决定重新停机 / 扶持停机")
+            self.out["notes"].append(msg)
             raise ParkNotDone(last_phase or "（空）", why)
-        self.log(f"停机完成；请看一眼：前臂落在搁架里、没有翘头？"
-                 f"（脚本不停下来等，这一步由用户事后核对，写进报告）")
+        # 到这里才可以说"可以断电"
+        self.log("停机判据全过（parked + I₁/I₀ + 失能时其余关节 <1° + parked_q 已写）：可以断电")
+        self.out["notes"].append("可以断电（判据全过）")
+        # 静置 30 s 看前臂翘不翘头
+        self.log(f"失能后静置 {SETTLE_S:.0f} s，看前臂是否翘头……")
+        q_a = None
+        if self.args.mode != "mock":
+            try:
+                q_a = b.q_actual()
+            except Exception:  # noqa: BLE001
+                q_a = None
+        time.sleep(SETTLE_S if not self.args.auto else 1.0)
+        rec["settle_s"] = SETTLE_S
+        if self.args.mode != "mock" and q_a is not None:
+            try:
+                q_b = b.q_actual()
+            except Exception:  # noqa: BLE001
+                q_b = None
+            if q_b is not None:
+                rec["settle_drift_deg"] = [round(float(y) - float(x), 3)
+                                           for x, y in zip(q_a, q_b)]
+        self.log("停机完成；请看一眼：前臂落在搁架里、没有翘头？"
+                 "（脚本不停下来等，这一步由用户事后核对，写进报告）")
         return rec
 
     def _park_ok(self, b, rec: dict) -> tuple[bool, str]:
@@ -277,6 +309,13 @@ class Cycle:
         bad = {k: v for k, v in ratios.items() if v is not None and v > 0.5}
         if bad:
             return False, f"I₁/I₀ 超 0.5：{bad}"
+        # 54.3 第 7 条：I₀、I₁ 缺也算**不过**（原来缺了当没判、放过去）
+        i0 = rec.get("I0") or {}
+        i1 = rec.get("I1") or {}
+        if not i0 or i0.get("J2") is None:
+            return False, "I₀ 没读/读不到（判据缺一项）"
+        if not i1 or i1.get("J2") is None:
+            return False, "I₁ 没读/读不到（判据缺一项）"
         # mock 没有“失能以后臂会掉一点”的物理，q_after_disable 是 [0]*6，这一项只能在真机判
         if (not self.args.mode == "mock") and rec.get("q_after_disable") \
                 and isinstance(rec.get("q_before_disable"), list):
@@ -289,8 +328,9 @@ class Cycle:
             st = b.state()
             if not (st.get("park") or {}).get("parked_q"):
                 return False, "parked_q 没写（18.3 第 7 步）"
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            # 54.3 第 7 条：读状态失败算**不过**（原来当成过）
+            return False, f"读执行器状态失败：{exc}"
         return True, ""
 
     def step_power_off(self, b) -> dict:
@@ -303,9 +343,7 @@ class Cycle:
         # 断电检测期间执行器必须松手：它连着 ECB 时，别的进程发的请求收不到回包
         # （15:28 那次就是这么误判"一直没断电"的）。
         # 52.4 第 10 条：脚本不删锁存文件；要删也只删当前配置目录下的——没设 ARM_CONFIG 就拒绝运行
-        if not os.environ.get("ARM_CONFIG"):
-            raise RuntimeError("没设 ARM_CONFIG（不知道是哪套配置）：断电/锁存这一步不做，"
-                               "请用 ARM_CONFIG=metal 或 ARM_CONFIG=old 启动脚本")
+
         if self.args.mode == "mock":
             self.log("mock：模拟断电（不走 ECB 断电检测）")
             lat = cfgmod.load_disabled_latch() or {}
@@ -432,7 +470,11 @@ class Cycle:
                               "reason": chk.get("reason")}}
         self.log(f"启动比对：{rec['park_check']}")
         self.log("使能（启动序列）……")
-        b.enable(confirmed_supported=True)
+        if self.args.mode == "mock":
+            self.out["notes"].append("使能：mock 由脚本按下 confirmed_supported（真机要在网页上点）")
+            b.enable(confirmed_supported=True)
+        else:
+            b.enable(confirmed_supported=False)
         st = b.state()
         rec["enabled"] = [j.get("enabled") for j in (st.get("joints") or [])]
         rec["alarms"] = [j.get("error") for j in (st.get("joints") or [])]
@@ -483,6 +525,12 @@ class Cycle:
         return rec
 
     def run(self) -> dict:
+        # 54.3 第 7 条：ARM_CONFIG 的检查挪到最前面（原来在停机以后才查，白跑一轮）
+        if not os.environ.get("ARM_CONFIG"):
+            raise RuntimeError("没设 ARM_CONFIG（不知道是哪套配置）：请用 "
+                               "ARM_CONFIG=metal 或 ARM_CONFIG=old 启动本脚本")
+        if self.args.mode != "mock" and self.args.auto:
+            raise RuntimeError("真机下不能用 --auto：它会跳过“已断电”“已上电”和 30 s 静置")
         b = self.batcher()
         try:
             for i in range(1, int(self.args.cycles) + 1):

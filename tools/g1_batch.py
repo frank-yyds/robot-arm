@@ -810,8 +810,29 @@ class Batcher:
             body["prereq"] = dict(prereq)
         if self.e is not None:
             self.e.park(False, prereq=prereq)
-        else:
-            self._post("/api/park", body)
+            return
+        # 54.3 第 1 条：**真机下脚本不发停机**（执行器只从请求里取三项前提，脚本不带就会被拒，
+        # G1 收不了尾；带又是代用户勾）。改成请用户在网页上勾三项、点停机，脚本看 state。
+        if not prereq:
+            print("\n>>> 停机：请**在网页上勾**三项前提（夹爪里没有东西 / 工作区已清空 /"
+                  " 搁架已放好），然后点“停机（18.3）”。脚本不代勾、也不发这条请求；"
+                  "你点完以后脚本自动往下看结果。", flush=True)
+            self.pending_park_manual = True
+            return
+        self._post("/api/park", body)
+
+    def wait_manual_park(self, timeout: float = 900.0) -> dict:
+        """54.3 第 1 条：等用户在网页上点完停机，返回停机结果（超时就报错）。"""
+        t0 = now_s()
+        while now_s() - t0 < timeout:
+            r = self.park_result()
+            res = str(r.get("park_result") or r.get("phase") or "")
+            if res in ("parked", "catch_failed", "contact_mismatch",
+                       "disable_failed", "disable_aborted", "aborted", "error"):
+                return r
+            time.sleep(0.5)
+        raise StopByRule("等用户在网页上停机超时", "收尾",
+                         f"{timeout:.0f} s 内没看到停机结果（state.park.park_result 一直是空）")
 
     def park_result(self) -> dict:
         """52.3 第 6 条：停机最后到了哪一步（park_step.park_result）+ 关键数。"""
@@ -908,22 +929,47 @@ class G1Runner:
             if j.get("pos_invalid"):
                 raise StopByRule("读数异常", where, str(j.get("name")))
 
+    def _write_cmd_count(self):
+        """54.3 第 6 条：执行器"写命令"的总计数（mock/直连直接读；HTTP 从 state 取）。"""
+        try:
+            if self.b.e is not None:
+                bus = getattr(self.b.e, "bus", None)
+                if bus is not None and hasattr(bus, "writes"):
+                    return int(bus.writes)
+                return None
+            st = self.b.state()
+            for key in ("writes", "write_count"):
+                if st.get(key) is not None:
+                    return int(st[key])
+            return None
+        except Exception:  # noqa: BLE001
+            return None
+
     def check_temp(self, where: str) -> None:
         t = self.b.temps()
+        # 54.2 第 11 条：逆变器温度是 1 Hz 读的，"多久以前读到的"从 state 取
+        try:
+            _st = self.b.state()
+            _age = _st.get("inverter_temp_age_s")
+        except Exception:  # noqa: BLE001
+            _age = None
         self.temp_log.append({"at": where, "time": time.strftime("%H:%M:%S"),
                               "motor": t["motor"], "inverter": t["inverter"]})
         # 52.4 第 7 条：读不到（None）算“读不到”，停下（原来 None 直接放过 60 ℃ 判据）
         unread = {n: v for n, v in t["motor"].items() if v is None}
+        # 54.2 第 11 条：逆变器温度现在 1 Hz、只在空闲/保持里读，运动中读不到是正常的
+        # （不是故障）；只有"连续 10 s 都读不到"才停。电机温度照旧，None 就是读不到。
         unread_inv = {n: v for n, v in (t.get("inverter") or {}).items() if v is None}
-        if unread or unread_inv:
+        unread_inv = {} if (_age is not None and float(_age) <= TEMP_INV_LOST_S) else unread_inv
+        if unread:
             raise StopByRule("温度读不到", where,
-                             f"电机温度 {list(unread)}、逆变器温度 {list(unread_inv)} 读不到")
+                             f"电机温度 {list(unread)} 读不到")
         hot = {n: v for n, v in t["motor"].items()
                if v is not None and float(v) >= TEMP_LIMIT_C}
         inv = t.get("inverter") or {}
         # 54.2 第 11 条：执行器改成 1 Hz、只在空闲/保持里读逆变器温度；G1 用最近一次
         # 读到的值，"连续 10 s 读不到"才停（原来 None 直接放过）。
-        age = s.get("inverter_temp_age_s")
+        age = _age
         if (all(v is None for v in inv.values())
                 and (age is None or float(age) > TEMP_INV_LOST_S)):
             raise StopByRule(f"逆变器温度连续 {TEMP_INV_LOST_S:.0f} s 读不到", where,
@@ -948,6 +994,11 @@ class G1Runner:
         """预演 → 执行 → 等停 → 读终点误差。停止规则触发时抛 StopByRule；
         普通 MotionError（中止）记进 abort 并抛 StopByRule('执行器中止')。"""
         self.seg_no += 1
+        # 54.3 第 6 条：batch_stat 真的更新（原来只在开头初始化，从来没变）
+        try:
+            self.batch_stat["legs"] = int(self.batch_stat.get("legs") or 0) + 1
+        except Exception:  # noqa: BLE001
+            pass
         q_from = self.b.q_actual()
         if q_from is None:
             raise StopByRule("读数异常", where, "读不到完整六关节位置，不发这一段")
@@ -1276,7 +1327,23 @@ class G1Runner:
         if q is None or max(abs(v) for v in q) > ZERO_TOL_DEG:
             raise StopByRule("读数异常/不在零位", "第2批 出发前",
                              f"当前 {None if q is None else fmt_q(q)}")
-        # 先预演，核一下预演期间没有写命令（trace/CSV 里没有 0x0A）
+        # 54.3 第 6 条：真的核一下"预演期间没有写命令"（原来只有一句注释）。
+        # 做法：预演 + 数执行器的写命令计数（mock/直连能直接问；HTTP 走 state）。
+        try:
+            n_before = self._write_cmd_count()
+            # 只要"预演"（规划），不执行：走执行器的 preview 接口，不写任何电机
+            self._plan_preview(POSE_C)
+            n_after = self._write_cmd_count()
+            if n_before is not None and n_after is not None:
+                self.notes.append(f"第2批 预演期间写命令 {n_before} → {n_after}"
+                                  + ("（没有写，0x0A 为 0）" if n_after == n_before else "（有写！）"))
+                if n_after != n_before:
+                    raise StopByRule("第2批 预演期间有写命令", "第2批",
+                                     f"写命令计数 {n_before} → {n_after}")
+        except StopByRule:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.notes.append(f"第2批 预演期间写命令没法核（{exc}）")
         self.do_seg("2 同步到 C", "全部", POSE_C, "第2批 →C")
         self.do_seg("2 同步到 C", "全部", ZERO, "第2批 C→零位")
         self.end_batch()
@@ -1309,7 +1376,9 @@ class G1Runner:
         where = f"第3批 第{group}组 第{trip}趟 {leg_name}"
         press_no = None
         if leg_name == "去" and trip == 5 and group in (1, 2, 3):
-            press_no = "web" if getattr(self.args, "press_web", False) else "agent"
+            # 54.3 第 5 条：**默认让用户在网页上手按**；只有启动时明确给了 --press-sim
+            # 才由脚本代按（原来反了：默认代按，给 --press-web 才让用户按）。
+            press_no = "agent" if getattr(self.args, "press_sim", False) else "web"
         if press_no is None:
             self.do_seg("3 往返", "J1/J2/J3/J4", q_to, where)
             return
@@ -1320,6 +1389,12 @@ class G1Runner:
         start_q = self.b.q_actual() or [float(v) for v in q_from]
         segs, _vel = self.b.plan(tuck_q)
         # 先起记录（trace 的线程在真机上要 10–100 ms 才起来，按停那一刻才有 trace）
+        # 54.3 第 7 条：按停前清掉上一次的回拉（否则第 2、3 组可能报的是上一次按停的数）
+        try:
+            if self.b.e is not None:
+                self.b.e._backlash_last = None
+        except Exception:  # noqa: BLE001
+            pass
         self._trace_start(seconds=45.0)
         total_T = float(sum(float(sg.get("T") or 0) for sg in segs) or 30.0)
         frac_goal = float(self.args.press_at or 0.5)
@@ -1338,7 +1413,7 @@ class G1Runner:
         # 停生效 = 出现“中止保持”；等 5 s（mock 代发）/300 s（等用户，够了）
         pressed = False
         t_w = now_s()
-        limit_w = 5.0 if self.args.press_sim else 60.0
+        limit_w = 5.0 if self.args.press_sim else 300.0   # 54.3 第 5 条：等用户手按给 300 s
         nxt_note = t_w + 30.0
         while now_s() - t_w < limit_w:
             if self.b.phase() == "aborted":
@@ -1391,7 +1466,11 @@ class G1Runner:
         # 52.4 第 3 条：中止原因必须是**这一次的按停**（来源 web / agent）才算“按停生效”；
         # 别的原因（起步反向、目标不变却被带着走、保持失效、心跳中止……）停下整批、报原文。
         reason_txt = str(self.b.phase_reason() or "")
-        stop_src_ok = bool(pressed) and reason_txt.startswith(("按停", "脚本按停"))
+        # 54.3 第 7 条：要和**这一次按停的来源**对上（"按停（来源没写）"不算；
+        # 脚本代按只认"按停（agent）/脚本按停"，用户手按只认"按停（网页）"）。
+        want = ("按停（agent）", "脚本按停") if press_no == "agent_script" else ("按停（网页）",)
+        stop_src_ok = bool(pressed) and any(t in reason_txt for t in want) \
+            and "来源没写" not in reason_txt
         self.stop_events.append({
             "where": where, "source": press_no, "pressed": pressed,
             "stop_source_ok": stop_src_ok, "reason": reason_txt,
@@ -1502,7 +1581,14 @@ class G1Runner:
                 self.check_temp(f"第3批 第{group}组 之后")
         # 第 3 组走完：请用户说顺不顺、有没有异响
         print("\n>>> 第 3 批走完：请用户看六个关节是不是连续转、有没有一卡一卡、有没有异响")
-        self.notes.append("第3批结束时问了用户顺不顺/异响（用户说：____）")
+        # 54.3 第 5 条：要**等**用户回答（原来只记一句"用户说：____"就过去了）
+        _ans3 = ""
+        if self.b.e is None and not getattr(self.args, "auto_go", False):
+            try:
+                _ans3 = input("    六个关节是不是连续转、有没有异响？（说完按回车）").strip()
+            except EOFError:
+                _ans3 = ""
+        self.notes.append(f"第3批结束时问了用户顺不顺/异响（用户说：{_ans3 or '____'}）")
         self.end_batch()
 
     # ---- 第 4 批：点动 ----
@@ -1558,15 +1644,22 @@ class G1Runner:
             except EOFError:
                 pass
         try:
-            # 52.4 第 5 条：真机脚本不代勾前提（park 不带 prereq）；
-            # mock 的“网页”就是脚本自己：这里按下这三项（等于用户在网页上勾了），
-            # 报告里写明是 mock 代勾，真机不能省。
+            # 52.4 第 5 条 + 54.3 第 1 条：真机脚本**不发停机**（前提三项要用户在网页上勾），
+            # 只请用户去点、然后脚本看 state；mock 的“网页”就是脚本自己，按下三项。
             if self.b.e is not None:
                 self.notes.append("收尾停机前提：mock 由脚本按下三项（真机要在网页上勾）")
                 self.b.park(prereq={"gripper_empty": True, "workspace_clear": True,
                                     "shelf_ready": True})
             else:
                 self.b.park()
+                self.notes.append("收尾停机：请用户在网页上点（脚本没发这条请求）")
+                res = self.b.wait_manual_park(900.0)
+                self.notes.append(f"停机结果：{res.get('park_result') or res.get('phase')}")
+                self.end_batch()
+                if str(res.get("park_result") or res.get("phase")) != "parked":
+                    raise StopByRule("收尾停机没成功（臂还在保持，**不要断电**）", "收尾",
+                                     str(res.get("reason") or res.get("park_result")))
+                return
         except Exception as exc:  # noqa: BLE001
             self.notes.append(f"收尾停机被拒：{exc}")
             self.end_batch()
@@ -1790,15 +1883,23 @@ def main(argv=None) -> int:
     ap.add_argument("--press-at", default="0.5",
                     help="mock 用：按停触发在 J1 走完多少比例（默认 0.5）")
     ap.add_argument("--press-web", action="store_true",
-                    help="第 1 组第 5 趟改回“等用户在网页手按”（默认脚本自己按停）")
+                    help="（旧开关，现在默认就是等用户在网页手按；留着只为兼容老命令）")
     ap.add_argument("--part", choices=("full", "from3"), default="full",
                     help="full=全部；from3=只跑第 3、4 批和收尾（臂要已在收拢点/零位）")
     ap.add_argument("--press-sim", action="store_true",
-                    help="mock 用：第 1 组第 5 趟的“用户按停”由脚本代发（不改报告里标 web）")
+                    help="mock/自检用：第 1 组第 5 趟由脚本代发按停（真机下这个参数会被拒绝）")
     ap.add_argument("--auto-go", action="store_true",
                     help="mock/自检用：每批不等用户输入“开始”（真机不要用）")
     args = ap.parse_args(argv)
 
+    # 54.3 第 5 条：这几个开关是给 mock/自检用的，真机下一律拒绝
+    if args.mode != "mock":
+        bad = [n for n, on in (("--auto-go", getattr(args, "auto_go", False)),
+                               ("--press-sim", getattr(args, "press_sim", False)))
+               if on]
+        if bad:
+            raise SystemExit(f"✗ 真机下不能用 {'、'.join(bad)}：它们会替用户确认/按停。"
+                             "请去掉这些参数重新跑")
     if args.mode == "mock":
         rep = run_mock(args)
     else:
