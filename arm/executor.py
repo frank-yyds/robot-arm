@@ -58,7 +58,8 @@ from . import sweep as sweepmod
 # 54.2 第 11 条：逆变器温度最多 1 Hz 读一次（和运动循环抢总线会引出读丢中止）
 INV_TEMP_EVERY_S = 1.0
 
-from .calib import (CalibError, CalibSession, check_zero_after_power as check_zero_47_3,
+from .calib import (CalibError, CalibSession, _disable_checked,
+                    check_zero_after_power as check_zero_47_3,
                     limits_turns, reset_all as reset_47_3_all)
 from .collision import CollisionMonitor
 from .fence import Fence
@@ -2218,19 +2219,28 @@ class Executor:
         others = [x for x in self.robot.joint_names if x != n]
         still = []
         for x in others:
+            # 55.1 第 4 条：“其余关节还使能着”这一项，没应答（None）/ 抛异常都不算失能
             try:
-                if self.bus.motors[x].power(timeout=0.08, retries=1) == 1:
-                    still.append(x)
+                pw_o = self.bus.motors[x].power(timeout=0.08, retries=1)
             except Exception:  # noqa: BLE001
+                pw_o = None
+            if pw_o != 0:
                 still.append(x)
         if still:
-            raise MotionError("这些关节还使能着：" + "、".join(still)
+            raise MotionError("这些关节还使能着（或者没应答）：" + "、".join(still)
                               + "：先把它们失能，再读位置")
         was_on = False
         try:
             was_on = mm.power(timeout=0.08, retries=1) == 1
         except Exception:  # noqa: BLE001
             was_on = False
+        # 55.1 第 4 条：照 prepare 做——这是断电重上电以后第一次使能，电机在什么模式没人知道。
+        # 使能以后回读模式、报警码、电流，读不到就算不过；任何出口都先失能（看返回值 + 回读电源）。
+        def _off_fail(text: str):
+            ok_off, why_off = _disable_checked(mm, n)
+            raise MotionError(text if ok_off
+                              else f"{text}；{n} 可能还使能着，请拉空开（{why_off}）")
+
         if not was_on:
             # 零扭矩使能这一颗（电流模式、0 A），只为读一次位置
             try:
@@ -2239,21 +2249,35 @@ class Executor:
             except Exception as exc:  # noqa: BLE001
                 self._log_safety(f"读 {n} 前切电流模式失败：{exc}")
             if not mm.enable():
-                raise MotionError(f"{n} 零扭矩使能无应答，读不到位置")
+                _off_fail(f"{n} 零扭矩使能无应答，读不到位置")
             mm.set_mode(MODE_CURRENT)
             mm.set_current_a(0.0)
             time.sleep(0.15)
-        p = mm.pos_turns(timeout=0.25, retries=3)
-        if p is None:
             try:
-                mm.disable()
-            except Exception:  # noqa: BLE001
-                pass
-            raise MotionError(f"{n} 读不到位置（零扭矩读一次）")
+                mode_r = mm.mode()
+                err_r = mm.error()
+                cur_r = mm.current_a()
+                bad = (mode_r != MODE_CURRENT or err_r != 0 or cur_r is None
+                       or abs(float(cur_r)) > 0.3)
+                why = ("模式回读 %r" % (mode_r,) if mode_r != MODE_CURRENT else
+                       ("报警码回读 %r" % (err_r,) if err_r != 0 else
+                        ("电流回读 %r" % (cur_r,))))
+            except Exception as exc:  # noqa: BLE001
+                bad, why = True, f"回读抛异常：{exc}"
+            if bad:
+                _off_fail(f"{n} 零扭矩使能后回读不对（{why}），读不到位置；已失能")
         try:
-            mm.disable()
-        except Exception as exc:  # noqa: BLE001
-            self._log_safety(f"搁架标定读 {n} 后失能失败：{exc}")
+            p = mm.pos_turns(timeout=0.25, retries=3)
+        except Exception:  # noqa: BLE001
+            p = None
+        if p is None:
+            _off_fail(f"{n} 读不到位置（零扭矩读一次）")
+        # 读完失能：看返回值 + 回读电源
+        if not was_on:
+            ok_off, why_off = _disable_checked(mm, n)
+            if not ok_off:
+                self._log_safety(f"搁架标定读 {n} 后：{why_off}")
+                raise MotionError(f"{n} 可能还使能着，请拉空开（{why_off}）")
         raw = float(p) * 10.0
         cfg = load_joint_configs().get(n)
         sign = None if cfg is None else cfg.sign
@@ -5751,9 +5775,16 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/calib/m47/start_reading":
                 # 52.2 第 7 条：搁架标定分颗读一次位置（零扭矩读、读完失能，不进位置模式）
                 EXEC.require_token(body)
-                return self._json(200, {"ok": True,
-                                        "record": EXEC.read_park_q_raw(
-                                            str(body.get("joint") or ""))})
+                rec = EXEC.read_park_q_raw(str(body.get("joint") or ""))
+                # 55.1 第 3 条：读数存进执行器（进 /api/state 的快照），网页只显示
+                EXEC.calib.m47.set_park_reading(rec.get("joint") or "", rec)
+                return self._json(200, {"ok": True, "record": rec,
+                                        "m47": EXEC.calib.m47.snapshot()})
+            if p == "/api/calib/m47/park_clear":
+                # 55.1 第 3 条：清空执行器存的六个读数
+                EXEC.require_token(body)
+                EXEC.calib.m47.clear_park_readings()
+                return self._json(200, {"ok": True, "m47": EXEC.calib.m47.snapshot()})
             if p == "/api/calib/m47/info":
                 EXEC.require_token(body)
                 return self._json(200, {"ok": True, "info": EXEC.calib.m47.info(),
@@ -5769,7 +5800,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "m47": r})
             if p == "/api/calib/m47/measure_limit":
                 EXEC.require_token(body)
-                r = EXEC.calib.m47.measure_limit(str(body.get("which") or ""))
+                # 55.1 第 1 条：phase 要传下去（原来在这里丢掉了，J2–J5 的复测全靠后端猜）；
+                # 55.1 第 2 条：J1、J6 传 no_tension=True = 这一头条还没绷紧
+                ph = str(body.get("phase") or "auto")
+                if ph not in ("auto", "first", "remeasure"):
+                    raise MotionError(f"phase 只能是 auto / first / remeasure，收到 {ph!r}")
+                r = EXEC.calib.m47.measure_limit(str(body.get("which") or ""), ph,
+                                                 bool(body.get("no_tension", False)))
                 return self._json(200, {"ok": True, "m47": r})
             if p == "/api/calib/m47/zero_guide":
                 EXEC.require_token(body)
@@ -5821,9 +5858,12 @@ class Handler(BaseHTTPRequestHandler):
             # 52.2 第 7 条：搁架标定
             if p == "/api/park/calib47":
                 EXEC.require_token(body)
-                q = body.get("q")
+                # 55.1 第 3 条：六个读数用执行器自己存的，**不收网页传来的 q**
+                # （原来读数只在网页 STATE 里，每次推送都换掉，“算并保存”永远说六颗没读全）
+                if body.get("q") is not None:
+                    raise MotionError("搁架标定的六个读数由执行器存（55.1 第 3 条）：接口不收网页传来的 q")
                 r = EXEC.calib.m47.park_calib(
-                    q, body.get("h3_mm"), body.get("h4_mm"),
+                    None, body.get("h3_mm"), body.get("h4_mm"),
                     apply=bool(body.get("apply", False)))
                 return self._json(200, {"ok": bool(r.get("ok")), **r})
             # 52.2 第 8 条：断电重上电核零点

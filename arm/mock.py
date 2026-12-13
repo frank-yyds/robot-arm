@@ -20,7 +20,7 @@ import threading
 import time
 
 from .joints import JointState, load_joint_configs
-from .sca import (MODE_PROFILE_POSITION, R_CURRENT_LIMIT, R_ERROR, R_MODE,
+from .sca import (MODE_PROFILE_POSITION, MODE_CURRENT, R_CURRENT_LIMIT, R_ERROR, R_MODE,
                   R_POSITION, R_POWER)
 
 
@@ -895,6 +895,21 @@ class MockMotor:
         if self.bus._lost(self.name, R_ERROR):
             return None
         return self.bus.error_bits.get(self.name, self.bus._errors.get(self.name, 0))
+
+    def current_a(self, timeout=None, retries=None):
+        # 55.1 第 4 条：read_park_q_raw 使能以后要回读电流（真机 ScaMotor.current_a）。
+        # 电流模式下给的是 0 A，回读就是 0（自检可以用 currents={J: x} 注入）；
+        # 别的模式下按 mock 原来的电流模型（current_fn）给。
+        if self.bus.force_mode.get(self.name) == MODE_CURRENT:
+            v = self.bus.current_override.get(self.name)
+            return 0.0 if v is None else float(v)
+        v = self.bus.current_override.get(self.name)
+        if v is None and self.bus.current_fn is not None:
+            try:
+                v = float(self.bus.current_fn(self.name, dict(self.bus.q), dict(self.bus.v)))
+            except Exception:  # noqa: BLE001
+                v = None
+        return None if v is None else float(v)
 
     def clear_error(self):
         self.bus._errors[self.name] = 0

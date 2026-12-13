@@ -180,8 +180,8 @@ class CalibSession:
                 "zeroed": {n: bool(c.zero_date) for n, c in cfg.items()},
                 "sign_checked": {n: bool(c.sign_checked) for n, c in cfg.items()},
                 "signs": {n: c.sign for n, c in cfg.items()},
-                # 47.3：从零标定的测量状态
-                "m47": m47_snap,   # 在会话锁外面取好的，见上
+                # 47.3：从零标定的测量状态（在会话锁外面取好的，见上）
+                "m47": m47_snap,
                 "calibrated": {n: bool(c.zero_date and c.sign_checked
                                        and c.sign is not None and c.eeprom_limits_deg)
                                for n, c in cfg.items()},
@@ -232,14 +232,15 @@ class CalibSession:
         target_mid = target.id
 
         # 其余关节全部失能
+        # 55.1 第 4 条：看 disable() 的返回值（它本来就是按 0x2B 回读判的），
+        # 返回 False / 抛异常都算没确认失能（原来没应答就当失能了）
         still_on = []
         for n, c in cfg.items():
             if n == joint:
                 continue
             om = ScaMotor(t, c.id)
             try:
-                om.disable()
-                if om.power() == 1:
+                if not om.disable():
                     still_on.append(n)
             except Exception:  # noqa: BLE001
                 still_on.append(n)
@@ -248,6 +249,25 @@ class CalibSession:
             raise RuntimeError("这些关节没有确认失能：" + ", ".join(still_on)
                                + "；先手动/用网页全部失能再校准")
         m = ScaMotor(t, target_mid)
+
+        def _bail(text: str, stage: str = "error"):
+            """55.1 第 4 条：prepare 的**每个**失败出口都先失能（调两次 + 回读电源）。
+
+            使能是看 0x2B 回读判的，回读丢了电机可能其实已经使能了；这时 self.motor
+            还没设，按“中止”也够不到它。失能的回读不是 0 就在屏幕上写“可能还使能着，请拉空开”。
+            """
+            ok_off, why_off = _disable_checked(m, joint)
+            t.close()
+            self.ex._calib_active = False
+            if ok_off:
+                full = text
+            else:
+                # 失不掉：原文里“已失能”那半句去掉，换成“可能还使能着”
+                full = (text.replace("，已失能", "").replace("已失能", "")
+                        + f"；{joint} 可能还使能着，请拉空开（{why_off}）")
+            self._set(stage=stage, msg=full)
+            raise RuntimeError(full)
+
         # 零扭矩使能：先尽量把模式设成电流、电流 0，再使能；使能后立刻再给 0 A
         try:
             m.set_mode(MODE_CURRENT)
@@ -255,8 +275,7 @@ class CalibSession:
         except Exception:  # noqa: BLE001
             pass
         if not m.enable():
-            t.close()
-            raise RuntimeError(f"{joint} 使能无应答")
+            _bail(f"{joint} 使能无应答")
         # 54.1 第 7 条（27.2 第 6 条）：使能以后**马上**给电流模式 0 A，0.1 s 内回读模式，
         # 不是电流模式就失能。原来是 使能 → 等 0.3 s → 再切一次 → 等 0.2 s → 才读。
         m.set_mode(MODE_CURRENT)
@@ -268,14 +287,14 @@ class CalibSession:
             m.set_current_a(0.0)
             time.sleep(0.1)
             mode_en = m.mode()
-        if mode_en is not None and mode_en != MODE_CURRENT:
-            m.disable()
-            t.close()
-            raise RuntimeError(f"{joint} 使能后不在电流模式（回读 {mode_en}）："
-                               "不能保证零扭矩，已失能")
+        # 55.1 第 4 条：模式读不到（None）也算不过
+        if mode_en is None or mode_en != MODE_CURRENT:
+            _bail(f"{joint} 使能后不在电流模式（回读 {mode_en}）：不能保证零扭矩，已失能")
         # 54.1 第 7 条（47.3 第 1 条最后一句）：使能以后读一次报警码，不是 0 就记原文、
-        # 失能、停下，**不清报警**。
+        # 失能、停下，**不清报警**。55.1 第 4 条：读不到也算不过。
         err_en = m.error()
+        if err_en is None:
+            _bail(f"{joint} 使能后读不到报警码：不能确认电机没有报警，已失能")
         time.sleep(0.2)
 
         def read_pos(tries: int = 10):
@@ -311,52 +330,36 @@ class CalibSession:
             info = diag_text()
             err_txt = ("没读回报警码" if er0 is None else
                        f"0x{int(er0):04X} {describe_error(int(er0))}")
-            m.disable()
-            t.close()
-            self.ex._calib_active = False
-            self._set(stage="error",
-                      msg=(f"{joint} 零扭矩使能后读不到位置；错误原文：{err_txt}；{info}"))
-            raise RuntimeError(
-                f"{joint} 零扭矩使能后读不到位置；错误原文：{err_txt}（{info}）。"
-                "按 47.3 第 1 条记下错误原文、停下，不要先改电机参数（连报警也不清）")
+            _bail(f"{joint} 零扭矩使能后读不到位置；错误原文：{err_txt}；{info}。"
+                  "按 47.3 第 1 条记下错误原文、停下，不要先改电机参数（连报警也不清）")
         mode = m.mode()
-        cur = m.current_a()
         if mode is not None and mode != MODE_CURRENT:
             # 再试一次切电流模式
             m.set_mode(MODE_CURRENT)
             m.set_current_a(0.0)
             time.sleep(0.1)
             mode = m.mode()
-        if mode is not None and mode != MODE_CURRENT:
-            m.disable()
-            t.close()
-            raise RuntimeError(f"{joint} 切不到电流模式（当前 {mode}），不能保证零扭矩")
-        if cur is not None and abs(cur) > 0.3:
-            m.disable()
-            t.close()
-            raise RuntimeError(f"{joint} 零扭矩时电流 {cur:.2f} A > 0.3 A，拒绝继续")
+        if mode is None or mode != MODE_CURRENT:
+            _bail(f"{joint} 切不到电流模式（当前 {mode}），不能保证零扭矩")
+        cur = m.current_a()
+        # 55.1 第 4 条：电流读不到也算不过（不能确认是零扭矩）
+        if cur is None:
+            _bail(f"{joint} 读不到电流，不能确认是零扭矩")
+        if abs(cur) > 0.3:
+            _bail(f"{joint} 零扭矩时电流 {cur:.2f} A > 0.3 A，拒绝继续")
         # 54.1 第 7 条：使能后的报警码不是 0 → 记原文、失能、停下，不清报警
-        if err_en is not None and int(err_en) != 0:
+        if int(err_en) != 0:
             info = diag_text()
-            m.disable()
-            t.close()
-            self.ex._calib_active = False
-            self._set(stage="error",
-                      msg=(f"{joint} 零扭矩使能后报警 0x{int(err_en):04X} "
-                           f"{describe_error(int(err_en))}；{info}；没有清报警，已失能"))
-            raise RuntimeError(
-                f"{joint} 零扭矩使能后报警 0x{int(err_en):04X} "
-                f"{describe_error(int(err_en))}（{info}）。按 47.3 第 1 条记下原文、停下，"
-                "不要清报警")
+            _bail(f"{joint} 零扭矩使能后报警 0x{int(err_en):04X} "
+                  f"{describe_error(int(err_en))}；{info}；没有清报警，已失能。"
+                  "按 47.3 第 1 条记下原文、停下，不要清报警")
         time.sleep(0.1)
         pos2 = read_pos(6)
         if pos2 is not None:
             pos = pos2
         batt = m.battery_v()
         if batt is not None and batt < 2.5:
-            m.disable()
-            t.close()
-            raise RuntimeError(f"电池 {batt:.2f} V < 2.5 V，先通电充电，不做")
+            _bail(f"电池 {batt:.2f} V < 2.5 V，先通电充电，不做")
         self.transport = t
         self.motor = m
         self.joint = joint
@@ -821,13 +824,14 @@ def limits_from_measure(name: str, travel: float, wire_stop: float | None = None
         minus = wire_minus if wire_minus is not None else wire_stop
         hi_abs = cap if plus is None else min(float(plus) - WIRE_MARGIN_DEG, cap)
         lo_abs = cap if minus is None else min(float(minus) - WIRE_MARGIN_DEG, cap)
+        scan = float(WIRE_SCAN_DEG.get(name, cap + WIRE_MARGIN_DEG))    # 转到这儿还没绷紧：J1 150、J6 175
         if plus is None:
-            notes.append(f"正方向线没到 {cap + WIRE_MARGIN_DEG}°，用 §7 {cap}°")
+            notes.append(f"正方向线没到 {scan:g}°，用 §7 {cap:g}°")
         else:
             notes.append(f"正方向线绷紧 {float(plus):.2f}° − 10° = {hi_abs:.2f}°，"
                          f"§7 {cap}°，取 {hi_abs:.2f}°")
         if minus is None:
-            notes.append(f"负方向线没到 {cap + WIRE_MARGIN_DEG}°，用 §7 {cap}°")
+            notes.append(f"负方向线没到 {scan:g}°，用 §7 {cap:g}°")
         else:
             notes.append(f"负方向线绷紧 {float(minus):.2f}° − 10° = {lo_abs:.2f}°，"
                          f"§7 {cap}°，取 {lo_abs:.2f}°")
@@ -882,6 +886,9 @@ class Calib473:
         self.j4_has_stop = _j4_has_stop_from_cfg()
         self._park_result: dict | None = None
         self.records: list[dict] = []
+        # 55.1 第 3 条：47.3 第 5 条的六个“手放”读数存在这里（进快照），
+        # 不再只放在网页的 STATE 里（20 Hz 一推就没了）。逐颗 reset_joint 不清它。
+        self.park_readings: dict | None = None
         self._reset_measure()
 
     # ---------- 工具 ----------
@@ -893,6 +900,8 @@ class Calib473:
         self.sign_pending: int | None = None   # 54.1 第 5 条：第一次手拨的暂定方向（不算数）
         self.q_plus: float | None = None       # 第一次两头（乘过初始 sign 才读得到“正负”）
         self.q_minus: float | None = None
+        # 55.1 第 2 条：J1、J6 转到 ±150° / ±175° 线还没绷紧的那一头记在这里（那一头用 §7）
+        self.wire_none: dict = {"plus": False, "minus": False}
         self.first_pair: dict | None = None    # 第一次两头另存一组
         self.re: dict | None = None            # 复测（第二次两头）结果
         self.limits: dict | None = None
@@ -971,6 +980,10 @@ class Calib473:
                 "zero_ok": bool(self.zero_ok),
                 "offset_deg": self.offset_deg,
                 "eyeball_checks": list(self.eyeball_checks),
+                "eyeball_verified": self._eyeball_verified(),
+                "wire_none": dict(self.wire_none),
+                "park_readings": (None if self.park_readings is None
+                                  else {k: dict(v) for k, v in self.park_readings.items()}),
                 "records": list(self.records)[-40:],
                 "info": self.info(),
                 "j4_has_stop": self.j4_has_stop,
@@ -1043,27 +1056,49 @@ class Calib473:
         return self.measure_sign()
 
     # ---------- 47.3 第 3 条 b / d：记两头（程序读，不手填） ----------
-    def measure_limit(self, which: str, phase: str = "auto") -> dict:
+    def measure_limit(self, which: str, phase: str = "auto", no_tension: bool = False) -> dict:
         """记一头的限位读数（轻轻碰到就停，不要压）。
 
         which = "plus" / "minus"。phase：
           - "first"/"auto"：没复测过就是第一次；设零以后自动记到“复测”那一组；
           - "remeasure"：设零以后的复测（另存一组，不覆盖第一次的）。
         程序直接从电机读（52.2 第 2 条），不让用户手填。
+
+        55.1 第 1、2 条（J1、J6，没有机械限位）：
+          - 不复测：phase 传 "remeasure" 直接拒绝，一律记进第一组；
+          - 设零并过复核（+10 一次、转回来一次）以后才许记两头；
+          - no_tension=True：转到头线还没绷紧，那一头记成“没绷紧”（用 §7）；
+          - q+ 必须是正的、q− 必须是负的，不然拒绝（记反了边看得出来）。
         """
         which = str(which).lower()
         if which not in ("plus", "minus"):
             raise CalibError('which 只能是 "plus" 或 "minus"')
         if self.sign_chosen is None:
             raise CalibError("还没核方向：先做 47.3 第 3 条 a（手拨两次、方向一样）")
+        j = self.s.joint
+        wire_joint = j in EYEBALL_REF
+        if wire_joint and phase == "remeasure":
+            raise CalibError(f"{j} 不复测、不算 offset（47.3 第 3 条“没有机械限位的”那段）："
+                             "两头只记第一组")
         with self.lock:
+            if wire_joint and not (self.zero_ok and self._eyeball_verified()):
+                raise CalibError(
+                    f"{j} 还没设零并过复核：先“目测设零”，再往正方向转约 +10° 点一次、"
+                    "转回来点一次，两次都过了才能记两头")
             cfg = load_joint_configs().get(self.s.joint)
             # 两头读数用“乘过 sign 的读数 − offset”（offset 之前是 0，复测以后才是算出来的）
             off = (cfg.offset_deg if cfg is not None else 0.0) or 0.0
             val = self._out(self._raw_out(), self.sign_chosen, -off)
             stage = self.s.stage or ""
-            is_remeasure = (phase == "remeasure") or (phase == "auto" and (
-                "remeasur" in stage or stage == "zeroed_m47"))
+            is_remeasure = (not wire_joint) and (
+                (phase == "remeasure")
+                or (phase == "auto" and ("remeasur" in stage or stage == "zeroed_m47")))
+            is_none = bool(no_tension) and wire_joint and not is_remeasure
+            if wire_joint and not is_remeasure:
+                if (which == "plus" and not val > 0) or (which == "minus" and not val < 0):
+                    raise CalibError(
+                        f"{j} 记反了边：q{'+ ' if which == 'plus' else '− '}{val:+.2f}°，"
+                        f"q{'+' if which == 'plus' else '−'} 必须是{'正' if which == 'plus' else '负'}的")
             if is_remeasure:
                 # 54.4 第 2 条：复测重做时旧的 offset 先当 0（原来会把上一次算出的 offset
                 # 再减一遍，读数越做越偏）
@@ -1072,17 +1107,40 @@ class Calib473:
                 re["q_plus_new" if which == "plus" else "q_minus_new"] = round(val, 3)
                 self.re = re
             else:
-                if which == "plus":
-                    self.q_plus = val
+                if is_none:
+                    self.wire_none[which] = True
+                    if which == "plus":
+                        self.q_plus = None
+                    else:
+                        self.q_minus = None
                 else:
-                    self.q_minus = val
-            msg = f"{self.s.joint} {which} 读数 {val:+.2f}°（程序读的）"
+                    self.wire_none[which] = False
+                    if which == "plus":
+                        self.q_plus = val
+                    else:
+                        self.q_minus = val
+                # 55.1 第 3 条：复测那一组只在“另一头也重记”时才算两头都记了
+                self.first_pair = None
+            msg = (f"{j} {which} 读数 {val:+.2f}°（程序读的）"
+                   if not is_none else
+                   f"{j} {which} 读数 {val:+.2f}°：记成“线还没绷紧”，这一头用 §7")
             if not is_remeasure:
-                if self.q_plus is not None and self.q_minus is not None:
-                    travel = self.q_plus - self.q_minus
-                    mid = (self.q_plus + self.q_minus) / 2.0
-                    self.first_pair = {"q_plus": _r2(self.q_plus),
-                                       "q_minus": _r2(self.q_minus),
+                plus_v, minus_v = self._wire_values() if wire_joint else (self.q_plus, self.q_minus)
+                cap = float(EEPROM_CAP_DEG[j])
+                have_plus = self.q_plus is not None or (wire_joint and self.wire_none["plus"])
+                have_minus = self.q_minus is not None or (wire_joint and self.wire_none["minus"])
+                if have_plus and have_minus:
+                    # J1、J6 的两头是“幅度”（_wire_values 给的），负方向那头要带负号；
+                    # J2–J5 的 q± 本来就是带符号的读数，原样用
+                    if wire_joint:
+                        qp = cap if plus_v is None else float(plus_v)
+                        qm = -cap if minus_v is None else -float(minus_v)
+                    else:
+                        qp, qm = float(plus_v), float(minus_v)
+                    travel = qp - qm
+                    mid = (qp + qm) / 2.0
+                    self.first_pair = {"q_plus": None if plus_v is None else _r2(plus_v),
+                                       "q_minus": None if minus_v is None else _r2(minus_v),
                                        "travel_deg": _r2(travel),
                                        "midpoint_deg": _r2(mid)}
                     mech = joint_mech(self.s.joint, self.j4_has_stop)
@@ -1130,30 +1188,80 @@ class Calib473:
         with self.lock:
             self._do_set_zero(scale=1, offset_now=_cfg_offset(j), method="目测（47.3 第 3 条 b）",
                               sign=self.sign_chosen)
+            # 55.1 第 2 条：零点换了，按旧零点记下的两头、复核就都不算数了
+            # （原来先记两头、后设零，限位是按旧零点算的）
+            self.q_plus = self.q_minus = None
+            self.first_pair = None
+            self.limits = None
+            self.wire_none = {"plus": False, "minus": False}
+            self.eyeball_checks = []
             self.s._set(stage="zeroed_m47",
                         msg=(f"{j} 目测零点已设（{_dt.date.today().isoformat()}）；"
-                             "下一步往正方向转约 10° 复核，再转到两头记线绷紧的角度"))
+                             "下一步往正方向转约 10° 点“记复核”，转回来再点一次；"
+                             "两次都过了再转到两头记线绷紧的角度"))
             return self.snapshot()
 
+    # 55.1 第 2 条：复核分两步——先在 +10 左右点一次，转回来（|读数| ≤ 0.5）再点一次
+    EYEBALL_OUT_RANGE = (6.0, 15.0)
+    EYEBALL_BACK_TOL = 0.5
+
+    def _eyeball_verified(self) -> bool:
+        """复核过了 = 最后两行是“出去（+10 左右）对 → 回来对”，顺序对、都是 ok。"""
+        rows = self.eyeball_checks
+        return (len(rows) >= 2 and rows[-1].get("kind") == "back" and bool(rows[-1].get("ok"))
+                and rows[-2].get("kind") == "out" and bool(rows[-2].get("ok")))
+
     def eyeball_check(self) -> dict:
-        """J1、J6：往正方向转约 10° 以后点一次，看乘过 sign 的读数是不是 +10 左右。"""
+        """J1、J6 的复核，两步（55.1 第 2 条）：
+
+        第 1 次点：关节在正方向约 +10°（6…15° 算对）；
+        第 2 次点：转回来了，|乘过 sign 的读数| ≤ 0.5°。
+        两次都过才算复核过；哪一次不对就报出来，下一次从第 1 步重来。
+        """
         j = self.s.joint
         if j not in EYEBALL_REF:
             raise CalibError(f"{j} 不按目测复核做")
         with self.lock:
             if not self.zero_ok:
                 raise CalibError("还没设零：先照 §2 目测摆好、点“目测设零”")
+            rows = self.eyeball_checks
+            # 上一次点的是“出去”而且对了 → 这次要“回来”；其余情况都从“出去”开始
+            expect_back = bool(rows) and rows[-1].get("kind") == "out" and bool(rows[-1].get("ok"))
             signed = self._out(self._raw_out(), self.sign_chosen, 0.0)
-            ok = 6.0 <= signed <= 15.0
-            row = {"signed_deg": _r2(signed), "ok": ok}
+            lo, hi = self.EYEBALL_OUT_RANGE
+            if expect_back:
+                ok = abs(signed) <= self.EYEBALL_BACK_TOL
+                what = "转回来"
+                good = f"|{signed:+.2f}| ≤ {self.EYEBALL_BACK_TOL}°，复核过了"
+            else:
+                ok = lo <= signed <= hi
+                what = "正方向约 +10°"
+                good = f"{lo:g}…{hi:g}°，方向对；再转回来点一次“记复核”"
+            row = {"kind": "back" if expect_back else "out", "signed_deg": _r2(signed), "ok": ok}
             self.eyeball_checks.append(row)
-            msg = (f"{j} 复核：乘过 sign 的读数 {signed:+.2f}°"
-                   + ("（+10 左右，方向对）" if ok else
-                      "（不是 +10 左右：方向或零点不对，停下问 hasee/PC，别猜）"))
-            self.s._set(msg=msg, stage="eyeball_checked" if ok else "eyeball_bad")
             if not ok:
-                raise CalibError(msg)
+                # 这一步不对：重新设零之前不许记两头
+                self.s._set(stage="eyeball_bad",
+                            msg=(f"{j} 复核“{what}”不对：乘过 sign 的读数 {signed:+.2f}°"
+                                 "（方向或零点不对：停下问 PC，别猜；要重做就重新“目测设零”）"))
+                raise CalibError(f"{j} 复核“{what}”不对：乘过 sign 的读数 {signed:+.2f}°")
+            verified = self._eyeball_verified()
+            self.s._set(stage="eyeball_checked" if verified else "eyeball_out_ok",
+                        msg=f"{j} 复核“{what}”：乘过 sign 的读数 {signed:+.2f}°，{good}")
             return self.snapshot()
+
+    def _wire_values(self) -> tuple[float | None, float | None]:
+        """J1、J6 两头的“线绷紧角”（幅度，约定是正数）；记成“没绷紧”的那一头是 None（= 用 §7）。
+
+        55.1 第 2 条：记两头的时候已经要求 q+ > 0、q− < 0；这里再核一遍，
+        记反了边直接报错（不再 abs() 悄悄摆正）。
+        """
+        if self.q_plus is not None and not self.q_plus > 0:
+            raise CalibError(f"{self.s.joint} q+ = {self.q_plus:+.2f}° 不是正的：两头记反了边，重记")
+        if self.q_minus is not None and not self.q_minus < 0:
+            raise CalibError(f"{self.s.joint} q− = {self.q_minus:+.2f}° 不是负的：两头记反了边，重记")
+        return (None if (self.wire_none["plus"] or self.q_plus is None) else self.q_plus,
+                None if (self.wire_none["minus"] or self.q_minus is None) else -self.q_minus)
 
     def zero_guide(self) -> dict:
         """给网页显示“读数 − m”，并按 16.3 第 3–7 条把当前位置设为零（46.3 第 3 条 c）。"""
@@ -1288,6 +1396,11 @@ class Calib473:
         调用时传了数就只用来对照（不再当成读数）。复测另存一组，不覆盖第一次的。
         """
         _assert_metal_config()
+        if self.s.joint in EYEBALL_REF:
+            # 55.1 第 1 条：J1、J6 不复测、不算 offset。不拦的话，经旧接口直接传两个数进来，
+            # 会凭这两个数补一组“第一次两头”再把 offset 写进配置。
+            raise CalibError(f"{self.s.joint} 不复测、不算 offset（47.3 第 3 条“没有机械限位的”那段，"
+                             "54.1 第 3 条）：offset 固定是 0，两头只记第一组")
         with self.lock:
             if not self.first_pair:
                 if q_plus_new is None or q_minus_new is None:
@@ -1360,11 +1473,9 @@ class Calib473:
         """
         j = self.s.joint
         if j in ("J1", "J6") or (j == "J4" and not self.j4_has_stop):
-            plus, minus = None, None
-            if abs(qpn) > 0:
-                plus = abs(qpn)
-            if abs(qmn) > 0:
-                minus = abs(qmn)
+            # 55.1 第 2 条：不再 abs()——q+ 是正的、q− 是负的由记两头的时候把关，
+            # 这里原样拿（记反了边不会被悄悄摆正）；记成“没绷紧”的那一头是 None（用 §7）
+            plus, minus = self._wire_values()
             return limits_from_measure(j, travel, wire_plus=plus, wire_minus=minus,
                                        j4_has_stop=self.j4_has_stop)
         return limits_from_measure(j, travel, j4_has_stop=self.j4_has_stop)
@@ -1386,17 +1497,25 @@ class Calib473:
                 raise CalibError("还没核方向")
             j = self.s.joint
             cfg = load_joint_configs()[j]
-            off = float(cfg.offset_deg or 0.0)
+            wire_joint = j in ("J1", "J6")
+            # J1、J6 不复测、不算 offset（offset = 0）
+            off = 0.0 if wire_joint else float(cfg.offset_deg or 0.0)
             if j in ("J1", "J6") or (j == "J4" and not self.j4_has_stop):
                 # 54.1 第 3 条：J1、J6 照 47.3 第 3 条“没有机械限位的”那段做，
                 # **不复测、不算 offset**：用第一次记下的两头（线绷紧角）。
-                if self.q_plus is None or self.q_minus is None:
-                    raise CalibError("还没记两头的绷紧角度（47.3 第 3 条 d）")
+                # 55.1 第 1、2 条：两头要在目测设零、复核（两步）以后才记；记成“没绷紧”的那一头用 §7
                 if self.zero_ok is False:
                     raise CalibError("还没目测设零（47.3 第 3 条 b）")
-                if not self.eyeball_checks or not self.eyeball_checks[-1].get("ok"):
-                    raise CalibError("还没做“往正方向约 10°”的复核（47.3 第 3 条 c）")
-                qpn, qmn = abs(self.q_plus), -abs(self.q_minus)
+                if not self._eyeball_verified():
+                    raise CalibError("还没过复核（47.3 第 3 条 c：正方向约 +10° 一次、转回来一次）")
+                plus, minus = self._wire_values()
+                if plus is None and not self.wire_none["plus"]:
+                    raise CalibError("还没记正方向那一头的线绷紧角度（47.3 第 3 条 d）")
+                if minus is None and not self.wire_none["minus"]:
+                    raise CalibError("还没记负方向那一头的线绷紧角度（47.3 第 3 条 d）")
+                cap = float(EEPROM_CAP_DEG[j])
+                qpn = cap if plus is None else float(plus)          # 幅度
+                qmn = -cap if minus is None else -float(minus)      # 负方向，带负号
                 travel_new = qpn - qmn
                 lim = self._plan_limits(travel_new, qpn, qmn, 0.0)
             else:
@@ -1546,12 +1665,39 @@ class Calib473:
                 "finished_at": _now() if st["done"] else ""}
 
     # ---------- 52.2 第 7 条：第 5 条搁架标定 ----------
+    # ---------- 55.1 第 3 条：搁架标定的六个读数存在执行器里 ----------
+    def set_park_reading(self, joint: str, rec: dict) -> dict:
+        """“读六个位置”每读完一颗就存进来（进快照 → /api/state）。"""
+        with self.lock:
+            n = str(joint or "").upper()
+            q = (rec or {}).get("q_deg")
+            d = dict(self.park_readings or {})
+            d[n] = {"q_deg": None if q is None else round(float(q), 4), "ts": _now()}
+            self.park_readings = d
+            return dict(self.park_readings)
+
+    def clear_park_readings(self) -> dict:
+        with self.lock:
+            self.park_readings = None
+            self.s._set(stage="idle", msg="搁架标定的六个读数已清空")
+            return {"park_readings": None}
+
+    def _stored_park_q(self) -> list:
+        d = self.park_readings or {}
+        miss = [n for n in ("J1", "J2", "J3", "J4", "J5", "J6")
+                if (d.get(n) or {}).get("q_deg") is None]
+        if miss:
+            raise CalibError("六颗都要读到（还没读到：" + "、".join(miss)
+                             + "）：先点“读六个位置”，读不到就重读")
+        return [float(d[n]["q_deg"]) for n in ("J1", "J2", "J3", "J4", "J5", "J6")]
+
     def park_calib(self, q: list | None = None, h3_mm: float | None = None,
                    h4_mm: float | None = None, apply: bool = False) -> dict:
         """47.3 第 5 条 + 52.2 第 7 条：手放好以后程序直接读六个位置，用户输两头长度，
         当场算、判、存。
 
-        - q 不给就现在读六个位置（零扭矩会话里读；六个位置要分开读，见网页流程）；
+        - q 不给（网页走 HTTP 接口时一律不给，55.1 第 3 条）就用执行器自己存的六个读数；
+          直接调用时可以传 q（旧自检）；
         - 算：h、r3、s1、s2、B 系外形（中线方向 = (cos q1, sin q1)，中心 = 中线方向 ×
           (r3 + (s1 + s2)/2)，不再把 x 中心写死成 0）；
         - 判据不过：什么都不存；
@@ -1562,7 +1708,9 @@ class Calib473:
         if not apply:
             raise CalibError("搁架标定要在网页上点“算并保存”（apply=True）")
         with self.lock:
-            q = [float(v) for v in (q or [])]
+            if q is None:
+                q = self._stored_park_q()
+            q = [float(v) for v in q]
             if len(q) != 6:
                 raise CalibError(f"要六个读数，现在 {len(q)} 个")
             if h3_mm is None or h4_mm is None:
