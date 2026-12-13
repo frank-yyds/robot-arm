@@ -78,6 +78,19 @@ def busy_op(fn):
     return wrapper
 
 
+def m47_busy_op(fn):
+    """56.2 第 5 条：47.3 面板的慢操作（目测设零、以中点设零、写限位、复测算 offset）执行期间
+    把会话标成 busy：看门狗等它做完再判心跳。用户按停走的是 calib.abort()，不看 busy，照旧马上失能。
+    """
+    def wrapper(self, *args, **kwargs):
+        self.s.busy = True
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self.s.busy = False
+    return wrapper
+
+
 def patch_joint(name: str, **kw):
     """原子地改 config/joints.json（单关节字段）。"""
     path = cfgmod.CONFIG_DIR / "joints.json"
@@ -250,6 +263,9 @@ class CalibSession:
                                + "；先手动/用网页全部失能再校准")
         m = ScaMotor(t, target_mid)
 
+        class _Bailed(RuntimeError):
+            """_bail 已经失能、回读过了（外面 56.2 第 7 条的 except 不要再接一次）。"""
+
         def _bail(text: str, stage: str = "error"):
             """55.1 第 4 条：prepare 的**每个**失败出口都先失能（调两次 + 回读电源）。
 
@@ -266,7 +282,7 @@ class CalibSession:
                 full = (text.replace("，已失能", "").replace("已失能", "")
                         + f"；{joint} 可能还使能着，请拉空开（{why_off}）")
             self._set(stage=stage, msg=full)
-            raise RuntimeError(full)
+            raise _Bailed(full)
 
         # 零扭矩使能：先尽量把模式设成电流、电流 0，再使能；使能后立刻再给 0 A
         try:
@@ -274,92 +290,99 @@ class CalibSession:
             m.set_current_a(0.0)
         except Exception:  # noqa: BLE001
             pass
-        if not m.enable():
-            _bail(f"{joint} 使能无应答")
-        # 54.1 第 7 条（27.2 第 6 条）：使能以后**马上**给电流模式 0 A，0.1 s 内回读模式，
-        # 不是电流模式就失能。原来是 使能 → 等 0.3 s → 再切一次 → 等 0.2 s → 才读。
-        m.set_mode(MODE_CURRENT)
-        m.set_current_a(0.0)
-        time.sleep(0.1)
-        mode_en = m.mode()
-        if mode_en is not None and mode_en != MODE_CURRENT:
+        # 56.2 第 7 条：使能以后这一段（切模式、给 0 A、回读模式 / 报警码 / 位置 / 电流）里抛了异常
+        # （比如套接字出错），也要先失能、回读，再报原文——不然电机可能留在使能状态。
+        try:
+            if not m.enable():
+                _bail(f"{joint} 使能无应答")
+            # 54.1 第 7 条（27.2 第 6 条）：使能以后**马上**给电流模式 0 A，0.1 s 内回读模式，
+            # 不是电流模式就失能。原来是 使能 → 等 0.3 s → 再切一次 → 等 0.2 s → 才读。
             m.set_mode(MODE_CURRENT)
             m.set_current_a(0.0)
             time.sleep(0.1)
             mode_en = m.mode()
-        # 55.1 第 4 条：模式读不到（None）也算不过
-        if mode_en is None or mode_en != MODE_CURRENT:
-            _bail(f"{joint} 使能后不在电流模式（回读 {mode_en}）：不能保证零扭矩，已失能")
-        # 54.1 第 7 条（47.3 第 1 条最后一句）：使能以后读一次报警码，不是 0 就记原文、
-        # 失能、停下，**不清报警**。55.1 第 4 条：读不到也算不过。
-        err_en = m.error()
-        if err_en is None:
-            _bail(f"{joint} 使能后读不到报警码：不能确认电机没有报警，已失能")
-        time.sleep(0.2)
+            if mode_en is not None and mode_en != MODE_CURRENT:
+                m.set_mode(MODE_CURRENT)
+                m.set_current_a(0.0)
+                time.sleep(0.1)
+                mode_en = m.mode()
+            # 55.1 第 4 条：模式读不到（None）也算不过
+            if mode_en is None or mode_en != MODE_CURRENT:
+                _bail(f"{joint} 使能后不在电流模式（回读 {mode_en}）：不能保证零扭矩，已失能")
+            # 54.1 第 7 条（47.3 第 1 条最后一句）：使能以后读一次报警码，不是 0 就记原文、
+            # 失能、停下，**不清报警**。55.1 第 4 条：读不到也算不过。
+            err_en = m.error()
+            if err_en is None:
+                _bail(f"{joint} 使能后读不到报警码：不能确认电机没有报警，已失能")
+            time.sleep(0.2)
 
-        def read_pos(tries: int = 10):
-            for _ in range(tries):
+            def read_pos(tries: int = 10):
+                for _ in range(tries):
+                    try:
+                        p = m.pos_turns(timeout=0.25, retries=2)
+                    except Exception:  # noqa: BLE001
+                        p = None
+                    if p is not None:
+                        return p
+                    time.sleep(0.15)
+                return None
+
+            def diag_text() -> str:
+                pw = m.power()
+                md = m.mode()
+                er = m.error()
+                vv = m.voltage_v()
+                bt = m.battery_v()
+                err = "读不到" if er is None else f"0x{er:04X}"
+                volt = "读不到" if vv is None else f"{vv:.1f}V"
+                batt = "读不到" if bt is None else f"{bt:.2f}V"
+                return f"power={pw}, mode={md}, error={err}, 母线={volt}, 电池={batt}"
+
+            # 52.2 第 9 条：读不到位置时**不要先清报警**，先记下错误原文、停下
+            pos = read_pos()
+            if pos is None:
+                er0 = None
                 try:
-                    p = m.pos_turns(timeout=0.25, retries=2)
+                    er0 = m.error()
                 except Exception:  # noqa: BLE001
-                    p = None
-                if p is not None:
-                    return p
-                time.sleep(0.15)
-            return None
-
-        def diag_text() -> str:
-            pw = m.power()
-            md = m.mode()
-            er = m.error()
-            vv = m.voltage_v()
-            bt = m.battery_v()
-            err = "读不到" if er is None else f"0x{er:04X}"
-            volt = "读不到" if vv is None else f"{vv:.1f}V"
-            batt = "读不到" if bt is None else f"{bt:.2f}V"
-            return f"power={pw}, mode={md}, error={err}, 母线={volt}, 电池={batt}"
-
-        # 52.2 第 9 条：读不到位置时**不要先清报警**，先记下错误原文、停下
-        pos = read_pos()
-        if pos is None:
-            er0 = None
-            try:
-                er0 = m.error()
-            except Exception:  # noqa: BLE001
-                pass
-            info = diag_text()
-            err_txt = ("没读回报警码" if er0 is None else
-                       f"0x{int(er0):04X} {describe_error(int(er0))}")
-            _bail(f"{joint} 零扭矩使能后读不到位置；错误原文：{err_txt}；{info}。"
-                  "按 47.3 第 1 条记下错误原文、停下，不要先改电机参数（连报警也不清）")
-        mode = m.mode()
-        if mode is not None and mode != MODE_CURRENT:
-            # 再试一次切电流模式
-            m.set_mode(MODE_CURRENT)
-            m.set_current_a(0.0)
-            time.sleep(0.1)
+                    pass
+                info = diag_text()
+                err_txt = ("没读回报警码" if er0 is None else
+                           f"0x{int(er0):04X} {describe_error(int(er0))}")
+                _bail(f"{joint} 零扭矩使能后读不到位置；错误原文：{err_txt}；{info}。"
+                      "按 47.3 第 1 条记下错误原文、停下，不要先改电机参数（连报警也不清）")
             mode = m.mode()
-        if mode is None or mode != MODE_CURRENT:
-            _bail(f"{joint} 切不到电流模式（当前 {mode}），不能保证零扭矩")
-        cur = m.current_a()
-        # 55.1 第 4 条：电流读不到也算不过（不能确认是零扭矩）
-        if cur is None:
-            _bail(f"{joint} 读不到电流，不能确认是零扭矩")
-        if abs(cur) > 0.3:
-            _bail(f"{joint} 零扭矩时电流 {cur:.2f} A > 0.3 A，拒绝继续")
-        # 54.1 第 7 条：使能后的报警码不是 0 → 记原文、失能、停下，不清报警
-        if int(err_en) != 0:
-            info = diag_text()
-            _bail(f"{joint} 零扭矩使能后报警 0x{int(err_en):04X} "
-                  f"{describe_error(int(err_en))}；{info}；没有清报警，已失能。"
-                  "按 47.3 第 1 条记下原文、停下，不要清报警")
-        time.sleep(0.1)
-        pos2 = read_pos(6)
-        if pos2 is not None:
-            pos = pos2
-        batt = m.battery_v()
-        if batt is not None and batt < 2.5:
-            _bail(f"电池 {batt:.2f} V < 2.5 V，先通电充电，不做")
+            if mode is not None and mode != MODE_CURRENT:
+                # 再试一次切电流模式
+                m.set_mode(MODE_CURRENT)
+                m.set_current_a(0.0)
+                time.sleep(0.1)
+                mode = m.mode()
+            if mode is None or mode != MODE_CURRENT:
+                _bail(f"{joint} 切不到电流模式（当前 {mode}），不能保证零扭矩")
+            cur = m.current_a()
+            # 55.1 第 4 条：电流读不到也算不过（不能确认是零扭矩）
+            if cur is None:
+                _bail(f"{joint} 读不到电流，不能确认是零扭矩")
+            if abs(cur) > 0.3:
+                _bail(f"{joint} 零扭矩时电流 {cur:.2f} A > 0.3 A，拒绝继续")
+            # 54.1 第 7 条：使能后的报警码不是 0 → 记原文、失能、停下，不清报警
+            if int(err_en) != 0:
+                info = diag_text()
+                _bail(f"{joint} 零扭矩使能后报警 0x{int(err_en):04X} "
+                      f"{describe_error(int(err_en))}；{info}；没有清报警，已失能。"
+                      "按 47.3 第 1 条记下原文、停下，不要清报警")
+            time.sleep(0.1)
+            pos2 = read_pos(6)
+            if pos2 is not None:
+                pos = pos2
+            batt = m.battery_v()
+            if batt is not None and batt < 2.5:
+                _bail(f"电池 {batt:.2f} V < 2.5 V，先通电充电，不做")
+        except _Bailed:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _bail(f"{joint} 零扭矩使能以后出错：{exc!r}")
         self.transport = t
         self.motor = m
         self.joint = joint
@@ -675,6 +698,7 @@ JOINT_MECH = {
            "pair": "没有机械限位（只受线）", "care": "转到线开始绷紧就停"},
 }
 WIRE_SCAN_DEG = {"J1": 150.0, "J6": 175.0}   # 47.3 第 3 条 d：线先转到这，绷紧就停
+WIRE_NONE_MIN_DEG = {"J1": 145.0, "J6": 170.0}   # 56.2 第 3 条：记“没绷紧”要转到的最小幅度（留 5° 手抖）
 
 # 47.3 第 3 条 a / 16.1 §3：正方向的物理表现
 POSITIVE_DIR = {
@@ -1080,6 +1104,9 @@ class Calib473:
         if wire_joint and phase == "remeasure":
             raise CalibError(f"{j} 不复测、不算 offset（47.3 第 3 条“没有机械限位的”那段）："
                              "两头只记第一组")
+        if (not wire_joint) and phase == "first" and self.zero_ok:
+            # 56.2 第 2 条：J2–J5 设零以后第一组的两头不能再用新零点覆盖（会变成一头旧零点、一头新零点）
+            raise CalibError(f"{j} 已经设零：两头记到复测那一组（phase=remeasure），不要再记第一组")
         with self.lock:
             if wire_joint and not (self.zero_ok and self._eyeball_verified()):
                 raise CalibError(
@@ -1094,6 +1121,11 @@ class Calib473:
                 (phase == "remeasure")
                 or (phase == "auto" and ("remeasur" in stage or stage == "zeroed_m47")))
             is_none = bool(no_tension) and wire_joint and not is_remeasure
+            if is_none and abs(val) < WIRE_NONE_MIN_DEG[j]:
+                # 56.2 第 3 条：“没绷紧”是转到 ±150° / ±175° 线还没绷紧；留 5° 手抖
+                raise CalibError(
+                    f"{j} 还没转到头：读数 {val:+.2f}°，“没绷紧”要 |读数| ≥ {WIRE_NONE_MIN_DEG[j]:g}°"
+                    f"（线先转到 {WIRE_SCAN_DEG[j]:g}°）才收；线绷紧了就直接点“记”，不要勾")
             if wire_joint and not is_remeasure:
                 if (which == "plus" and not val > 0) or (which == "minus" and not val < 0):
                     raise CalibError(
@@ -1174,6 +1206,7 @@ class Calib473:
             return self.snapshot()
 
     # ---------- 52.2 第 3 条：J1、J6 目测设零 + 复核 ----------
+    @m47_busy_op
     def eyeball_zero(self) -> dict:
         """没有机械限位的 J1、J6：用户照 §2 目测摆好，扶住不动，点这里设零。
 
@@ -1188,6 +1221,7 @@ class Calib473:
         with self.lock:
             self._do_set_zero(scale=1, offset_now=_cfg_offset(j), method="目测（47.3 第 3 条 b）",
                               sign=self.sign_chosen)
+            self.drop_park_readings(f"{j} 目测设零")          # 56.2 第 6 条
             # 55.1 第 2 条：零点换了，按旧零点记下的两头、复核就都不算数了
             # （原来先记两头、后设零，限位是按旧零点算的）
             self.q_plus = self.q_minus = None
@@ -1277,9 +1311,15 @@ class Calib473:
                     "msg": f"把 {self.s.joint} 转到 读数 − m = {val - m:+.2f}°"
                            f"（|…| ≤ {MIDPOINT_TOL_DEG}°），扶住不动，再点“以中点设零”"}
 
+    @m47_busy_op
     def set_zero_midpoint(self) -> dict:
         """47.3 第 3 条 c + 52.2 第 4 条：设零，存 EEPROM 回读比对成功才写配置。"""
         _assert_metal_config()
+        if self.s.joint in EYEBALL_REF:
+            # 56.2 第 4 条：J1、J6 的零点是目测的，不按两头中点设。网页上没有这个按钮，
+            # 但直接发 API 能走到——会把零点挪到两头的中点，复核和两头还留着。
+            raise CalibError(f"{self.s.joint} 没有机械限位，不按中点设零（零点是目测的，47.3 第 3 条 b）；"
+                             "要重设就重新“目测设零”")
         with self.lock:
             if self.q_plus is None or self.q_minus is None:
                 raise CalibError("还没量两头：先记 q+ 和 q−")
@@ -1296,6 +1336,7 @@ class Calib473:
                                       if joint_mech(self.s.joint, self.j4_has_stop)["has_mech"]
                                       else "中点（目测两头的线，47.3 第 3 条 d）"),
                               sign=int(self.sign_chosen), midpoint=m)
+            self.drop_park_readings(f"{self.s.joint} 以中点设零")   # 56.2 第 6 条
             self.s._set(stage="zeroed_m47",
                         msg=(f"{self.s.joint} 已按两头中点设零（m = {m:+.2f}°，sign = "
                              f"{self.sign_chosen:+d}，{_dt.date.today().isoformat()}；"
@@ -1388,6 +1429,7 @@ class Calib473:
                 pass
 
     # ---------- 47.3 第 3 条 d：复测两头 ----------
+    @m47_busy_op
     def remeasure(self, q_plus_new: float | None = None,
                   q_minus_new: float | None = None) -> dict:
         """设零后复测两头，算软件零位 offset 和重复性（52.2 第 2、5 条）。
@@ -1481,6 +1523,7 @@ class Calib473:
         return limits_from_measure(j, travel, j4_has_stop=self.j4_has_stop)
 
     # ---------- 47.3 第 4 条：写三层限位 ----------
+    @m47_busy_op
     def write_limits(self) -> dict:
         """52.2 第 6 条：按“减过 offset 的关节角”写 EEPROM 限位，换到电机坐标再写。
 
@@ -1580,6 +1623,7 @@ class Calib473:
             if j == "J2" and lim["safe_deg"][1] < 88.0:
                 j2_low_note = ("J2 的运动中限位 < 88°：停机分步下降的下限 151.9（J2 87.1°）"
                                "超了，停机一直拒绝，要告诉 PC 重算下限")
+            self.drop_park_readings(f"{j} 写了 EEPROM 限位")     # 56.2 第 6 条
             _patch_calibration_record(
                 j, sign=int(cfg.sign), sign_votes=_sign_votes(self),
                 offset_deg=_r3(off), offsets=str(calib_rec().get("offsets") or "47.3"),
@@ -1676,9 +1720,23 @@ class Calib473:
             self.park_readings = d
             return dict(self.park_readings)
 
+    def drop_park_readings(self, why: str) -> bool:
+        """56.2 第 6 条：零点换了（重新设零、写限位、从零开始），旧的搁架读数不算数，清掉。
+
+        不改屏幕上的 stage / msg（调用方正要写自己的）；返回原来有没有读数。
+        """
+        had = self.park_readings is not None
+        self.park_readings = None
+        if had:
+            try:
+                self.s.ex.session and self.s.ex.session.event("park_readings_dropped", why)
+            except Exception:  # noqa: BLE001
+                pass
+        return had
+
     def clear_park_readings(self) -> dict:
         with self.lock:
-            self.park_readings = None
+            self.drop_park_readings("网页点了“清空”")
             self.s._set(stage="idle", msg="搁架标定的六个读数已清空")
             return {"park_readings": None}
 

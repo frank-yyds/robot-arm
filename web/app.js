@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { TransformControls } from './vendor/TransformControls.js';
-import { nonBlockingConfirm, nbAlert, nbPrompt, spaceMeansStop } from './dialog.js';
+import { nonBlockingConfirm, nbAlert, nbPrompt, spaceMeansStop, isTypingTarget } from './dialog.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
 const WEB_VERSION = '2026-12-13.48';
@@ -1819,8 +1819,8 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   // 按钮靠空格的 keyup 触发点击：keydown 上 preventDefault 以后这里也拦一道
   if (!e || e.code !== 'Space') return;
-  const t = document.activeElement && document.activeElement.tagName;
-  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(t)) return;
+  // 56.2 第 1 条：和 keydown 用同一个判法——只有打字的输入框里不拦
+  if (isTypingTarget(document.activeElement)) return;
   e.preventDefault();
 });
 // 55.1 第 2 条：J1、J6 “这一头条还没绷紧”的勾选状态（面板重画不丢）
@@ -2554,9 +2554,10 @@ function render473(c) {
       <b>b. 量两头机械限位</b>（47.3 第 3 条 b）：慢慢转到<b>正方向</b>机械限位，轻轻碰到就停，点“记 q+”；
       再转到负方向，点“记 q−”。<b>不要压。</b>读数由程序直接读，不用手填。
       <div>q+ = ${m.q_plus ?? '—'}°　q− = ${m.q_minus ?? '—'}°${both ? `　中点 m = ${mid.toFixed(2)}°　行程 ${travel.toFixed(2)}°${hasMech && info.design_deg ? `（设计 ${2 * info.design_deg}°，容差 ±${info.travel_tol}°）` : ''}` : ''}</div>
+      ${zeroed ? '<div class="warn" style="margin-top:4px">这一颗已经设零：两头只点下面“（复测）”那两个按钮，这里不再记（再用新零点记会把第一组覆盖成一半旧零点、一半新零点）。</div>' : ''}
       <div class="calib-actions" style="margin-top:6px">
-        <button class="btn primary m473-act" data-act="m473_plus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q+（正方向那头）</button>
-        <button class="btn primary m473-act" data-act="m473_minus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q−（负方向那头）</button>
+        <button class="btn primary m473-act" data-act="m473_plus" ${READONLY || !signChosen || zeroed ? 'disabled' : ''}>记 q+（正方向那头）</button>
+        <button class="btn primary m473-act" data-act="m473_minus" ${READONLY || !signChosen || zeroed ? 'disabled' : ''}>记 q−（负方向那头）</button>
       </div>
     </div>`);
   }
@@ -2613,8 +2614,12 @@ function render47Tools(c) {
   const m = (c && c.m47) || {};
   const picks = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6'];
   const rows = picks.map((n) => {
+    // 56.2 第 6 条：读数存在执行器里，带着读的时刻一起显示
     const r = (m.park_readings || {})[n];
-    return `<tr><td>${n}</td><td>${r === undefined || r === null ? '—' : Number(r).toFixed(3)}</td></tr>`;
+    const q = r && typeof r === 'object' ? r.q_deg : r;
+    const at = r && typeof r === 'object' ? (r.ts || '') : '';
+    const atTxt = at ? `${at.slice(11, 19)} ` : '';
+    return `<tr><td>${n}</td><td>${q === undefined || q === null ? '—' : Number(q).toFixed(3)}</td><td style="padding-left:10px;color:#8aa0b4">${q === undefined || q === null ? '' : atTxt}</td></tr>`;
   }).join('');
   const g = (STATE && STATE.calibration_gate) || {};
   const miss = g.missing || {};

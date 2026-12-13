@@ -2248,24 +2248,30 @@ class Executor:
                 mm.set_current_a(0.0)
             except Exception as exc:  # noqa: BLE001
                 self._log_safety(f"读 {n} 前切电流模式失败：{exc}")
-            if not mm.enable():
-                _off_fail(f"{n} 零扭矩使能无应答，读不到位置")
-            mm.set_mode(MODE_CURRENT)
-            mm.set_current_a(0.0)
-            time.sleep(0.15)
+            # 56.2 第 7 条：使能以后这一段抛了异常（套接字出错等）也要先失能、回读，再报原文
             try:
-                mode_r = mm.mode()
-                err_r = mm.error()
-                cur_r = mm.current_a()
-                bad = (mode_r != MODE_CURRENT or err_r != 0 or cur_r is None
-                       or abs(float(cur_r)) > 0.3)
-                why = ("模式回读 %r" % (mode_r,) if mode_r != MODE_CURRENT else
-                       ("报警码回读 %r" % (err_r,) if err_r != 0 else
-                        ("电流回读 %r" % (cur_r,))))
+                if not mm.enable():
+                    _off_fail(f"{n} 零扭矩使能无应答，读不到位置")
+                mm.set_mode(MODE_CURRENT)
+                mm.set_current_a(0.0)
+                time.sleep(0.15)
+                try:
+                    mode_r = mm.mode()
+                    err_r = mm.error()
+                    cur_r = mm.current_a()
+                    bad = (mode_r != MODE_CURRENT or err_r != 0 or cur_r is None
+                           or abs(float(cur_r)) > 0.3)
+                    why = ("模式回读 %r" % (mode_r,) if mode_r != MODE_CURRENT else
+                           ("报警码回读 %r" % (err_r,) if err_r != 0 else
+                            ("电流回读 %r" % (cur_r,))))
+                except Exception as exc:  # noqa: BLE001
+                    bad, why = True, f"回读抛异常：{exc}"
+                if bad:
+                    _off_fail(f"{n} 零扭矩使能后回读不对（{why}），读不到位置；已失能")
+            except MotionError:
+                raise                      # _off_fail 已经失能、回读过了，不要再接一次
             except Exception as exc:  # noqa: BLE001
-                bad, why = True, f"回读抛异常：{exc}"
-            if bad:
-                _off_fail(f"{n} 零扭矩使能后回读不对（{why}），读不到位置；已失能")
+                _off_fail(f"{n} 零扭矩使能以后出错：{exc!r}")
         try:
             p = mm.pos_turns(timeout=0.25, retries=3)
         except Exception:  # noqa: BLE001
@@ -5851,6 +5857,8 @@ class Handler(BaseHTTPRequestHandler):
                 if EXEC.is_busy() or EXEC.calib.active:
                     raise MotionError("正在运动/停机/校准：先从零开始之前停下")
                 r = reset_47_3_all()
+                # 56.2 第 6 条：零点全清了，执行器里存的搁架读数也不算数
+                EXEC.calib.m47.drop_park_readings("从零开始")
                 EXEC.refresh_config_version(force=True)
                 EXEC.park_cfg = cfgmod.load_park()
                 EXEC._mark_operation("m47_reset_all")

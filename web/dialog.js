@@ -57,16 +57,31 @@ export function nonBlockingConfirm(text, cb) {
   });
 }
 
-// 55.1 第 5 条：空格在任何焦点下都是“停”（只有在输入框 / 下拉框里打字时除外）。
-//   * preventDefault，不让浏览器去点那个带焦点的按钮（鼠标点过的按钮一直带着焦点）；
+// 55.1 第 5 条 + 56.2 第 1 条：空格在任何焦点下都是“停”，**只有在打字的输入框里**不算。
+//   * 打字的输入框 = 文字 / 数字这类 INPUT、TEXTAREA、contenteditable；
+//   * 勾选框、单选、滑块、下拉框、按钮上按空格都是停，preventDefault
+//     （勾不变、下拉框不展开、按钮不被再点一次——鼠标点过的控件会一直带着焦点）；
 //   * 确认框开着时按空格 = 停 + 这个框按“取消”（等确认的那个请求不会发出去）；
 //   * 返回 true 表示这次按键已经当成“停”处理了。
+const TYPING_INPUT_TYPES = new Set(['text', 'search', 'url', 'tel', 'email', 'password', 'number']);
+
+// 这个元素是不是“正在打字的地方”（空格要留给打字）。导出给 keyup 那一道用同一个判法。
+export function isTypingTarget(el) {
+  if (!el || !el.tagName) return false;
+  const t = String(el.tagName).toUpperCase();
+  if (t === 'TEXTAREA') return true;
+  if (t === 'INPUT') return TYPING_INPUT_TYPES.has(String(el.type || 'text').toLowerCase());
+  // contenteditable（富文本框）：元素自己或者祖先标了 contenteditable
+  try {
+    if (el.isContentEditable) return true;
+  } catch (err) { /* 旧的 DOM 替身没有这个属性 */ }
+  return false;
+}
+
 export function spaceMeansStop(e, doStop) {
   if (!e || e.code !== 'Space') return false;
-  const el = document.activeElement;
-  const t = el && el.tagName ? String(el.tagName).toUpperCase() : '';
   if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return false;
-  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(t) && !(t === 'INPUT' && el.type === 'button')) return false;
+  if (isTypingTarget(document.activeElement)) return false;
   e.preventDefault();
   if (e.stopImmediatePropagation) e.stopImmediatePropagation();
   if (NB_STATE.cur) NB_STATE.cur.close(false);
