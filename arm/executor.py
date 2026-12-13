@@ -2047,9 +2047,12 @@ class Executor:
             raise MotionError(f"{what} 只给金属臂的 47.3 校准用")
 
     def read_park_q_raw(self, joint: str) -> dict:
-        """52.2 第 7 条：搁架标定读一颗的位置（零扭矩读一次，读完失能，不进位置模式）。
+        """52.2 第 7 条 + 54.1 第 9 条：读一颗的位置（零扭矩使能一次、读、失能）。
 
-        真机和 mock 都适用：只读 0x06、失能，不写模式、不给目标。
+        这颗固件失能时不回答位置（README 16.4 节），所以“失能状态直接读”读不到；
+        改成和网页“读六个位置”一样：一颗一颗零扭矩使能 → 读 → 失能。
+        任何一颗在使能保持、或者 `startup_done` 是真的时候**拒绝**（那说明臂在空中
+        保持，不该为了读一个位置去动它）。
         """
         self._require_gate_ok("搁架标定读位置")
         if self.bus is None:
@@ -2058,8 +2061,44 @@ class Executor:
         mm = self.bus.motors.get(n)
         if mm is None:
             raise MotionError(f"未知关节 {n}")
+        if getattr(self.bus, "startup_done", False):
+            raise MotionError(
+                "六颗还在使能保持里（startup_done=True）：读搁架位置要先全部失能（"
+                "臂已放到搁架上、扶住）再读")
+        others = [x for x in self.robot.joint_names if x != n]
+        still = []
+        for x in others:
+            try:
+                if self.bus.motors[x].power(timeout=0.08, retries=1) == 1:
+                    still.append(x)
+            except Exception:  # noqa: BLE001
+                still.append(x)
+        if still:
+            raise MotionError("这些关节还使能着：" + "、".join(still)
+                              + "：先把它们失能，再读位置")
+        was_on = False
+        try:
+            was_on = mm.power(timeout=0.08, retries=1) == 1
+        except Exception:  # noqa: BLE001
+            was_on = False
+        if not was_on:
+            # 零扭矩使能这一颗（电流模式、0 A），只为读一次位置
+            try:
+                mm.set_mode(MODE_CURRENT)
+                mm.set_current_a(0.0)
+            except Exception as exc:  # noqa: BLE001
+                self._log_safety(f"读 {n} 前切电流模式失败：{exc}")
+            if not mm.enable():
+                raise MotionError(f"{n} 零扭矩使能无应答，读不到位置")
+            mm.set_mode(MODE_CURRENT)
+            mm.set_current_a(0.0)
+            time.sleep(0.15)
         p = mm.pos_turns(timeout=0.25, retries=3)
         if p is None:
+            try:
+                mm.disable()
+            except Exception:  # noqa: BLE001
+                pass
             raise MotionError(f"{n} 读不到位置（零扭矩读一次）")
         try:
             mm.disable()
@@ -5538,7 +5577,10 @@ class Handler(BaseHTTPRequestHandler):
                     for n in EXEC.robot.joint_names:
                         if read_raw:
                             # 52.1 第 2 条：只读一次、读完失能，不切位置模式、不给目标
-                            q.append(EXEC.read_park_q_raw(n)["raw_deg"])
+                            # 54.1 第 9 条：比 **q_deg**（parked_q 存的就是 sign·raw − offset）；
+                            # 比原始读数的话 sign = −1 的关节差 2|q|（J1 在 −90° 差 180°），
+                            # 永远不过。
+                            q.append(EXEC.read_park_q_raw(n)["q_deg"])
                             continue
                         mm = EXEC.bus.motors.get(n)
                         p_ = mm.pos_turns(timeout=0.25, retries=2) if mm is not None else None

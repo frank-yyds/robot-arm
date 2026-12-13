@@ -64,17 +64,19 @@ for f in "${PROGS[@]}"; do
   t0=$(date +%s)
   say "=== $f start $(date +%H:%M:%S) (timeout ${tmo}s)"
   # 41.1：python 直接跑，ARM_CONFIG 从脚本参数传下去
+  # 54.1 第 10 条：ARM_SELFCHECK=1 告诉 config 模块“这是自检”，写项目里的 config/ 就抛错
+  # （自检要么只读、要么把配置复制到临时目录再跑）。
   # 52.5 第 8 条：timeout 真的生效——优先用 timeout(1)，没有就用 python 的看门狗
   rm -f "$outfile"
   if command -v timeout >/dev/null 2>&1; then
-    ARM_CONFIG="$ARM" timeout -k 10 "$tmo" python3 -u "tools/$f" > "$outfile" 2>&1
+    ARM_CONFIG="$ARM" ARM_SELFCHECK=1 timeout -k 10 "$tmo" python3 -u "tools/$f" > "$outfile" 2>&1
     rc=$?
   elif command -v gtimeout >/dev/null 2>&1; then
-    ARM_CONFIG="$ARM" gtimeout -k 10 "$tmo" python3 -u "tools/$f" > "$outfile" 2>&1
+    ARM_CONFIG="$ARM" ARM_SELFCHECK=1 gtimeout -k 10 "$tmo" python3 -u "tools/$f" > "$outfile" 2>&1
     rc=$?
   else
     printf '%s\n%s\n' "$tmo" "tools/$f" > "$outfile._args"
-    ARM_CONFIG="$ARM" python3 -u - "$tmo" "tools/$f" > "$outfile" 2>&1 <<'PY'
+    ARM_CONFIG="$ARM" ARM_SELFCHECK=1 python3 -u - "$tmo" "tools/$f" > "$outfile" 2>&1 <<'PY'
 import os, subprocess, sys
 tmo, prog = float(sys.argv[1]), sys.argv[2]
 p = subprocess.Popen([sys.executable, "-u", prog], env=dict(os.environ))

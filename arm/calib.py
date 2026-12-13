@@ -84,6 +84,7 @@ def patch_joint(name: str, **kw):
     raw = json.loads(path.read_text(encoding="utf-8"))
     raw["joints"][name].update(kw)
     tmp = path.with_suffix(".json.tmp")
+    cfgmod.guard_write(path)      # 54.1 第 10 条：自检不许写真配置
     tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
 
@@ -736,6 +737,7 @@ def _patch_calibration(**kw):
     raw.setdefault("calibration", {})
     raw["calibration"].update(kw)
     tmp = path.with_suffix(".json.tmp")
+    cfgmod.guard_write(path)      # 54.1 第 10 条：自检不许写真配置
     tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     tmp.replace(path)
 
@@ -1578,6 +1580,7 @@ class Calib473:
                                              "空闲 10 分钟回零位等待（金属臂）；47.4 手动停机和"
                                              "47.6 G2 都要能停机")
         tmp = path.with_suffix(".json.tmp")
+        cfgmod.guard_write(path)      # 54.1 第 10 条：自检不许写真配置
         tmp.write_text(json.dumps(base, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(path)
         self.s.ex.park_cfg = base
@@ -1654,6 +1657,7 @@ def reset_all(reason: str = "47.3 第 1 条：从零开始") -> dict:
                                                                                _dt.date.today().isoformat()),
                           "note": "52.1 第 3 条：门槛只认六颗 47.3 的记录；这一块不再放总开关"}
     tmp = jpath.with_suffix(".json.tmp")
+    cfgmod.guard_write(jpath)      # 54.1 第 10 条：自检不许写真配置
     # 和配置目录里其它文件一个排版（indent=1），免得 git 里整份变样（52.6 第 1 条：读写的都是真文件）
     tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     tmp.replace(jpath)
@@ -1687,6 +1691,7 @@ def reset_all(reason: str = "47.3 第 1 条：从零开始") -> dict:
     park["auto_park_disabled"] = True
     park["auto_park_disabled_reason"] = "47.1 第 2 条 f：搁架没标定（47.3 第 5 条）之前不自动停机"
     tmp = ppath.with_suffix(".json.tmp")
+    cfgmod.guard_write(ppath)      # 54.1 第 10 条：自检不许写真配置
     tmp.write_text(json.dumps(park, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(ppath)
     return {"backup": str(bak), "joints": str(jpath), "park": str(ppath)}
@@ -1784,6 +1789,7 @@ def _patch_calibration_record(joint: str, **kw) -> None:
     rec["record_version"] = 1
     blk[joint] = rec
     tmp = path.with_suffix(".json.tmp")
+    cfgmod.guard_write(path)      # 54.1 第 10 条：自检不许写真配置
     tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
 
@@ -1844,6 +1850,7 @@ def write_park_calib_direct(executor, h3_mm: float, h4_mm: float,
     base["auto_park_disabled_reason"] = ("47.1 第 2 条 f / 52.3 第 4 条：搁架标定完以后，"
                                          "空闲 10 分钟回零位等待（金属臂）")
     tmp = path.with_suffix(".json.tmp")
+    cfgmod.guard_write(path)      # 54.1 第 10 条：自检不许写真配置
     tmp.write_text(json.dumps(base, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
     ex.park_cfg = base
@@ -1862,8 +1869,22 @@ def calibrate_all_mock(j4_has_stop: bool = True) -> dict:
     只给自检用（自检把 cfgmod.CONFIG_DIR 指向临时目录再调它）。不碰真电机：
     每个关节按 §7 的设计行程造一组记录（sign = +1、offset 0、EEPROM 限位 = §7 和
     行程取较窄、零点日期今天），全部经过 _patch_calibration_record + _patch_drive_fields。
+
+    54.1 第 10 条：这个函数**只在临时目录里能用**——配置目录还是项目里的 `config/`
+    （或 `config/metal/`）就直接拒绝，免得自检把真配置弄成“已标定”。
+    它写出来的记录不带任何“自检”标记（门槛会因为 `_selfcheck_generated` / “自检”字样
+    拒绝），所以临时目录里这份副本是真能过门槛的——54.2 第 12 条要的“真跑”就靠它。
     """
     _assert_metal_config()
+    real = (cfgmod.ROOT / "config").resolve()
+    try:
+        cur = Path(cfgmod.CONFIG_DIR).resolve()
+    except Exception:  # noqa: BLE001
+        cur = None
+    if cur is not None and (cur == real or real in cur.parents):
+        raise CalibError(
+            f"calibrate_all_mock 只在临时目录里能用（现在指向 {cfgmod.CONFIG_DIR}）。"
+            "照 52.6 第 1 条把 config/ 整份复制到临时目录、把 CONFIG_DIR 指过去再调。")
     today = _dt.date.today().isoformat()
     for n in ("J1", "J2", "J3", "J4", "J5", "J6"):
         design = _design_limits(n)
@@ -1887,12 +1908,11 @@ def calibrate_all_mock(j4_has_stop: bool = True) -> dict:
             remeasure={"q_plus_new": travel / 2, "q_minus_new": -travel / 2,
                        "travel_new_deg": travel, "travel_first_deg": travel,
                        "repeat_diff_deg": 0.0, "offset_deg": 0.0, "ok": True,
-                       "problems": []},
-            _selfcheck_generated=True)
+                       "problems": []})
         patch_joint(n, sign=1, sign_checked=True, offset_deg=0.0,
                     eeprom_limits_deg=[_r2(lim["eeprom_deg"][0]), _r2(lim["eeprom_deg"][1])],
                     soft_limits_deg=[_r2(lim["soft_deg"][0]), _r2(lim["soft_deg"][1])],
                     safe_limits_deg=[_r2(lim["safe_deg"][0]), _r2(lim["safe_deg"][1])],
-                    zero_date=today, eeprom_source="52.6 第 1 条 自检生成（临时目录）")
+                    zero_date=today, eeprom_source="52.6 第 1 条：临时目录里的已标定副本")
     st = calibration.status()
     return {"done": st["done"], "missing": st["missing"]}

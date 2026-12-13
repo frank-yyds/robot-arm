@@ -130,8 +130,30 @@ def record_missing(raw: dict | None = None) -> dict[str, list[str]]:
             miss.append("offset 来源")
         if rec.get("zero_from_other_arm") or rec.get("limits_from_other_arm"):
             miss += ["从别处抄来的值"]
-        elif rec.get("hand_filled") or rec.get("selfcheck_written"):
+        elif (rec.get("hand_filled") or rec.get("selfcheck_written")
+              or rec.get("_selfcheck_generated")
+              or "自检" in str(rec.get("offsets") or "")):
+            # 54.1 第 10 条：自检生成的记录一道都不能过门槛——
+            # `calibrate_all_mock` 写的是 `_selfcheck_generated`，有的自检在 `offsets`
+            # 里写“自检”；这两种都算“不是真标出来的”。
             miss = miss + ["手填 / 自检写的值"]
+        # 54.1 第 10 条：记录里的 sign / offset / 限位必须和 joints.<J> 里真正给运动用的
+        # 是同一组数（不一样就算没标定）
+        try:
+            raw = cfgmod.load_joints() or {}
+            cur = (raw.get("joints") or {}).get(n) or {}
+            if cur.get("sign") is not None and int(cur["sign"]) != int(rec["sign"]):
+                miss.append("记录里的 sign 和配置不一致")
+            if (cur.get("offset_deg") is not None
+                    and abs(float(cur["offset_deg"]) - float(rec["offset_deg"])) > 1e-6):
+                miss.append("记录里的 offset 和配置不一致")
+            el = cur.get("eeprom_limits_deg")
+            if el and rec.get("eeprom_limits_deg") and len(el) == 2:
+                if (abs(float(el[0]) - float(rec["eeprom_limits_deg"][0])) > 0.01
+                        or abs(float(el[1]) - float(rec["eeprom_limits_deg"][1])) > 0.01):
+                    miss.append("记录里的 EEPROM 限位和配置不一致")
+        except Exception as exc:  # noqa: BLE001
+            miss.append(f"比对配置失败：{exc}")
         out[n] = miss
     return out
 

@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import tempfile
 import time
@@ -275,35 +276,37 @@ _CAL_BACKUP: dict = {}
 
 
 def _pretend_calibrated():
+    """54.1 第 10 条：**不再写项目里的 config/metal/joints.json**。
+
+    照 52.6 第 1 条：把配置整份复制到临时目录，把 `cfgmod.CONFIG_DIR` 指过去，
+    再用 47.3 工具自己的写盘函数（`calib.calibrate_all_mock`）生成六颗的记录。
+    原来的写法写真文件、还原又不在 finally 里，中途被杀就会留下“已标定”的假配置。
+    """
     from arm import calibration
     from arm import config as cfgmod
-    jp = Path(cfgmod.CONFIG_DIR) / "joints.json"
-    raw = json.loads(jp.read_text(encoding="utf-8"))
-    _CAL_BACKUP.setdefault("joints", json.dumps(raw))
-    today = time.strftime("%Y-%m-%d")
-    for n, j in raw["joints"].items():
-        design = j.get("eeprom_limits_design_deg") or [-140.0, 140.0]
-        rec = {"calibrated_by_47_3": True, "record_version": 1, "sign": 1,
-               "sign_votes": [[0.0, 1], [15.0, 1]], "zero_method": "中点",
-               "zero_date": today, "offset_deg": 0.0,
-               "eeprom_limits_deg": design, "eeprom_turns": [design[0] / 10, design[1] / 10],
-               "eeprom_readback": [design[0] / 10, design[1] / 10],
-               "eeprom_written_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-               "soft_limits_deg": j.get("soft_limits_deg") or design,
-               "safe_limits_deg": j.get("safe_limits_deg") or design,
-               "offsets": "自检（临时副本）"}
-        raw.setdefault("calibration", {})[n] = rec
-        j.update({"sign": 1, "sign_checked": True, "offset_deg": 0.0,
-                  "eeprom_limits_deg": design, "zero_date": today})
-    jp.write_text(json.dumps(raw, ensure_ascii=False, indent=1), encoding="utf-8")
+    if cfgmod.machine() != "metal":
+        return calibration.status()
+    if "cfg_dir" not in _CAL_BACKUP:
+        tmp = Path(tempfile.mkdtemp(prefix="park_v5_cfg_"))
+        for f in cfgmod.CONFIG_DIR.glob("*.json"):
+            shutil.copy2(f, tmp / f.name)
+        _CAL_BACKUP["cfg_dir"] = str(cfgmod.CONFIG_DIR)
+        _CAL_BACKUP["tmp_dir"] = str(tmp)
+        cfgmod.CONFIG_DIR = tmp
+        _CAL_BACKUP["park"] = str(tmp / "park.json")
+    from arm.calib import calibrate_all_mock
+    res = calibrate_all_mock()
+    if not res.get("done"):
+        raise SystemExit(f"临时目录里的已标定副本没生成成功：{res.get('missing')}")
     return calibration.status()
 
 
 def _restore_calibration():
+    """跑完（或中途异常）把 CONFIG_DIR 指回原来的地方（文件一个都没动过）。"""
     from arm import config as cfgmod
-    if "joints" in _CAL_BACKUP:
-        (Path(cfgmod.CONFIG_DIR) / "joints.json").write_text(_CAL_BACKUP["joints"],
-                                                             encoding="utf-8")
+    old = _CAL_BACKUP.get("cfg_dir")
+    if old:
+        cfgmod.CONFIG_DIR = Path(old)
 
 
 def check_s523():
@@ -316,8 +319,12 @@ def check_s523():
     """
     r = []
     import copy
-    from pathlib import Path as _P
-    metal_path = _P(__file__).resolve().parent.parent / "config" / "metal" / "park.json"
+    # 54.1 第 10 条：读**临时副本**里的 park.json（本文件已经把 CONFIG_DIR 指到临时目录），
+    # 不再是项目里的 config/metal/park.json；内容一样（复制过去的）
+    from arm import config as _cfg
+    metal_path = Path(_cfg.CONFIG_DIR) / "park.json"
+    if not metal_path.exists():
+        metal_path = Path(__file__).resolve().parent.parent / "config" / "metal" / "park.json"
     raw = json.loads(metal_path.read_text(encoding="utf-8"))
     ok_cfg = raw.get("contact_j4_z") is None and abs(float(
         raw.get("pre_park_z_mm") or 0) - 189.6) < 1e-9
@@ -325,7 +332,6 @@ def check_s523():
                    f"contact_j4_z={raw.get('contact_j4_z')} pre_park_z_mm={raw.get('pre_park_z_mm')}"))
 
     _pretend_calibrated()
-    _CAL_BACKUP.pop("status", None)
 
     def run(seat_z, contact_rec=None, start_z=189.6, nom=156.0):
         e = mk_exec()

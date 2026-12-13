@@ -2615,6 +2615,9 @@ async function calib47Tools(act) {
   if (READONLY) return;
   try {
     if (act === 'read') {
+      // 54.1 第 11 条：不自己填 confirmed_supported——先让用户确认“臂已放稳在搁架上/已扶住”。
+      if (!await nonBlockingConfirm('读六个位置：会一颗一颗零扭矩使能（电流模式 0 A）、读一次、失能。\n\n'
+        + '先确认：臂已放稳在搁架上（或者已经用手扶住），周围没有东西挡着。继续？')) return;
       const qs = {};
       for (const n of ['J1', 'J2', 'J3', 'J4', 'J5', 'J6']) {
         await apiPost('/api/calib/m47/prepare', { joint: n, confirmed_supported: true });
@@ -2632,9 +2635,14 @@ async function calib47Tools(act) {
         m47: Object.assign({}, (STATE.calib || {}).m47, { park_readings: null }) });
       updateCalib(STATE.calib);
     } else if (act === 'apply') {
+      const readings = (((STATE.calib || {}).m47 || {}).park_readings) || {};
+      // 54.4 第 5 条：有一颗没读到（null）就不许保存——原来 Number(null) 会变成 0
       const q = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6'].map((n) =>
-        Number((((STATE.calib || {}).m47 || {}).park_readings || {})[n]));
-      if (q.some((x) => !isFinite(x))) { p47SetText('m47-park-out', '先点“读六个位置”'); return; }
+        (readings[n] === null || readings[n] === undefined) ? NaN : Number(readings[n]));
+      if (q.some((x) => !isFinite(x))) {
+        p47SetText('m47-park-out', '六颗都要读到（有一颗是空：先点“读六个位置”，读不到就重读）');
+        return;
+      }
       const h3 = Number((document.getElementById('m47-park-h3') || {}).value);
       const h4 = Number((document.getElementById('m47-park-h4') || {}).value);
       if (!isFinite(h3) || !isFinite(h4)) { p47SetText('m47-park-out', '两头长度都要填'); return; }

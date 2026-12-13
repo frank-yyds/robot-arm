@@ -139,14 +139,17 @@ def main() -> int:
         # 47 节是金属臂的；旧臂配置下这一项不适用（不能算“旧臂结果变了”，16.4a 的要求）
         print(f"47.3 校准会话自检是金属臂的；当前 ARM_CONFIG={_cfg.machine()}，不适用。")
         return 0
-    backup = tempfile.mktemp(suffix="_joints.json")
-    shutil.copy(JOINTS, backup)
-    try:
-        return _run()
-    finally:
-        shutil.copy(backup, JOINTS)
-        Path(backup).unlink(missing_ok=True)
-        print(f"（config/metal/joints.json 已恢复原样）")
+    # 54.1 第 10 条：**不再改真的 config/metal/joints.json**（原来改完在 finally 里还原，
+    # 被 runner 超时杀掉时 finally 不跑，真配置就留下假标定）。现在整份复制到临时目录、
+    # CONFIG_DIR 指过去，项目里的配置文件一个字节都不动。
+    global JOINTS
+    tmp = Path(tempfile.mkdtemp(prefix="calib_session_cfg_"))
+    for f in _cfg.CONFIG_DIR.glob("*.json"):
+        shutil.copy2(f, tmp / f.name)
+    _cfg.CONFIG_DIR = tmp
+    JOINTS = tmp / "joints.json"
+    print(f"（配置副本：{tmp}；项目里的 config/metal/ 不动）")
+    return _run()
 
 
 def _run() -> int:

@@ -116,7 +116,41 @@ def load_park_state() -> dict:
     return load_json(CONFIG_DIR / "park_state.json", {})
 
 
+# ---------------------------------------------------------------------------
+# 54.1 第 10 条：自检不许写真配置
+# ---------------------------------------------------------------------------
+# 自检一律把配置整份复制到临时目录、把 CONFIG_DIR 指过去（52.6 第 1 条）。这里再加一道：
+# 设了 ARM_SELFCHECK=1 的时候，只要写文件的路径还在**项目里的 config/** 下，就抛错。
+SELFCHECK_ENV = "ARM_SELFCHECK"
+_REAL_CONFIG_DIR = ROOT / "config"
+
+
+def selfcheck_mode() -> bool:
+    return str(os.environ.get(SELFCHECK_ENV) or "").strip() not in ("", "0", "false")
+
+
+def _in_real_config(path) -> bool:
+    try:
+        p = Path(path).resolve()
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        real = _REAL_CONFIG_DIR.resolve()
+    except Exception:  # noqa: BLE001
+        return False
+    return p == real or real in p.parents
+
+
+def guard_write(path) -> None:
+    """写配置文件前的守卫：自检模式下写项目里的 config/ 就抛错。"""
+    if selfcheck_mode() and _in_real_config(path):
+        raise RuntimeError(
+            f"自检（{SELFCHECK_ENV}=1）不许写项目里的配置：{path}。"
+            "照 52.6 第 1 条把 config/ 整份复制到临时目录、把 CONFIG_DIR 指过去。")
+
+
 def save_park_state(data: dict) -> None:
+    guard_write(CONFIG_DIR / "park_state.json")
     (CONFIG_DIR / "park_state.json").write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -127,6 +161,7 @@ def load_disabled_latch() -> dict:
 
 
 def save_disabled_latch(data: dict) -> None:
+    guard_write(CONFIG_DIR / "disabled_latch.json")
     if not data:
         try:
             (CONFIG_DIR / "disabled_latch.json").unlink()
@@ -140,6 +175,7 @@ def save_disabled_latch(data: dict) -> None:
 def save_park(data: dict) -> None:
     """原子写本套配置的 park.json（记录教的停机位置）。"""
     path = PARK
+    guard_write(path)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
                    encoding="utf-8")
