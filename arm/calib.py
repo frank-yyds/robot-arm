@@ -766,6 +766,7 @@ class Calib473:
         self.sign_votes: list[float] = []      # 起点、第一次、第二次的原始读数
         self.sign_steps: list[int] = []        # 两次增量各自的方向（+1 / −1）
         self.sign_chosen: int | None = None
+        self.sign_pending: int | None = None   # 54.1 第 5 条：第一次手拨的暂定方向（不算数）
         self.q_plus: float | None = None       # 第一次两头（乘过初始 sign 才读得到“正负”）
         self.q_minus: float | None = None
         self.first_pair: dict | None = None    # 第一次两头另存一组
@@ -897,10 +898,13 @@ class Calib473:
                                  "看清以后重新点“记起点读数”"))
                 raise CalibError("两次手拨方向不一致：这一颗从头来（16.7），不要猜 sign")
             if len(self.sign_steps) < 2:
-                self.sign_chosen = vote
+                # 54.1 第 5 条：第一次只记“暂定方向”，**不置** sign_chosen——两次一致以后才置，
+                # 否则 measure_limit / set_zero_midpoint / eyeball_zero 会只看它非空就放行。
+                self.sign_chosen = None
+                self.sign_pending = vote
                 self.s._set(msg=(f"第 1 次：读数{'变大' if vote > 0 else '变小'} {d:+.2f}° → "
-                                 f"暂时 sign = {vote:+d}。再拨一次（同样往正方向 10–20°），"
-                                 f"两次一样才算数"),
+                                 f"暂定 sign = {vote:+d}（还不算数）。再拨一次（同样往正方向 "
+                                 f"10–20°），两次一样才记下来"),
                             stage="sign_pending")
                 return self.snapshot()
             self.sign_chosen = vote

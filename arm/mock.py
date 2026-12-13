@@ -592,11 +592,14 @@ class MockJointBus:
                 if cur_a is None:
                     cur_a = 0.0
                 full_scale = 33.0
+                # 54.1 第 2 条：sign 是空的（还没标定方向）不换算、也不当 +1；
+                # 这颗报"读不到位置"（执行器/门槛会先拦住，走到这里就是配置漏了）
+                unc = c.sign is None
                 out[n] = JointState(
                     name=n, id=c.id,
                     enabled=None if power_lost else enabled,
-                    pos_turns=None if pos_lost else c.turns(self.q[n]),
-                    out_deg=None if pos_lost else self.q[n],
+                    pos_turns=None if (pos_lost or unc) else c.turns(self.q[n]),
+                    out_deg=None if (pos_lost or unc) else self.q[n],   # q 本来就是关节角
                     target_deg=self.target[n],
                     error=None if error_lost else err,
                     error_text="" if error_lost else ("报警" if err else "正常"),
@@ -802,6 +805,8 @@ class MockJointBus:
             for n in self.order:
                 if n in self.silent:
                     continue
+                if self.cfg[n].sign is None:
+                    continue      # 54.1 第 2 条：还没标定方向，不换算、就当读不到
                 out[n] = self.cfg[n].turns(self.q[n])
             return out
 
@@ -980,6 +985,15 @@ class MockMotor:
             return None
         cfg = self.bus.cfg[self.name]
         q = float(self.bus.q[self.name])
+        # 54.1 第 2 条：sign 是空的（还没标定方向）——电机本身只报“电机圈数”，
+        # 换算要 sign，`cfg.turns` 会抛 CalibPending。47.3 的“核方向”这一步正是在
+        # sign 还没定的时候读原始读数，所以这里退回“按电机正方向”（= 乘 +1），
+        # 并且**只给 47.3 的读数路径用**：别的地方（执行器/门槛）先被拦住，走不到这里。
+        if getattr(cfg, "sign", None) is None:
+            raw = (q - 0.0) / 10.0        # 电机圈数，按 +1 报
+            if getattr(self.bus, "calib_noise", False):
+                raw += self.bus._noise_rng.uniform(-0.01, 0.01)
+            return raw
         # 52.2 第 4 条（真机行为）：设零以后驱动自己报的位置就是 0（设零后回读
         # 必须在 0.05° 以内才写配置），噪声只加在“之后的读数”上。
         if getattr(self.bus, "_homing_just_set", set()) & {self.name}:
@@ -991,14 +1005,13 @@ class MockMotor:
         # 那一套 0.05° 级的判据（到位、落后兜底、按停回拉）不能被 ±0.1° 噪声搅乱。
         if getattr(self.bus, "calib_noise", False):
             bias = float((getattr(self.bus, "calibration_bias", {}) or {}).get(self.name, 0.0))
-            # sign 已经定下来的关节：零位 = 设零那一刻；还没定的（sign 是 null）：
-            # 零位就是这本“出厂零位”（自检里摆好的读数）
-            sign = getattr(cfg, "sign", None)
-            bias = bias if sign is not None else 0.0
+            # sign 已经定下来的关节：零位 = 设零那一刻
             rng = self.bus._noise_rng
             drift = float(self.bus.drift.get(self.name, 0.0) or 0.0)
             n = rng.uniform(-0.1, 0.1)
             return cfg.turns(q - bias + drift + n)
+        # 54.1 第 2 条：关节角 = sign·raw − offset，反过来 raw = sign·(q + offset)；
+        # q 在这本 mock 里就是关节角，所以直接 turns(q) 是对的。
         return cfg.turns(q)
 
     def set_target_turns(self, turns, priority: bool = False):

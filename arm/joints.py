@@ -53,6 +53,22 @@ def startup_enable_issues(cfg, name: str, mode=None, cur=None, pos=None,
     return bad
 
 
+class CalibPending(RuntimeError):
+    """54.1 第 2 条：sign 是空的（还没标定方向）时换算读数要拒绝，不要当 +1。
+
+    和 `CalibError`（arm/calib.py）分开：这个在关节层，谁碰到都会抛，执行器把它翻成
+    400 + 原文，自检也能直接断言。
+    """
+
+    def __init__(self, joint: str, what: str = "换算读数"):
+        self.joint = joint
+        super().__init__(f"{joint} 还没标定方向（sign 是空的），不能{what}：先做 47.3 第 3 条 a")
+
+
+def _uncalibrated(name: str) -> CalibPending:
+    return CalibPending(str(name))
+
+
 @dataclass
 class JointConfig:
     name: str
@@ -93,12 +109,22 @@ class JointConfig:
         return GEAR
 
     def out_deg(self, turns: float) -> float:
-        s = 1 if self.sign is None else self.sign
-        return s * turns * DEG_PER_MOTOR_TURN + self.offset_deg
+        """电机圈数 → 关节角。54.1 第 2 条（47.3 第 3 条 d 原文）：q = sign·raw − offset。
+
+        原来是 `+ offset`，和 47.3 工具／`limits_turns`／`read_park_q_raw` 的正负号相反：
+        标定完以后执行器的角度会多 2·offset（最多 1°），EEPROM 限位窗口跟着偏，断电核零点
+        （≤0.5°）被吃掉一大半。旧臂六颗 offset 都是 0，不受影响。
+        sign 是空的（还没标定方向）就抛 `CalibPending`，不默认 +1（54.1 第 2 条）。
+        """
+        if self.sign is None:
+            raise _uncalibrated(self.name)
+        return float(self.sign) * float(turns) * DEG_PER_MOTOR_TURN - float(self.offset_deg or 0.0)
 
     def turns(self, out_deg: float) -> float:
-        s = 1 if self.sign is None else self.sign
-        return s * (out_deg - self.offset_deg) / DEG_PER_MOTOR_TURN
+        """关节角 → 电机圈数。54.1 第 2 条：电机角 = sign·(q + offset)。"""
+        if self.sign is None:
+            raise _uncalibrated(self.name)
+        return float(self.sign) * (float(out_deg) + float(self.offset_deg or 0.0)) / DEG_PER_MOTOR_TURN
 
 
 @dataclass

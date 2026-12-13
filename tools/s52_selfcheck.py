@@ -390,15 +390,21 @@ def s52_2() -> None:
     raw = raw_joints()
     check("52.2-5 offset = (q+ + q−)/2 写进配置",
           raw["joints"]["J2"].get("offset_deg") is not None, str(raw["joints"]["J2"].get("offset_deg")))
-    # 读数 = sign × offset 时显示 0（“乘过 sign 的读数 − offset”）；电机圈数 = 读数 / 10
+    # 54.1 第 2 条：执行器这一侧也改成 q = sign·raw − offset（和 47.3 工具一致）。
+    # 用 sign = −1、offset = +0.4 的关节验：电机角 = sign·(q + offset)，反过来读数对得上。
+    from dataclasses import replace as _replace
     cfg_j2 = load_joint_configs()["J2"]
     off_cfg = float(cfg_j2.offset_deg or 0.0)
-    t_turns = int(cfg_j2.sign or 1) * off_cfg / 10.0
-    look = int(cfg_j2.sign or 1) * abs(off_cfg) + 0.5      # 在 offset 上再偏 0.5°
-    check("52.2-5 以后显示/运动都用“乘过 sign 的读数 − offset”",
-          abs(cfg_j2.out_deg(look / 10.0) - 0.5) < 1e-9 and off_cfg != 0.0,
-          f"配置 offset={off_cfg}；读数 {look:+.3f}° 时显示 {cfg_j2.out_deg(look / 10.0):+.3f}°"
-          "（应为 +0.500）")
+    probe = _replace(cfg_j2, sign=-1, offset_deg=0.4)
+    raw_motor_deg = 0.9                     # 电机自己的读数（还没乘 sign）
+    q_exec = probe.out_deg(raw_motor_deg / 10.0)        # 执行器：sign·raw − offset
+    q_tool = -1 * raw_motor_deg - 0.4                   # 47.3 工具：一样
+    q_old = -1 * raw_motor_deg + 0.4                    # 原来的执行器：sign·raw + offset
+    check("52.2-5 执行器的 out_deg 和校准工具同一个正负号（sign=−1、offset=+0.4）",
+          abs(q_exec - q_tool) < 1e-9
+          and abs(probe.turns(q_exec) * 10.0 - raw_motor_deg) < 1e-9,
+          f"电机读数 {raw_motor_deg:+.3f}° → 执行器 {q_exec:+.3f}°、工具 {q_tool:+.3f}°；"
+          f"原来是 {q_old:+.3f}°（多 2·offset = {2 * 0.4:+.1f}°）")
 
     # ---- 52.2 第 6 条：EEPROM 限位（J3 ±132、J6 ±170、sign = −1 对调、写前写后位置一致）
     from arm.calib import limits_from_measure

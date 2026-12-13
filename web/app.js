@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { TransformControls } from './vendor/TransformControls.js';
+import { nonBlockingConfirm, nbAlert, nbPrompt } from './dialog.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
 const WEB_VERSION = '2026-12-13.48';
@@ -999,36 +1000,7 @@ function log(text, cls = '') {
 // 52.2 第 10 条：不阻塞的确认框——页面上弹一条提示，等用户点“确定 / 取消”，
 // 期间心跳照常发（用 confirm() 会让页面心跳停住，校准/长命令会被看门狗中止）。
 // 用法：nonBlockingConfirm('文字', (ok) => { ... })
-function nonBlockingConfirm(text, cb) {
-  let box = document.getElementById('nb-confirm');
-  if (!box) {
-    box = document.createElement('div');
-    box.id = 'nb-confirm';
-    box.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:9999;max-width:420px;'
-      + 'background:#0f1a24;border:1px solid #4da3ff;border-radius:8px;padding:10px 12px;'
-      + 'color:#cfe0f0;font-size:13px;box-shadow:0 4px 18px rgba(0,0,0,.45);white-space:pre-wrap';
-    document.body.appendChild(box);
-  }
-  box.innerHTML = '';
-  const msg = document.createElement('div');
-  msg.textContent = text;
-  const row = document.createElement('div');
-  row.style.cssText = 'margin-top:8px;display:flex;gap:8px;justify-content:flex-end';
-  const done = (ok) => { box.remove(); cb(ok); };
-  const ok = document.createElement('button');
-  ok.textContent = '确定';
-  ok.className = 'btn primary';
-  ok.addEventListener('click', () => done(true));
-  const no = document.createElement('button');
-  no.textContent = '取消';
-  no.className = 'btn';
-  no.addEventListener('click', () => done(false));
-  row.appendChild(no);
-  row.appendChild(ok);
-  box.appendChild(msg);
-  box.appendChild(row);
-  return true;
-}
+// 54.1 第 1 条：确认框/提示/输入抽到 web/dialog.js（能在 node 里单独测）
 
 function kv(lines) {
   return lines.map(([k, v, cls]) =>
@@ -1641,7 +1613,7 @@ $('btn-takeover').addEventListener('click', async () => {
     if (acquireTimer) { clearInterval(acquireTimer); acquireTimer = null; }
     log(`已强制夺取控制权（原控制方：${r.old_owner || '无'}）`, 'g');
     updateModeUI();
-  } catch (e) { log('夺取控制权失败：' + e.message, 'b'); alert('夺取失败：' + e.message); }
+  } catch (e) { log('夺取控制权失败：' + e.message, 'b'); nbAlert('夺取失败：' + e.message); }
 });
 
 // 强制继续：我看过环境、确认安全 → 一次性放掉这些“只能下电重来”的拦
@@ -1679,8 +1651,8 @@ async function openForceContinue(opts) {
     const keys = Array.from(box.querySelectorAll('input[type=checkbox]'))
       .filter((x) => x.checked).map((x) => x.dataset.k);
     const note = (box.querySelector('#force-note').value || '').trim();
-    if (!keys.length) { alert('至少勾一条'); return; }
-    if (!note) { alert('说明文字必填（会记进事件）'); return; }
+    if (!keys.length) { nbAlert('至少勾一条'); return; }
+    if (!note) { nbAlert('说明文字必填（会记进事件）'); return; }
     box.remove();
     try {
       const r = await apiPost('/api/force_continue', { keys, note });
@@ -1706,7 +1678,7 @@ $('btn-ecb-takeover').addEventListener('click', async () => {
     // 52.1 第 6 条：/api/ecb/takeover 也要控制方的 token
     const r = await apiPost('/api/ecb/takeover', { confirmed: true, force });
     log(r.msg || '已接管 ECB 锁', 'g');
-  } catch (e) { log('接管 ECB 失败：' + e.message, 'b'); alert('接管 ECB 失败：' + e.message); }
+  } catch (e) { log('接管 ECB 失败：' + e.message, 'b'); nbAlert('接管 ECB 失败：' + e.message); }
 });
 
 $('btn-connect').addEventListener('click', async () => {
@@ -1738,7 +1710,7 @@ $('btn-clear-errors').addEventListener('click', async () => {
         `，位置 ${x.pos_deg}°${x.out_of_limit ? '（超出安全限位，先手动移回！）' : ''}`),
       x.after === '0x0000' || x.after === null ? 'g' : 'b'));
     log(r.msg || '清除完成', r.ok ? 'g' : 'b');
-  } catch (e) { log('清除报警失败：' + e.message, 'b'); alert('清除报警失败：' + e.message); }
+  } catch (e) { log('清除报警失败：' + e.message, 'b'); nbAlert('清除报警失败：' + e.message); }
 });
 
 async function enableArm() {
@@ -1770,7 +1742,7 @@ async function enableArm() {
     log('启动完成：零扭矩读核 + 成链检查通过，已切 S 曲线保持', 'g');
   } catch (e) {
     log('使能失败：' + e.message, 'b');
-    alert('使能失败（执行器已按启动序列停下）：\n' + e.message);
+    nbAlert('使能失败（执行器已按启动序列停下）：\n' + e.message);
   }
 }
 $('btn-enable').addEventListener('click', enableArm);
@@ -1784,7 +1756,7 @@ $('btn-home-plan').addEventListener('click', async () => {
     log(`回零计划已生成：${names.length ? names.join(' → ') : '(空)'}；` +
         '确认后切直接执行点“执行”。', 'w');
     return r;
-  } catch (e) { log('生成回零计划失败：' + e.message, 'b'); alert('生成回零计划失败：' + e.message); }
+  } catch (e) { log('生成回零计划失败：' + e.message, 'b'); nbAlert('生成回零计划失败：' + e.message); }
 });
 
 $('btn-exec').addEventListener('click', async () => {
@@ -1807,9 +1779,9 @@ $('btn-idle-continue')?.addEventListener('click', async () => {
 });
 
 async function doMark() {
-  const kinds = ['撞到', '歪了', '异响', '抖动', '其他'];
-  const kind = prompt('标记原因（撞到/歪了/异响/抖动/其他）：', '其他') || '其他';
-  const text = prompt('补一句说明（可以留空）：', '') || '';
+  // 54.1 第 1 条：prompt 会卡页面心跳，换成不阻塞的框（取消 = 用默认值/留空）
+  const kind = (await nbPrompt('标记原因（撞到/歪了/异响/抖动/其他）：', '其他')) || '其他';
+  const text = (await nbPrompt('补一句说明（可以留空）：', '')) ?? '';
   try {
     const r = await apiPost('/api/mark', { kind: kind || '其他', text });
     log('已记标记：' + (r.mark || kind) + '（' + (r.phase || '—') + '.' + (r.step || '—') + '）', 'w');
@@ -1894,7 +1866,7 @@ function parkPrereq() {
 $('btn-park').addEventListener('click', async () => {
   const prereq = parkPrereq();
   if (!prereq.workspace_clear || !prereq.shelf_ready) {
-    alert('停机前提没勾选：工作区已清空、搁架已放好（垫片调好）。');
+    nbAlert('停机前提没勾选：工作区已清空、搁架已放好（垫片调好）。');
     return;
   }
   try {
@@ -1912,7 +1884,7 @@ $('btn-park').addEventListener('click', async () => {
     log('停机流程已启动', 'w');
   } catch (e) {
     log('停机失败：' + e.message, 'b');
-    alert('停机失败：' + e.message);
+    nbAlert('停机失败：' + e.message);
   }
 });
 
@@ -1933,12 +1905,15 @@ $('btn-unpark').addEventListener('click', async () => {
       log('离开搁架被拒：' + txt, 'b');
       return;
     }
-    // 52.2 第 10 条：不阻塞的提示（确认框不卡心跳）
-    nonBlockingConfirm('离开搁架：' + txt + '\n看过实物、确认臂确实在搁架上？'
-      + '（确定 = 已确认；取消 = 不动）', (ok) => {
-      if (!ok) { log('离开搁架：没有确认，没动', 'w'); return; }
-      go(true).catch((err) => log('离开搁架被拒：' + err.message, 'b'));
-    });
+    // 52.2 第 10 条 + 54.1 第 1 条：不阻塞的确认框，真的要等用户点“确定”才发请求
+    const ok = await nonBlockingConfirm('离开搁架：' + txt + '\n看过实物、确认臂确实在搁架上？'
+      + '（确定 = 已确认；取消 = 不动）');
+    if (!ok) { log('离开搁架：没有确认，没动', 'w'); return; }
+    try {
+      await go(true);
+    } catch (err) {
+      log('离开搁架被拒：' + err.message, 'b');
+    }
   }
 });
 
@@ -1952,12 +1927,12 @@ $('btn-park-ack').addEventListener('click', async () => {
 
 $('btn-park-teach').addEventListener('click', async () => {
   if (!STATE || !STATE.startup_done) {
-    alert('还没使能：实际位置要先完成零扭矩启动才能读。');
+    nbAlert('还没使能：实际位置要先完成零扭矩启动才能读。');
     return;
   }
   const q = (STATE.joints || []).map((j) => j.out_deg);
   if (q.length !== 6 || q.some((v) => v === null || v === undefined)) {
-    alert('读不到完整六关节位置，不能记录。');
+    nbAlert('读不到完整六关节位置，不能记录。');
     return;
   }
   const txt = q.map((v, i) => `J${i + 1} ${Number(v).toFixed(2)}°`).join('  ');
@@ -1966,7 +1941,7 @@ $('btn-park-teach').addEventListener('click', async () => {
     const r = await apiPost('/api/park/teach', { confirmed: true });
     log('停机位置已记录：' + (r.q || []).map((v) => v.toFixed(1)).join(' / ') +
         `（J1 侧 ${r.park_side}）`, 'g');
-  } catch (e) { log('记录停机位置失败：' + e.message, 'b'); alert('记录失败：' + e.message); }
+  } catch (e) { log('记录停机位置失败：' + e.message, 'b'); nbAlert('记录失败：' + e.message); }
 });
 
 $('btn-recover').addEventListener('click', async () => {
@@ -1982,7 +1957,7 @@ $('btn-disable-all').addEventListener('click', async () => {
   try {
     await apiPost('/api/disable_all', { confirmed: true, reason: 'web emergency' });
     log('紧急全部失能：已断使能（臂可能已掉下；必要时拉空开）', 'b');
-  } catch (e) { log('紧急失能失败：' + e.message, 'b'); alert('紧急失能失败：' + e.message); }
+  } catch (e) { log('紧急失能失败：' + e.message, 'b'); nbAlert('紧急失能失败：' + e.message); }
 });
 
 $('btn-park-drop').addEventListener('click', async () => {
@@ -2097,7 +2072,7 @@ $('btn-write-limits').addEventListener('click', async () => {
       `${x.name}: 限位 ${JSON.stringify(x.limits_readback)}°，限流 ${x.current_limit_a} A，速度 ${x.speed_limit_rpm} RPM ${x.ok ? 'OK' : 'FAIL'}`,
       x.ok ? 'g' : 'b'));
     log(r.msg || '写限位完成', r.ok ? 'g' : 'b');
-  } catch (e) { log('写限位失败：' + e.message, 'b'); alert('写限位失败：' + e.message); }
+  } catch (e) { log('写限位失败：' + e.message, 'b'); nbAlert('写限位失败：' + e.message); }
 });
 
 $('tcp-preset').addEventListener('change', async (e) => {
@@ -2723,7 +2698,7 @@ async function calib473Act(act) {
     } else if (act === 'm473_write') {
       const j2 = document.getElementById('m473-j2-6a');
       if (j === 'J2' && !(j2 && j2.checked)) {
-        alert('J2 限流 6 A 要先问用户；用户说“换”再勾上那一项。没勾的话 J2 的限流不改，只写限位。');
+        nbAlert('J2 限流 6 A 要先问用户；用户说“换”再勾上那一项。没勾的话 J2 的限流不改，只写限位。');
       }
       if (!await nonBlockingConfirm('写 EEPROM 限位（换成电机坐标）并回读比对？')) return;
       r = await apiPost('/api/calib/m47/write_limits', { j2_6a: !!(j2 && j2.checked) });
@@ -2754,7 +2729,7 @@ async function startCalib(joint) {
     log(`${joint} 零扭矩使能，当前 ${r.calib.out_deg}°`, 'g');
   } catch (e) {
     log('校准准备失败：' + e.message, 'b');
-    alert('校准准备失败：' + e.message);
+    nbAlert('校准准备失败：' + e.message);
   }
 }
 
@@ -2784,7 +2759,7 @@ async function calibAct(act, sign) {
     }
   } catch (e) {
     log('校准失败：' + e.message, 'b');
-    alert('校准失败：' + e.message);
+    nbAlert('校准失败：' + e.message);
   }
 }
 
@@ -2835,7 +2810,7 @@ $('m-start').addEventListener('click', async () => {
     await apiPost('/api/drag/start', { confirmed: true });
     log('进入零扭矩拖动：扶住末端，拖到实际点', 'w');
     await pollState();
-  } catch (e) { log('开始拖动失败：' + e.message, 'b'); alert('开始拖动失败：' + e.message); }
+  } catch (e) { log('开始拖动失败：' + e.message, 'b'); nbAlert('开始拖动失败：' + e.message); }
 });
 
 $('m-stop').addEventListener('click', async () => {
@@ -2851,11 +2826,11 @@ $('m-record').addEventListener('click', async () => {
   let actual = null;
   if (ax !== '' || ay !== '' || az !== '') {
     if (ax === '' || ay === '' || az === '') {
-      alert('实际点要么三个都填，要么都不填');
+      nbAlert('实际点要么三个都填，要么都不填');
       return;
     }
     actual = [Number(ax), Number(ay), Number(az)];
-    if (actual.some((v) => Number.isNaN(v))) { alert('实际坐标不是数字'); return; }
+    if (actual.some((v) => Number.isNaN(v))) { nbAlert('实际坐标不是数字'); return; }
   }
   try {
     const r = await apiPost('/api/measure/record', { actual });
@@ -2864,7 +2839,7 @@ $('m-record').addEventListener('click', async () => {
     $('m-ax').value = ''; $('m-ay').value = ''; $('m-az').value = '';
     if (STATE) STATE.measurements = r.measurements;
     updateMeasureUI(STATE || {});
-  } catch (e) { log('记录失败：' + e.message, 'b'); alert('记录失败：' + e.message); }
+  } catch (e) { log('记录失败：' + e.message, 'b'); nbAlert('记录失败：' + e.message); }
 });
 
 $('m-clear').addEventListener('click', async () => {

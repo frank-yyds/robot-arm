@@ -4515,7 +4515,36 @@ class Executor:
             raise MotionError("零扭矩拖动中，先锁定保持")
         self.pending = None
         self.preview = None
+        # 54.2 第 4 条：J2 限流的同意检查挪到**写限位之前**（现在在写了一半的位置上才抛，
+        # 下面已经零扭矩使能了一颗，它就留在使能状态）。
+        if not j2_6a and "J2" in self.bus.cfg:
+            c2 = self.bus.cfg["J2"]
+            want = c2.required_current_limit_a
+            if want is not None:
+                now2 = self.bus.current_limit_readback.get("J2")
+                if now2 is not None and abs(now2 - float(want)) > 0.05:
+                    raise MotionError(
+                        f"J2 限流要改成 {float(want):g} A：先问用户；用户说“换”再勾上那一项重做")
         rows = []
+        flipped: list[str] = []      # 这次才使能的，出错时要失能回去（54.2 第 4 条）
+        try:
+            rows = self._write_limits_loop(j2_6a, flipped)
+        except Exception:
+            # 54.2 第 4 条：任何异常都先把这次零扭矩使能的几颗失能，再抛
+            for nm in flipped:
+                try:
+                    self.bus.motors[nm].disable()
+                except Exception:  # noqa: BLE001
+                    self._log_safety(f"写限位出错后 {nm} 失能失败")
+            raise
+        bad = [r["name"] for r in rows if not r["ok"]]
+        self.msg = ("限位/限速已按配置写入并回读" if not bad
+                    else "写限位回读不符：" + ", ".join(bad))
+        return {"ok": not bad, "rows": rows, "msg": self.msg}
+
+    def _write_limits_loop(self, j2_6a: bool, flipped: list[str]) -> list[dict]:
+        """54.2 第 4 条拆出来的循环体（`write_limits_all` 负责同意检查和出错失能）。"""
+        rows: list[dict] = []
         for name in self.bus.order:
             m = self.bus.motors[name]
             c = self.bus.cfg[name]
@@ -4532,17 +4561,30 @@ class Executor:
                 m.set_mode(MODE_CURRENT)
                 m.set_current_a(0.0)
                 time.sleep(0.15)
+                flipped.append(name)
             lim_cfg = c.eeprom_limits_deg
             if not lim_cfg:
+                # 54.2 第 4 条：出任何异常先把这一颗失能（原来抛在这里，刚使能的电机
+                # 就留在使能状态）
+                if not was_on:
+                    try:
+                        m.disable()
+                    except Exception:  # noqa: BLE001
+                        pass
                 raise MotionError(f"{name} 的 EEPROM 限位还没写（配置里是空的）：先做 47.3")
             lo, hi = lim_cfg
-            lo_t = limits_turns(name, lo, sign=c.sign, offset=c.offset_deg)[0]
-            hi_t = limits_turns(name, hi, sign=c.sign, offset=c.offset_deg)[1]
+            # 54.2 第 4 条：一次算两头（原来少传了上限那个参数，必抛 TypeError）
+            lo_t, hi_t = limits_turns(name, lo, hi, sign=c.sign, offset=c.offset_deg)
             m.set_pos_limits_turns(lo_t, hi_t)
-            # 52.1 第 2 条：J2 限流要换，要用户先说“换”（47.3 第 4 条）
-            if name == "J2" and c.required_current_limit_a is not None and not j2_6a:
+            if name == "J2" and not j2_6a and c.required_current_limit_a is not None:
+                # 兜底：万一上面那一步被绕过，这里再问一次（不再往下写）
                 lim_now = m.current_limit_a()
-                if lim_now is None or abs(lim_now - float(c.required_current_limit_a)) > 0.05:
+                if lim_now is not None and abs(lim_now - float(c.required_current_limit_a)) > 0.05:
+                    if not was_on:
+                        try:
+                            m.disable()
+                        except Exception:  # noqa: BLE001
+                            pass
                     raise MotionError(
                         f"J2 限流要改成 {c.required_current_limit_a:g} A：先问用户；"
                         "用户说“换”再勾上那一项重做")
@@ -4576,10 +4618,7 @@ class Executor:
                     m.set_target_turns(pos)
             else:
                 m.disable()
-        bad = [r["name"] for r in rows if not r["ok"]]
-        self.msg = ("限位/限速已按配置写入并回读" if not bad
-                    else "写限位回读不符：" + ", ".join(bad))
-        return {"ok": not bad, "rows": rows, "msg": self.msg}
+        return rows
 
     # ---------------- 清除报警锁存（不发运动/使能） ----------------
     def clear_errors(self, joint: str | None = None) -> dict:
