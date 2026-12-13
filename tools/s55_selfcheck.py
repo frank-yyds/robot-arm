@@ -119,6 +119,15 @@ def eyeball(m, bus, j):
 
 
 # =====================================================================
+def put(bus, j, q) -> None:
+    """手摆位置：mock 使能着，每次总线操作都会让关节朝 target 走一点（amax 40°/s²）。
+    机器慢的时候“摆到 −150°”到“读数”之间隔得久，读数就不是摆的那个数（12-13 夜回归里
+    J1 记成 −149.6°，偶发）。所以 target 跟着摆过去、速度清零，读数才是确定的。"""
+    bus.q[j] = float(q)
+    bus.target[j] = float(q)
+    bus.v[j] = 0.0
+
+
 def s55_1_1_and_2() -> None:
     print("\n== 55.1 第 1、2 条：J1、J6 从核方向走到写限位（mock）==")
     wipe_calibration()
@@ -136,61 +145,61 @@ def s55_1_1_and_2() -> None:
         steps = []
         steps.append(f"a 核方向 sign={m.sign_chosen:+d}")
         # 55.1 第 2 条：没设零不许记两头
-        bus.q[j] = plus
+        put(bus, j, plus)
         r1 = raises(lambda: m.measure_limit("plus"), "还没设零并过复核")
         check(f"s55_1_2_{j}_before_zero 没设零就记两头 → 拒", bool(r1), r1[:40])
-        bus.q[j] = 0.0
+        put(bus, j, 0.0)
         try:
             m.eyeball_zero()
         except C.CalibError:
-            bus.q[j] = -float(bus.calibration_bias.get(j, 0.0))
+            put(bus, j, -float(bus.calibration_bias.get(j, 0.0)))
             m.eyeball_zero()
         steps.append(f"b 目测设零 zero_ok={m.zero_ok}")
         # 只做第一步复核还不行
-        bus.q[j] = 10.0
+        put(bus, j, 10.0)
         s1 = m.eyeball_check()
         steps.append(f"c① +10 复核 读数 {s1['eyeball_checks'][-1]['signed_deg']}° verified={s1['eyeball_verified']}")
-        bus.q[j] = plus
+        put(bus, j, plus)
         r2 = raises(lambda: m.measure_limit("plus"), "还没设零并过复核")
         check(f"s55_1_2_{j}_half_check 只做了第一步复核就记两头 → 拒", bool(r2), r2[:40])
         # 第二步：转回来。先故意没转回来（还差得远）→ 不对
-        bus.q[j] = 3.0
+        put(bus, j, 3.0)
         r3 = raises(lambda: m.eyeball_check(), "转回来”不对")
-        bus.q[j] = plus
+        put(bus, j, plus)
         r3b = raises(lambda: m.measure_limit("plus"), "还没设零并过复核")
         check(f"s55_1_2_{j}_back_far 没转回来就点第二次 → 复核不过、还是不许记两头",
               bool(r3) and bool(r3b), f"{r3[:34]} / {r3b[:24]}")
         # 哪一步不对，下一次从第 1 步重来：再点一次（关节已在 0）应当被当成“出去”而不对
-        bus.q[j] = 0.0
+        put(bus, j, 0.0)
         r3c = raises(lambda: m.eyeball_check(), "正方向约 +10°”不对")
         check(f"s55_1_2_{j}_restart_from_out 复核不对以后下一次从第 1 步重来（在 0 点点 → 按“出去 +10”判、不对）",
               bool(r3c), r3c[:40])
-        bus.q[j] = 10.0
+        put(bus, j, 10.0)
         m.eyeball_check()
-        bus.q[j] = 0.0
+        put(bus, j, 0.0)
         s2 = m.eyeball_check()
         steps.append(f"c② 转回复核 读数 {s2['eyeball_checks'][-1]['signed_deg']}° verified={s2['eyeball_verified']}")
         check(f"s55_1_2_{j}_verified 两步都过 → eyeball_verified", bool(s2["eyeball_verified"]))
         # 记两头：记反了边要拒（关节在负方向那头，却点“记 q+”）
-        bus.q[j] = minus
+        put(bus, j, minus)
         r4 = raises(lambda: m.measure_limit("plus"), "记反了边")
         check(f"s55_1_2_{j}_wrong_side 负方向的位置点“记 q+” → 拒（原来 abs() 摆正）",
               bool(r4), r4[:44])
         if j == "J1":
             # 记两头的时候读数就是用户扶稳时的一次读数：mock 噪声关掉，数字才好对
             bus.calib_noise = False
-            bus.q[j] = plus
+            put(bus, j, plus)
             m.measure_limit("plus")
             steps.append(f"d q+ = {m.q_plus:+.2f}°（线绷紧）")
         else:
             # J6：转到 +175° 线还没绷紧 → 记成“没绷紧”
-            bus.q[j] = 175.0
+            put(bus, j, 175.0)
             bus.calib_noise = False
             s = m.measure_limit("plus", "first", no_tension=True)
             steps.append(f"d q+ = 没绷紧（读到 {175.0:+.0f}°）→ 这一头用 §7 170")
             check("s55_1_2_J6_no_tension “没绷紧”记下来：q+ 是空、wire_none.plus 是真",
                   s["q_plus"] is None and s["wire_none"]["plus"] is True, str(s["wire_none"]))
-        bus.q[j] = minus
+        put(bus, j, minus)
         m.measure_limit("minus")
         steps.append(f"d q− = {m.q_minus:+.2f}°")
         # 55.1 第 1 条：J1、J6 不复测
@@ -209,7 +218,7 @@ def s55_1_1_and_2() -> None:
         check(f"s55_1_1_{j}_auto_is_first 不传 phase 也记进第一组（q− 更新、复测那组还是空）",
               s["q_minus"] is not None and s["remeasure"] is None,
               f"q−={s['q_minus']} re={s['remeasure']}")
-        bus.q[j] = 0.0
+        put(bus, j, 0.0)
         out = m.write_limits()          # “写前写后位置差 ≤0.05°”：上面已经关了 mock 噪声
         lim = out["limits"]
         soft, safe = lim["soft_deg"], lim["safe_deg"]
@@ -230,11 +239,11 @@ def s55_1_1_and_2() -> None:
     e.prepare_calib_m47("J1", True, j4_has_stop=True)
     sign_in(m, bus, "J1")
     eyeball(m, bus, "J1")
-    bus.q["J1"] = 150.0
+    put(bus, "J1", 150.0)
     m.measure_limit("plus")
-    bus.q["J1"] = -145.0
+    put(bus, "J1", -145.0)
     m.measure_limit("minus")
-    bus.q["J1"] = 0.0
+    put(bus, "J1", 0.0)
     bus.calib_noise = False
     lim = m.write_limits()["limits"]
     print(f"    [J1 不对称] q+ = 150 → 140（§7 封顶）；q− = −145 → 135 ｜ EEPROM {lim['eeprom_deg']} "
@@ -251,12 +260,12 @@ def s55_1_1_and_2() -> None:
     e.prepare_calib_m47("J6", True, j4_has_stop=True)
     sign_in(m, bus, "J6")
     eyeball(m, bus, "J6")
-    bus.q["J6"] = 150.0
+    put(bus, "J6", 150.0)
     m.measure_limit("plus")
-    bus.q["J6"] = -150.0
+    put(bus, "J6", -150.0)
     m.measure_limit("minus")
     before = (m.q_plus, m.q_minus)
-    bus.q["J6"] = 0.0
+    put(bus, "J6", 0.0)
     m.eyeball_zero()
     snap = m.snapshot()
     check("s55_1_2_rezero_clears 重新“目测设零” → 两头清空、复核要重做",
@@ -622,7 +631,7 @@ def s55_1_5() -> None:
     out = (r.stdout or r.stderr).strip().splitlines()
     for ln in out:
         print("    " + ln)
-    check("s55_1_5_space 空格在任何焦点下都是停；确认框开着按空格 = 停 + 取消（node 8 条）",
+    check("s55_1_5_space 空格在任何焦点下都是停；确认框开着按空格 = 停 + 取消（node，含 56.2 第 1 条）",
           r.returncode == 0, out[-1][:60] if out else "")
 
 

@@ -551,8 +551,9 @@ def s52_2() -> None:
         s = types.SimpleNamespace()
         import re as _re
         src = Path(ROOT / "arm" / "calib.py").read_text(encoding="utf-8")
-        i = src.index("pos = read_pos()\n        if pos is None:")
-        j = src.index("mode = m.mode()", i)
+        # 56.2 第 7 条把使能以后那一段整体包进 try（多缩进一层）：这里不按缩进找
+        i = _re.search(r"^\s*pos = read_pos\(\)\n\s*if pos is None:", src, _re.M).start()
+        j = _re.search(r"^\s*mode = m\.mode\(\)", src[i:], _re.M).start() + i
         body = src[i:j]
         check("52.2-9 prepare 读不到位置时不先清报警（源码里失败分支没有 clear_error）",
               "clear_error" not in body, "")

@@ -216,6 +216,82 @@ const D = await import(DIALOG);
     `调用=${calls.length} 旧写法=${oldReturn.length} import=${importsIt}`);
 }
 
+{
+  // ---- 56.2 第 1 条：只有“打字的输入框”里空格不算停 ----
+  const mk = (tag, attrs = {}) => { const x = doc.createElement(tag); Object.assign(x, attrs); doc.body.appendChild(x); return x; };
+  const stopCount = () => { let n = 0; return { run: () => { n += 1; }, get: () => n }; };
+  const press = (el) => { el.focus(); const sc = stopCount(); const ev = key('Space'); const handled = D.spaceMeansStop(ev, sc.run); return { handled, stops: sc.get(), prevented: ev.prevented }; };
+
+  // 勾选框：停，勾不变
+  {
+    const cb = mk('input', { type: 'checkbox' });
+    cb.checked = false;
+    const r = press(cb);
+    // 真浏览器里空格的默认动作是切换勾；preventDefault 了就不切（DOM 替身不会自己切，只核拦了）
+    check('s56_2_1_space_on_checkbox 焦点在勾选框上按空格 → 停 + preventDefault（勾不变）',
+      r.handled && r.stops === 1 && r.prevented && cb.checked === false,
+      `停=${r.stops} prevented=${r.prevented} 勾=${cb.checked}`);
+  }
+  // 下拉框：停，不展开
+  {
+    const se = mk('select');
+    se.appendChild(doc.createElement('option'));
+    const r = press(se);
+    check('s56_2_1_space_on_select 焦点在下拉框上按空格 → 停 + preventDefault（下拉框不展开）',
+      r.handled && r.stops === 1 && r.prevented, `停=${r.stops} prevented=${r.prevented}`);
+  }
+  // 单选、滑块、按钮：都是停
+  {
+    const rs = [press(mk('input', { type: 'radio' })), press(mk('input', { type: 'range' })), press(mk('button'))];
+    check('s56_2_1_space_on_radio_range_button 焦点在单选 / 滑块 / 按钮上按空格 → 都是停',
+      rs.every((r) => r.handled && r.stops === 1 && r.prevented), rs.map((r) => `${r.stops}/${r.prevented}`).join(' '));
+  }
+  // 数字、文字输入框：不停
+  {
+    const num = mk('input', { type: 'number' }); num.value = '12';
+    const txt = mk('input'); txt.value = 'ab';
+    const ta = mk('textarea');
+    const r1 = press(num), r2 = press(txt), r3 = press(ta);
+    check('s56_2_1_space_in_number_input 焦点在数字 / 文字输入框、文本域里按空格 → 不停、不拦（打字）',
+      !r1.handled && r1.stops === 0 && !r1.prevented && !r2.handled && !r3.handled,
+      `数字 停=${r1.stops} 文字 停=${r2.stops} 文本域 停=${r3.stops}`);
+  }
+  // 日期 / 取色这类不是打字的 INPUT：停
+  {
+    const d = press(mk('input', { type: 'date' }));
+    const c = press(mk('input', { type: 'color' }));
+    check('s56_2_1_space_on_date_color 日期 / 取色框上按空格 → 停（不是打字的地方）',
+      d.handled && d.stops === 1 && c.handled && c.stops === 1, `日期 停=${d.stops} 取色 停=${c.stops}`);
+  }
+  // contenteditable：打字的地方，不停
+  {
+    const ce = mk('div');
+    Object.defineProperty(ce, 'isContentEditable', { value: true });
+    const r = press(ce);
+    check('s56_2_1_space_in_contenteditable 焦点在 contenteditable 里按空格 → 不停（打字）',
+      !r.handled && r.stops === 0, `停=${r.stops}`);
+  }
+  // keyup 那一道和 keydown 用同一个判法
+  {
+    const src = fs.readFileSync(APP, 'utf8');
+    const up = src.slice(src.indexOf("window.addEventListener('keyup'"), src.indexOf("window.addEventListener('keyup'") + 420);
+    check('s56_2_1_keyup_same_rule app.js 的 keyup 那一道用 isTypingTarget()（和 keydown 同一个判法），不再放过 SELECT',
+      /isTypingTarget\(document\.activeElement\)/.test(up) && !/SELECT/.test(up), up.replace(/\s+/g, ' ').slice(0, 90));
+  }
+  // 确认框开着、焦点在勾选框上：停 + 取消
+  {
+    let after = 'not-run';
+    (async () => { if (!await D.nonBlockingConfirm('确认？')) return; after = 'ran'; })();
+    await tick();
+    const cb = doc.createElement('input'); cb.type = 'checkbox'; doc.body.appendChild(cb);
+    const r = press(cb);
+    await tick(30);
+    check('s56_2_1_space_checkbox_with_dialog 确认框开着、焦点在勾选框上按空格 → 停 + 框按取消',
+      r.handled && r.stops === 1 && after === 'not-run' && !doc.getElementById('nb-confirm'), `停=${r.stops} 后续=${after}`);
+  }
+}
+
+
 console.log(`\n结果：${fails.length === 0 ? '过（0 条没过）' : `不过（${fails.length} 条没过）`}`);
 fails.forEach((f) => console.log('  没过： ' + f));
 process.exit(fails.length === 0 ? 0 : 1);
