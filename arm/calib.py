@@ -223,9 +223,25 @@ class CalibSession:
         if not m.enable():
             t.close()
             raise RuntimeError(f"{joint} 使能无应答")
-        time.sleep(0.3)                 # 使能后给驱动一点时间再读
+        # 54.1 第 7 条（27.2 第 6 条）：使能以后**马上**给电流模式 0 A，0.1 s 内回读模式，
+        # 不是电流模式就失能。原来是 使能 → 等 0.3 s → 再切一次 → 等 0.2 s → 才读。
         m.set_mode(MODE_CURRENT)
         m.set_current_a(0.0)
+        time.sleep(0.1)
+        mode_en = m.mode()
+        if mode_en is not None and mode_en != MODE_CURRENT:
+            m.set_mode(MODE_CURRENT)
+            m.set_current_a(0.0)
+            time.sleep(0.1)
+            mode_en = m.mode()
+        if mode_en is not None and mode_en != MODE_CURRENT:
+            m.disable()
+            t.close()
+            raise RuntimeError(f"{joint} 使能后不在电流模式（回读 {mode_en}）："
+                               "不能保证零扭矩，已失能")
+        # 54.1 第 7 条（47.3 第 1 条最后一句）：使能以后读一次报警码，不是 0 就记原文、
+        # 失能、停下，**不清报警**。
+        err_en = m.error()
         time.sleep(0.2)
 
         def read_pos(tries: int = 10):
@@ -285,6 +301,19 @@ class CalibSession:
             m.disable()
             t.close()
             raise RuntimeError(f"{joint} 零扭矩时电流 {cur:.2f} A > 0.3 A，拒绝继续")
+        # 54.1 第 7 条：使能后的报警码不是 0 → 记原文、失能、停下，不清报警
+        if err_en is not None and int(err_en) != 0:
+            info = diag_text()
+            m.disable()
+            t.close()
+            self.ex._calib_active = False
+            self._set(stage="error",
+                      msg=(f"{joint} 零扭矩使能后报警 0x{int(err_en):04X} "
+                           f"{describe_error(int(err_en))}；{info}；没有清报警，已失能"))
+            raise RuntimeError(
+                f"{joint} 零扭矩使能后报警 0x{int(err_en):04X} "
+                f"{describe_error(int(err_en))}（{info}）。按 47.3 第 1 条记下原文、停下，"
+                "不要清报警")
         time.sleep(0.1)
         pos2 = read_pos(6)
         if pos2 is not None:
@@ -529,17 +558,40 @@ class CalibSession:
         return self.snapshot()
 
     def abort(self, quiet: bool = False, reason: str = "用户中止校准") -> dict:
+        """中止这一颗的零扭矩会话：失能、关连接。
+
+        54.1 第 8 条：`disable()` 的返回值要看、失能以后要回读；没失能就再试一次，
+        还不行就在屏幕上写“__ 没失能，请拉空开”（原来不看返回值，用户以为扶着的
+        这颗已经松了）。
+        """
         self._stop.set()
         m = self.motor
+        not_off = ""
         if m is not None:
+            for _ in range(2):
+                try:
+                    if m.disable():
+                        break
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.1)
             try:
-                m.disable()
+                pw = m.power(timeout=0.1, retries=1)
             except Exception:  # noqa: BLE001
-                pass
+                pw = None
+            if pw != 0:
+                not_off = (f"{self.joint or '这个关节'} 没失能（电源状态 "
+                           f"{'读不到' if pw is None else pw}）：请拉空开断电，别用手掰")
+                try:
+                    self.ex.msg = not_off
+                except Exception:  # noqa: BLE001
+                    pass
         self._close_transport()
         self.ex._calib_active = False
         if not quiet:
-            self._set(stage="idle", msg=reason)
+            self._set(stage="idle", msg=(not_off or reason))
+        elif not_off:
+            self._set(stage="idle", msg=not_off)
         return self.snapshot()
 
     def _close_transport(self):
@@ -622,6 +674,22 @@ REPEAT_TOL_DEG = 0.3     # 47.3 第 3 条 d：两次行程差 ≤ 0.3°
 ZERO_REQ_DEG = 0.05      # 16.3 第 5 条：设零回读 |q| < 0.05°
 
 
+# 54.1 第 6 条：设零这一步要往电机里写一份“测量用的宽限位”，比机械限位再外 10°。
+# 复测两头（J2 ±100、J3 ±137、J4 ±146、J5 ±145）和 J1/J6 转到 ±150°/±175° 都在它里面；
+# 第 4 条再写最终的 §7/实测限位。这一组**不记进配置**，门槛也不认它。
+MEASURE_WIDE_DEG = {"J1": 160.0, "J2": 110.0, "J3": 147.0,
+                    "J4": 156.0, "J5": 155.0, "J6": 185.0}
+
+
+def _measure_limits(name: str, j4_has_stop: bool = True) -> tuple[float, float]:
+    """设零时写进电机的宽限位（关节角，对称）。J4 没挡块那一支按 ±146 算同一组。"""
+    name = str(name).upper()
+    mech = joint_mech(name, j4_has_stop)
+    base = float(mech.get("design_deg") or 0.0)
+    wide = max(float(MEASURE_WIDE_DEG.get(name, 0.0)), base + 10.0)
+    return (-wide, wide)
+
+
 def limits_turns(name: str, joint_lo: float, joint_hi: float,
                  sign: int | None = None, offset: float = 0.0) -> tuple[float, float]:
     """52.2 第 6 条：关节坐标的限位 → 电机坐标的限位（电机圈数，按小、大排好）。
@@ -693,7 +761,9 @@ def joint_mech(name: str, j4_has_stop: bool = True) -> dict:
 
 
 def limits_from_measure(name: str, travel: float, wire_stop: float | None = None,
-                        j4_has_stop: bool = True) -> dict:
+                        j4_has_stop: bool = True,
+                        wire_plus: float | None = None,
+                        wire_minus: float | None = None) -> dict:
     """47.3 第 4 条：按实测算三层限位（两边可以不一样，和 §7 比取较窄的）。
 
     - 有机械限位的 J2–J5：EEPROM = ±(行程/2 − 5°)；
@@ -710,14 +780,33 @@ def limits_from_measure(name: str, travel: float, wire_stop: float | None = None
         notes.append(f"行程 {float(travel):.2f}°/2 − 5° = {half - SOFT_INSET_DEG:.2f}°，"
                      f"§7 {cap}°，取 {eeprom_abs:.2f}°")
     else:
-        if wire_stop is not None:
-            eeprom_abs = min(float(wire_stop) - WIRE_MARGIN_DEG, cap)
-            notes.append(f"线绷紧 {float(wire_stop):.2f}° − 10° = "
-                         f"{float(wire_stop) - WIRE_MARGIN_DEG:.2f}°，§7 {cap}°，"
-                         f"取 {eeprom_abs:.2f}°")
+        # 54.1 第 3 条：J1、J6 两边**各自**算（线开始绷紧的角度不一样）：
+        # 那一边 = min(绷紧角 − 10°, §7)；转到 ±150°/±175° 还没绷紧，就用 §7 的那一边。
+        plus = wire_plus if wire_plus is not None else wire_stop
+        minus = wire_minus if wire_minus is not None else wire_stop
+        hi_abs = cap if plus is None else min(float(plus) - WIRE_MARGIN_DEG, cap)
+        lo_abs = cap if minus is None else min(float(minus) - WIRE_MARGIN_DEG, cap)
+        if plus is None:
+            notes.append(f"正方向线没到 {cap + WIRE_MARGIN_DEG}°，用 §7 {cap}°")
         else:
-            eeprom_abs = cap
-            notes.append(f"线没到 {cap + WIRE_MARGIN_DEG}°，用 §7 {cap}°")
+            notes.append(f"正方向线绷紧 {float(plus):.2f}° − 10° = {hi_abs:.2f}°，"
+                         f"§7 {cap}°，取 {hi_abs:.2f}°")
+        if minus is None:
+            notes.append(f"负方向线没到 {cap + WIRE_MARGIN_DEG}°，用 §7 {cap}°")
+        else:
+            notes.append(f"负方向线绷紧 {float(minus):.2f}° − 10° = {lo_abs:.2f}°，"
+                         f"§7 {cap}°，取 {lo_abs:.2f}°")
+        soft_hi, soft_lo = hi_abs - SOFT_INSET_DEG, lo_abs - SOFT_INSET_DEG
+        safe_hi, safe_lo = soft_hi - SAFE_INSET_DEG, soft_lo - SAFE_INSET_DEG
+        return {
+            "eeprom_deg": [-lo_abs, hi_abs],
+            "soft_deg": [-soft_lo, soft_hi],
+            "safe_deg": [-safe_lo, safe_hi],
+            "wire_stop_deg": None if wire_stop is None else float(wire_stop),
+            "wire_plus_deg": None if plus is None else float(plus),
+            "wire_minus_deg": None if minus is None else float(minus),
+            "notes": notes,
+        }
     soft_abs = eeprom_abs - SOFT_INSET_DEG
     safe_abs = soft_abs - SAFE_INSET_DEG
     return {
@@ -1095,13 +1184,14 @@ class Calib473:
             out = p * DEG_PER_MOTOR_TURN
             if abs(out) >= ZERO_REQ_DEG:
                 raise CalibError(f"设零后回读 {out:.3f}°，未到 0（要求 |q|<{ZERO_REQ_DEG}°）")
-            # 存 EEPROM：Homing + 设计限位（电机坐标）+ 限流 + 限速
-            cur_target = cfg.required_current_limit_a
-            lo_t, hi_t = limits_turns(j, design[0], design[1], sign=sign,
+            # 54.1 第 6 条：设零这一步只存 Homing + **测量用的宽限位**（机械限位外 10°），
+            # §7 的最终限位要等第 4 条（那时有 offset）再写；这里也**不写限流**
+            # （54.1 第 4 条：J2 的 6 A 必须等用户说“换”）。
+            wide = _measure_limits(j, self.j4_has_stop)
+            cur_target = None
+            lo_t, hi_t = limits_turns(j, wide[0], wide[1], sign=sign,
                                       offset=offset_now)
             mtr.set_pos_limits_turns(lo_t, hi_t)
-            if cur_target is not None:
-                mtr.set_current_limit_a(float(cur_target))
             mtr.set_speed_limit_out_deg_s(cfg.eeprom_speed_limit_out_deg_s)
             mtr.save()
             time.sleep(0.4)
@@ -1117,9 +1207,13 @@ class Calib473:
                 probs.append(f"限流回读 {cur2}")
             if probs:
                 raise CalibError("存 EEPROM 后回读不符：" + "；".join(probs))
-            # 最后切回电流模式 0 A（零扭矩，让手继续转）
+            # 最后切回电流模式 0 A（零扭矩，让手继续转）；54.1 第 7 条：切完回读一次
             mtr.set_mode(MODE_CURRENT)
             mtr.set_current_a(0.0)
+            time.sleep(0.1)
+            mode_now = mtr.mode()
+            if mode_now != MODE_CURRENT:
+                raise CalibError(f"设零后切回电流模式没成功（回读模式 {mode_now}）")
         except Exception as exc:  # noqa: BLE001
             # 52.2 第 4 条：失败 → 这一颗失能、配置不写、停下
             try:
@@ -1223,36 +1317,59 @@ class Calib473:
             return self.snapshot()
 
     def _plan_limits(self, travel: float, qpn: float, qmn: float, off: float) -> dict:
+        """按实测两头算三层限位（47.3 第 4 条）。
+
+        54.1 第 3 条：J1、J6（以及没装挡块的 J4）不按“两次复测里较小的那个”做成对称，
+        而是**两边各自**用“线开始绷紧的角度 − 10°”和 §7 比取较窄（两边可以不一样）。
+        """
         j = self.s.joint
-        wire = None
         if j in ("J1", "J6") or (j == "J4" and not self.j4_has_stop):
-            # 线绷紧的角度：复测两头里绝对值小的那边（已经减过 offset 的读数）
-            wire = min(abs(qpn), abs(qmn))
-        return limits_from_measure(j, travel, wire_stop=wire,
-                                   j4_has_stop=self.j4_has_stop)
+            plus, minus = None, None
+            if abs(qpn) > 0:
+                plus = abs(qpn)
+            if abs(qmn) > 0:
+                minus = abs(qmn)
+            return limits_from_measure(j, travel, wire_plus=plus, wire_minus=minus,
+                                       j4_has_stop=self.j4_has_stop)
+        return limits_from_measure(j, travel, j4_has_stop=self.j4_has_stop)
 
     # ---------- 47.3 第 4 条：写三层限位 ----------
     def write_limits(self) -> dict:
         """52.2 第 6 条：按“减过 offset 的关节角”写 EEPROM 限位，换到电机坐标再写。
 
         - 有机械限位：±(行程/2 − 5°)，和 §7 取较窄；J3 的 §7 上限是 ±132；
-        - J1、J6（以及没挡块的 J4）：线绷紧角往里收 10°，和 §7 取较窄，两边可以不一样；
+        - J1、J6（以及没挡块的 J4）：54.1 第 3 条——**不复测、不算 offset**（offset = 0），
+          两头各用“线开始绷紧的角度 − 10°”和 §7 比取较窄，两边可以不一样；
         - 写之前、写之后各读一次位置，差 ≤0.05° 才算写的时候零点没动；
         - 失败：这一颗失能、配置不写、停下（**不**把旧限位写回电机、不存储）；
         - J2 的运动中限位 < 88°：照写，但标“下限要重算”，停机一直拒绝、告诉 PC。
         """
         _assert_metal_config()
         with self.lock:
-            if self.re is None or not self.re.get("ok"):
-                raise CalibError("还没完成复测（47.3 第 3 条 d）")
             if self.sign_chosen is None:
                 raise CalibError("还没核方向")
             j = self.s.joint
             cfg = load_joint_configs()[j]
             off = float(cfg.offset_deg or 0.0)
-            lim = self.limits or self._plan_limits(
-                self.re["travel_new_deg"], self.re["q_plus_new"],
-                self.re["q_minus_new"], off)
+            if j in ("J1", "J6") or (j == "J4" and not self.j4_has_stop):
+                # 54.1 第 3 条：J1、J6 照 47.3 第 3 条“没有机械限位的”那段做，
+                # **不复测、不算 offset**：用第一次记下的两头（线绷紧角）。
+                if self.q_plus is None or self.q_minus is None:
+                    raise CalibError("还没记两头的绷紧角度（47.3 第 3 条 d）")
+                if self.zero_ok is False:
+                    raise CalibError("还没目测设零（47.3 第 3 条 b）")
+                if not self.eyeball_checks or not self.eyeball_checks[-1].get("ok"):
+                    raise CalibError("还没做“往正方向约 10°”的复核（47.3 第 3 条 c）")
+                qpn, qmn = abs(self.q_plus), -abs(self.q_minus)
+                travel_new = qpn - qmn
+                lim = self._plan_limits(travel_new, qpn, qmn, 0.0)
+            else:
+                if self.re is None or not self.re.get("ok"):
+                    raise CalibError("还没完成复测（47.3 第 3 条 d）")
+                travel_new = self.re["travel_new_deg"]
+                lim = self.limits or self._plan_limits(
+                    self.re["travel_new_deg"], self.re["q_plus_new"],
+                    self.re["q_minus_new"], off)
             self.limits = lim
             lo, hi = lim["eeprom_deg"]
             mtr = self._motor()
@@ -1320,7 +1437,7 @@ class Calib473:
                 eeprom_current_limit_a=cur2,
                 soft_limits_deg=[_r2(lim["soft_deg"][0]), _r2(lim["soft_deg"][1])],
                 safe_limits_deg=[_r2(lim["safe_deg"][0]), _r2(lim["safe_deg"][1])],
-                travel_deg=_r2(self.re["travel_new_deg"]),
+                travel_deg=_r2(travel_new),
                 wire_stop_deg=(None if lim.get("wire_stop_deg") is None
                                else _r2(lim["wire_stop_deg"])),
                 j2_descent_limit_blocked=bool(j2_low_note),
@@ -1328,7 +1445,7 @@ class Calib473:
             patch_joint(j, eeprom_limits_deg=[_r2(lo), _r2(hi)],
                         soft_limits_deg=[_r2(lim["soft_deg"][0]), _r2(lim["soft_deg"][1])],
                         safe_limits_deg=[_r2(lim["safe_deg"][0]), _r2(lim["safe_deg"][1])],
-                        eeprom_source=f"47.3 实测（行程 {self.re['travel_new_deg']:.2f}°）")
+                        eeprom_source=f"47.3 实测（行程 {travel_new:.2f}°）")
             if j2_low_note:
                 try:
                     _patch_calibration(j2_descent_limit_blocked=True,

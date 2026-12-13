@@ -2495,7 +2495,8 @@ function render473(c) {
     </div>`);
     L.push(`<div class="calib-note">
       <b>d. 记两头的线</b>：扶着臂慢慢转到两头（${c.joint === 'J6' ? 'J6 到 ±175°' : 'J1 到 ±150°'}），
-      线开始绷紧就停，点“记 q+ / q−”。之后“以中点设零”把零点收到两头的中间（offset 记进配置）。
+      线开始绷紧就停，点“记 q+ / q−”。<b>J1、J6 不复测、不算 offset</b>（offset = 0）；
+      两头各用“绷紧角 − 10°”和 §7 比取较窄，两边可以不一样（54.1 第 3 条）。
       <div>q+ = ${m.q_plus ?? '—'}°　q− = ${m.q_minus ?? '—'}°${both ? `　中点 m = ${mid.toFixed(2)}°　两头之和 ${travel.toFixed(2)}°` : ''}</div>
       <div class="calib-actions" style="margin-top:6px">
         <button class="btn primary m473-act" data-act="m473_plus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q+（正方向那头，线绷紧就停）</button>
@@ -2515,8 +2516,9 @@ function render473(c) {
     </div>`);
   }
 
-  // c. 以中点设零（有机械限位的；J1、J6 的线两头也要再收一次零点）
-  if (both) {
+  // c. 以中点设零（只有有机械限位的那几颗；54.1 第 3 条：J1、J6 不给这个按钮——
+  // 点了会把目测零点挪走十几度，还存进 EEPROM）
+  if (both && !isEyeball) {
     L.push(`<div class="calib-note">
       <b>c. 以中点设零</b>（47.3 第 3 条 c）：把关节转到“读数 − m”在 ±0.5° 以内，扶住不动，再点。
       会清 Homing → 设零 → 回读 |q| &lt; 0.05° → **存 EEPROM → 回读比对**；全部成功才写配置；

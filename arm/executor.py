@@ -607,7 +607,11 @@ class Executor:
                 busy = bool(self.motion and self.motion.status.get("busy"))
             except Exception:  # noqa: BLE001
                 busy = False
-            if self.bus is not None and not busy:
+            # 54.1 第 8 条：`startup_done` 不是真的（比如 47.3 的单颗零扭矩会话）时
+            # **不调 hold_all**——它会给每颗写目标、切位置模式；失能没成功的话，
+            # 用户按一下空格，正扶着的那颗就进位置保持了。
+            startup_ok = bool(getattr(self.bus, "startup_done", False)) if self.bus else False
+            if self.bus is not None and not busy and startup_ok:
                 try:
                     res = self.bus.hold_all()
                     kept = dict((res or {}).get("kept") or {})

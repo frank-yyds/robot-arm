@@ -913,6 +913,12 @@ class MockMotor:
         self.bus._emit_write(self.name, 0x07, int(mode))
         self.bus.mode_writes += 1
         self.bus.mode_set_log.append((self.name, int(mode)))
+        # 真机写 0x07 以后回读会跟着变成新模式（54.1 第 7 条要回读模式）；mock 以前
+        # 这份“回读值”一直是 6，切回电流模式后回读还是 6，被当成没切成功。
+        try:
+            self.bus.force_mode[self.name] = int(mode)
+        except Exception:  # noqa: BLE001
+            pass
         return True
 
     def set_current_a(self, amp):
@@ -990,7 +996,9 @@ class MockMotor:
         # sign 还没定的时候读原始读数，所以这里退回“按电机正方向”（= 乘 +1），
         # 并且**只给 47.3 的读数路径用**：别的地方（执行器/门槛）先被拦住，走不到这里。
         if getattr(cfg, "sign", None) is None:
-            raw = (q - 0.0) / 10.0        # 电机圈数，按 +1 报
+            if getattr(self.bus, "_homing_just_set", set()) & {self.name}:
+                return 0.0                # 刚设过零：驱动自己报 0
+            raw = q / 10.0                # 电机圈数，按 +1 报
             if getattr(self.bus, "calib_noise", False):
                 raw += self.bus._noise_rng.uniform(-0.01, 0.01)
             return raw

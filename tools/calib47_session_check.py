@@ -50,6 +50,19 @@ class FakeMotor:
 
     def set_mode(self, mode):
         self.writes.append(("mode", mode))
+        self._mode = int(mode)
+        return True
+
+    # 54.1 第 7、8 条：设零以后要回读模式、中止要回读电源状态
+    def mode(self, timeout=None, retries=None):
+        return getattr(self, "_mode", C.MODE_PROFILE_POSITION)
+
+    def power(self, timeout=None, retries=None):
+        return 0 if getattr(self, "off", False) else 1
+
+    def disable(self):
+        self.off = True
+        self.writes.append(("disable",))
         return True
 
     def set_current_a(self, amp):
@@ -159,11 +172,16 @@ def _run() -> int:
 
     # a. 手拨两次：电机读数 —（sign 待定）；用输出端“真实”读数模拟
     #    真实正方向 = 读数变大；sign 真值 = +1（读数为正 = 输出端正）
+    # 54.1 第 5 条：起点 + 拨两次，两次方向一样才算 sign（这里共记三次读数）
     m.raw = 1.2
     m47.measure_sign()                       # 起点
+    m.raw = 8.0
+    r1 = m47.measure_sign()                  # 第 1 次：+6.8
+    check("S2a 只拨一次：sign 还不算数（sign_chosen 还是空）",
+          r1["sign_chosen"] is None, f"sign_chosen={r1['sign_chosen']}")
     m.raw = 15.0
-    r = m47.measure_sign()                   # +13.8 → sign +1
-    check("S2 手拨 13.8° → sign = +1",
+    r = m47.measure_sign()                   # 第 2 次：+7.0 → 两次一致 → sign +1
+    check("S2 两次手拨方向一致 → sign = +1（起点 + 两次）",
           r["sign_chosen"] == 1, str(r["sign_votes"]))
     # 方向冲突一份：故意反向再拨一次
     try:
@@ -172,14 +190,42 @@ def _run() -> int:
         check("S3 两次方向相反 → 拒绝记 sign（16.7 停下）", False, "没有报错")
     except C.CalibError as exc:
         check("S3 两次方向相反 → 拒绝记 sign（16.7 停下）", "方向不一致" in str(exc), str(exc))
-    # 重新核一遍方向：起点 + 正向
+    # 重新核一遍方向：起点 + 两次正向（54.1 第 5 条：两次一致才置 sign_chosen）
     m47.sign_votes = []
+    m47.sign_steps = []
     m47.sign_chosen = None
+    m47.sign_pending = None
     m.raw = 1.2
+    m47.measure_sign()
+    m.raw = 8.0
     m47.measure_sign()
     m.raw = 16.0
     m47.measure_sign()
     check("S4 重拨两次又回到 sign = +1", m47.sign_chosen == 1)
+    # 54.1 第 5 条：只拨一次时，记 q± 和设零都要被拒
+    m47.sign_votes = [1.2]
+    m47.sign_steps = [1]
+    m47.sign_chosen = None
+    m47.sign_pending = 1
+    blocked = []
+    for name, fn in (("记 q+", lambda: m47.measure_limit("plus")),
+                     ("设零", lambda: m47.set_zero_midpoint()),
+                     ("目测设零", lambda: m47.eyeball_zero())):
+        try:
+            fn()
+            blocked.append(f"{name}=没拦")
+        except C.CalibError:
+            blocked.append(name)
+    check("S4b 只拨一次：记 q± / 设零 / 目测设零都被拒",
+          all("没拦" not in b for b in blocked), "；".join(blocked))
+    m47.sign_votes, m47.sign_steps = [], []
+    m47.sign_chosen = None
+    m.raw = 1.2
+    m47.measure_sign()
+    m.raw = 8.0
+    m47.measure_sign()
+    m.raw = 16.0
+    m47.measure_sign()
 
     # b. 量两头：真零点 +1.2，±146
     m.raw = 1.2 + 146.0
