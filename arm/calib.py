@@ -205,7 +205,9 @@ class CalibSession:
         """取 m47 的快照。wait=None 一直等；给了 wait 就只等这么多秒，
         等不到（慢操作还拿着 m47 的锁）就先用上一次的，标 m47_pending（57.3 第 1 条）。"""
         if wait is None:
-            return self.m47.snapshot()
+            snap = self.m47.snapshot()
+            self._m47_last = snap
+            return snap
         got = self.m47.lock.acquire(timeout=wait)
         if got:
             try:
@@ -1423,7 +1425,14 @@ class Calib473:
         + 限流 + 限速。限位等第 4 条按实测再写一次（那时有 offset）。
         """
         j = self.s.joint
-        mtr = self._motor()
+        try:
+            mtr = self._motor()
+        except CalibError:
+            # 57.3 第 2 条：按停（abort）已经把连接关了、这一颗失能了，_motor() 会在 try 之前抛
+            # “没有零扭矩使能的关节”——这时要报“已按停”，不是这条
+            if self.s._stop.is_set():
+                raise CalibStopped(j, "设零", saved=False) from None
+            raise
         cfg = load_joint_configs()[j]
         design = _design_limits(j)
         saved = False           # EEPROM 存过了没有（按停时的提示要看这个）
@@ -1652,7 +1661,12 @@ class Calib473:
                     self.re["q_minus_new"], off)
             self.limits = lim
             lo, hi = lim["eeprom_deg"]
-            mtr = self._motor()
+            try:
+                mtr = self._motor()
+            except CalibError:
+                if self.s._stop.is_set():       # 57.3 第 2 条，同 _do_set_zero
+                    raise CalibStopped(j, "写限位", saved=False) from None
+                raise
             lo_t, hi_t = limits_turns(j, lo, hi, sign=cfg.sign, offset=off)
             cur_target = cfg.required_current_limit_a
             # 52.1 第 2 条 / 47.3 第 4 条：J2 限流要换，要用户先说“换”（网页上勾了才算）

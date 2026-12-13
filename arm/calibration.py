@@ -153,7 +153,7 @@ def record_missing(raw: dict | None = None) -> dict[str, list[str]]:
                                   ("运动中限位", "safe_limits_deg", "safe_limits_deg")):
                 cv, rv = cur.get(ck), rec.get(rk)
                 if not (isinstance(cv, (list, tuple)) and len(cv) == 2):
-                    miss.append(f"配置里没有{label}（{ck}）")
+                    miss.append(f"配置里没有 {label}（{ck}）")
                 elif isinstance(rv, (list, tuple)) and len(rv) == 2:
                     if (abs(float(cv[0]) - float(rv[0])) > 0.01
                             or abs(float(cv[1]) - float(rv[1])) > 0.01):
