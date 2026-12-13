@@ -842,10 +842,13 @@ class Motion:
         原来的写法把 rotate_deg 当转角，rotate_deg = 0 时 x 比 half_along、y 比 half_side，
         金属臂搁架（横 90 在 x、沿管 40 在 y）就横竖反了：判定区成了 x ±30、y ±55。
         """
-        th = math.radians(-(float(fp.get("midline_deg", 90.0 + fp["rotate_deg"])) - 90.0))
+        # 54.2 第 9 条：中线方向 = midline_deg（0° = +x，90° = +y）。
+        # u 是沿中线的分量、v 是横向分量；原来那套代数上等价于旧写法，rotate = 0 时
+        # 还是 x ±30、y ±55（PC 逐点比过），等于没改。
+        th = math.radians(float(fp.get("midline_deg", 90.0)))
         dx, dy = p[0] - fp["cx"], p[1] - fp["cy"]
-        u = dx * math.cos(th) - dy * math.sin(th)      # 沿中线
-        v = dx * math.sin(th) + dy * math.cos(th)      # 横向
+        u = dx * math.cos(th) + dy * math.sin(th)      # 沿中线
+        v = -dx * math.sin(th) + dy * math.cos(th)     # 横向
         return abs(u) <= fp["half_along"] and abs(v) <= fp["half_side"]
 
     def shelf_overhead(self, q_deg, park: dict | None = None) -> dict:

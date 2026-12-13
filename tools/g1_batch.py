@@ -64,6 +64,8 @@ TEMP_LIMIT_C = 60.0         # 38.2 温度：任何一颗电机到 60 ℃ 停这�
 # 52.5 第 7 条：真机上也读逆变器温度（0x60，PC 规定 50 ℃ 停）。mock 没有这个寄存器，
 # 读不到时只按电机 60 ℃ 判，报告里写“mock 读不到”。
 TEMP_INV_LIMIT_C = 50.0
+# 54.2 第 11 条：连续这么久读不到逆变器温度就停（执行器 1 Hz、只在空闲/保持里读）
+TEMP_INV_LOST_S = 10.0
 SETTLE_S = 0.5              # 到位后再读一次位置再发下一段（每段之间至少隔 1 s，见下）
 SEG_GAP_S = 1.0             # 38.1 第 3 条：每段之间至少隔 1 s
 # 52.4 第 5 条：每批开头打印这一批要做什么，等用户输入“开始”
@@ -919,6 +921,13 @@ class G1Runner:
         hot = {n: v for n, v in t["motor"].items()
                if v is not None and float(v) >= TEMP_LIMIT_C}
         inv = t.get("inverter") or {}
+        # 54.2 第 11 条：执行器改成 1 Hz、只在空闲/保持里读逆变器温度；G1 用最近一次
+        # 读到的值，"连续 10 s 读不到"才停（原来 None 直接放过）。
+        age = s.get("inverter_temp_age_s")
+        if (all(v is None for v in inv.values())
+                and (age is None or float(age) > TEMP_INV_LOST_S)):
+            raise StopByRule(f"逆变器温度连续 {TEMP_INV_LOST_S:.0f} s 读不到", where,
+                             f"inverter_temp={inv} age={age}")
         hot_inv = {n: v for n, v in inv.items()
                    if v is not None and float(v) >= TEMP_INV_LIMIT_C}
         if hot or hot_inv:

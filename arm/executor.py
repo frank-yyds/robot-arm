@@ -55,6 +55,9 @@ from . import config as cfgmod
 from . import gravity
 from . import programs as progmod
 from . import sweep as sweepmod
+# 54.2 第 11 条：逆变器温度最多 1 Hz 读一次（和运动循环抢总线会引出读丢中止）
+INV_TEMP_EVERY_S = 1.0
+
 from .calib import (CalibError, CalibSession, check_zero_after_power as check_zero_47_3,
                     limits_turns, reset_all as reset_47_3_all)
 from .collision import CollisionMonitor
@@ -1156,9 +1159,20 @@ class Executor:
             self.motion_metrics = track
         except Exception:  # noqa: BLE001
             pass
+        # 54.2 第 11 条：逆变器温度**不要每拍读**（20 Hz × 六颗会和运动循环抢总线，
+        # 引出新的 0.5 s 读丢中止）。改成 1 Hz，只在空闲/保持里读（运动中不读），
+        # 读不到不算错；G1 用最近一次读到的值，脚本自己判"连续 10 s 读不到就停"。
         try:
-            if isinstance(self.bus, JointBus):
-                self.inv_temps = self.bus.read_inverter_temps()
+            now_t = time.monotonic()
+            last_t = getattr(self, "_inv_temp_at", 0.0)
+            moving = bool((self.motion.status or {}).get("busy")) if self.motion else False
+            if (isinstance(self.bus, JointBus) and not moving
+                    and now_t - last_t >= INV_TEMP_EVERY_S):
+                self._inv_temp_at = now_t
+                got = self.bus.read_inverter_temps()
+                if got:
+                    self.inv_temps = got
+                    self._inv_temp_ok_at = now_t
         except Exception:  # noqa: BLE001
             pass
 
@@ -2055,6 +2069,9 @@ class Executor:
             },
             "track": dict(self.motion_metrics or {}),
             "inverter_temp": dict(getattr(self, "inv_temps", {}) or {}),
+            # 54.2 第 11 条：G1 用最近一次读到的值；"连续 10 s 读不到"才停（脚本判）
+            "inverter_temp_age_s": (None if not getattr(self, "_inv_temp_ok_at", None)
+                                    else round(time.monotonic() - self._inv_temp_ok_at, 2)),
             "stop_backlash": self._backlash_last,
             "scripted_stop_log": list(self.scripted_stop_log),
             "last_stop": dict(getattr(self, "_stop_ctx", {}) or {}),

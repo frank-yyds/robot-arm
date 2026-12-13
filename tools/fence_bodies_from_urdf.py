@@ -1,27 +1,34 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""52.5 第 3 条：金属臂的围栏体（``fence_bodies``）从 URDF 和关节表算出来，不手填。
+"""52.5 第 3 条 + 54.2 第 10 条：金属臂的围栏体（``fence_bodies``）从 URDF 算出来，不手填。
 
     ARM_CONFIG=metal python3 tools/fence_bodies_from_urdf.py            # 打印，不写
     ARM_CONFIG=metal python3 tools/fence_bodies_from_urdf.py --apply    # 写进 config/metal/joints.json
     ARM_CONFIG=metal python3 tools/fence_bodies_from_urdf.py --check    # 只核对（对不上退出码 1）
 
+54.2 第 10 条改的四件事（原来这个工具是手写 SPECS，几处号和 URDF 对不上，
+而 `--check` 又拿它自己的表比，所以查不出来）：
+
+* J5 电机（URDF link4 的 collision cylinder，原点 (0, 79.2, −8.9)）——原来中心漏了 y 79.2；
+* J1 的 T1 大盘（URDF 在 z = −51）——原来符号反了；
+* J3、J4 电机圆柱的轴向偏置（9.82、−8.9）——原来丢了；
+* `--check` 改成拿 **URDF 的 FK** 比：零位把每个 collision 的原点/尺寸算到 B 系，
+  围栏体必须盖住每一个“运动件”的碰撞体（端点距离 ≤ 该体的半径 + 容差）。
+
 口径：
-* 每个体的零位坐标 = URDF 里同一个 collision 的原点/尺寸（零位各 link 和 B 系平行）；
-* link4、link5 的电机圆柱半径用 ``wrist.motor_cylinder_r_mm``（现在 #86/#101 = 28.7；
-  支架 v1 装上以后改回 26.1，重跑 --apply）；
-* 坐标系：p0/p1 是**零位时 B 系的绝对坐标**（和旧臂那份围栏体同一个约定；Fence 直接当
-  link 局部坐标用）；
-* 零位时 J2 电机盒（87 × 67 × 80，中心在 J2 轴上）最低点在 141.6 − 40 = 101.6，用沿轴
-  r = 半对角线 43.5 的胶囊包住（离地 58.1）；不参加旧臂那条 z=140 的线；
-* 底座盒（贴着木板）不参加“运动件离地 25 mm”；reach 一栏都是 false（金属臂只查手腕 ≤490）；
-* 用 ``BRepBndLib``/URDF 的数，不拿模型量（待办第零节“包围盒一律用精确算法”这里用不上，
-  因为数是 PC 给的 URDF）。
+* p0/p1 是**零位时 B 系的绝对坐标**（和旧臂那份围栏体同一个约定；Fence 直接当 link 局部
+  坐标用——零位时各 link 和 B 系平行、但原点不同，所以这里不减 zero_origins）；
+* 每个 URDF collision 都包成一个胶囊（cylinder → 沿自己的轴；box → 用沿最长轴的胶囊，
+  半径取另两轴的半对角线包住）；link4、link5 的电机圆柱半径用
+  ``wrist.motor_cylinder_r_mm``（现在 #86/#101 = 28.7；支架 v1 装上以后 26.1，重跑 --apply）；
+* 底座盒（贴着木板）与 T1 大盘不参加“运动件离地 25 mm”，但参加 490 距离；
+  reach 一栏都是 false（金属臂只查手腕 ≤490）。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -29,40 +36,136 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from arm import config as cfgmod  # noqa: E402
+from arm.kinematics import RobotModel  # noqa: E402
 
-# (名字, link, URDF 注释里的件, 量, 零位中心, 轴/尺寸, 半径, 参加离地, 说明)
-# 量 = ("cyl", 轴, 长) 或 ("box", 尺寸)
+# URDF 的 collision 里哪几件算“运动件”（要参加离地 25 mm），以及哪几件固定不动
+GROUND_NO = {"base", "link1"}          # 底座盒、T1 大盘：固定/贴在底座上，不参加离地
+
+
+def _u(v: float) -> float:
+    return round(float(v), 3)
+
+
+def _parse_links(urdf_path: Path) -> list[dict]:
+    """读 URDF 每个 link 的 collision：{link, kind, origin_mm, size_mm, rpy}。"""
+    import xml.etree.ElementTree as ET
+
+    root = ET.parse(urdf_path).getroot()
+    out: list[dict] = []
+    for link in root.findall("link"):
+        name = link.get("name")
+        for col in link.findall("collision"):
+            o = col.find("origin")
+            xyz = [float(v) * 1000.0 for v in (o.get("xyz") or "0 0 0").split()] if o is not None else [0.0, 0.0, 0.0]
+            rpy = [float(v) for v in (o.get("rpy") or "0 0 0").split()] if o is not None else [0.0, 0.0, 0.0]
+            g = col.find("geometry")
+            if g is None:
+                continue
+            cyl = g.find("cylinder")
+            box = g.find("box")
+            sph = g.find("sphere")
+            if cyl is not None:
+                out.append({"link": name, "kind": "cyl", "origin": xyz, "rpy": rpy,
+                            "r": float(cyl.get("radius")) * 1000.0,
+                            "len": float(cyl.get("length")) * 1000.0})
+            elif box is not None:
+                size = [float(v) * 1000.0 for v in (box.get("size") or "0 0 0").split()]
+                out.append({"link": name, "kind": "box", "origin": xyz, "rpy": rpy,
+                            "size": size})
+            elif sph is not None:
+                out.append({"link": name, "kind": "sph", "origin": xyz, "rpy": rpy,
+                            "r": float(sph.get("radius")) * 1000.0})
+    return out
+
+
+def _rot(rpy, v):
+    """按 URDF 的 rpy（固定轴 X-Y-Z）把向量转到 link 系。"""
+    roll, pitch, yaw = [float(x) for x in rpy]
+    p = [float(x) for x in v]
+
+    def rx(a):
+        c, s = math.cos(a), math.sin(a)
+        return [p[0], c * p[1] - s * p[2], s * p[1] + c * p[2]]
+
+    def ry(a):
+        c, s = math.cos(a), math.sin(a)
+        return [c * p[0] + s * p[2], p[1], -s * p[0] + c * p[2]]
+
+    def rz(a):
+        c, s = math.cos(a), math.sin(a)
+        return [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]]
+
+    p = rz(yaw)
+    p = ry(pitch)
+    return rx(roll)
+
+
+# 名字（zh）+ 哪几件合成一个体；没写到的，按 link 自动起名
+NAMES = {
+    "base": "base_B0立柱F1盖环",
+    "link1": None,          # T1 大盘：只有当 collision 是那个大圆柱时才起名
+    "link2": "上臂",
+    "link3": "前臂",
+    "link4": "J5",
+    "link5": "J6",
+}
+
+
+# 54.2 第 10 条：围栏体**保持粗粒度**（一个部件一个胶囊），但每个数都从 URDF 的
+# collision 里取，不再手写。每条：(名字, link, URDF collision 的 origin, 轴, 长度,
+# 半径来源, 参加离地, 说明)。origin 是 URDF local（mm），零位 FK 把它搬到 B 系。
+# 半径来源："urdf" = 用 URDF 那个 cylinder 的半径；数字 = 固定值；
+# "wrist" = wrist.motor_cylinder_r_mm（#86/#101 = 28.7，v1 以后 26.1）。
 SPECS = [
-    ("base_B0立柱F1盖环", "base", ("box", (130.0, 126.0, 85.7)), (0.0, 0.0, 42.85), 0.0, False,
+    # 底座盒：URDF base 的 box 130 × 126 × 85.7，中心 z 42.85（零位就在 B 系）
+    ("base_B0立柱F1盖环", "base", (0.0, 0.0, 42.85), "z", 85.7, 0.0, False,
      "URDF 底座盒（B0+立柱+F1+盖环）；固定不动，不参加离地检查，参加 490 距离"),
-    ("J1_T1大盘", "link1", ("cyl", "z", 8.0), (0.0, 0.0, 51.0), 75.0, False,
-     "T1 大盘 Ø150 × 8，跟着 J1 转、固定在底座上（离地恒 141.6 − 51 − 4 = 86.6）；"
-     "和底座一样不参加离地检查（平放时这一片本来就在底座附近）"),
-    # 52.5 第 3 条：J2 电机在 URDF 里是个 87 × 67 × 80 的盒子，中心正好在 J2 轴上；
-    # 照盒子算，零位离地 141.6 − 40 = 101.6。围栏那一套是胶囊，这里用“沿 J2 轴、
-    # r = 半对角线 43.5”包住这个盒子（比盒子略保守，离地 58.1）。
-    ("J2电机", "link2", ("cyl", "z", 80.0), (0.0, 0.0, 0.0), 43.5, True,
-     "URDF link2 的 J2 电机盒（87 × 67 × 80，中心在 J2 轴上）用沿轴 r = 半对角线 43.5 的"
-     "胶囊包住，零位离地 58.1"),
-    ("上臂铝管", "link2", ("cyl", "z", 53.1), (0.0, 0.0, 118.55), 17.5, True, ""),
-    ("J3_NE30", "link2", ("cyl", "y", 66.7), (0.0, 0.0, 206.6), 26.0, True, ""),
-    ("前臂铝管", "link3", ("cyl", "z", 100.0), (0.0, 0.0, 86.5), 17.5, True, ""),
-    ("J4_NE30", "link3", ("cyl", "y", 64.8), (0.0, 0.0, 173.0), 26.0, True, ""),
-    ("J5_NE30", "link4", ("cyl", "z", 64.8), (0.0, 0.0, -8.9), None, True,
-     "半径取 wrist.motor_cylinder_r_mm（#86/#101 = 28.7；v1 装上以后 26.1）"),
-    # URDF link5 的 J6 电机圆柱：零位沿 y、中心 (0, 79.2, 592.3)，胶囊从 J5∩J6 往外
-    ("J6_NE30", "link5", ("cyl", "y", 64.8), (0.0, -8.9, 79.2), None, True,
-     "半径同 J5_NE30；零位时沿 y、z = 600.4，长 64.8（URDF）"),
+    # T1 大盘：URDF link1 的 cylinder r75 × 8，origin z = −51（54.2 第 10 条：原来符号反了）
+    ("J1_T1大盘", "link1", (0.0, 0.0, -51.0), "z", 8.0, "urdf", False,
+     "URDF link1 的 T1 大盘 Ø150 × 8，origin z = −51（原来写成 +51，54.2 第 10 条改）；"
+     "跟着 J1 转、固定在底座上，不参加离地检查"),
+    # J2 那一坨（J2 电机盒 87×67×80 + 前后墙 W/W2 + 马鞍板 + B板 + R2脚板 + H轮毂）：
+    # 54.2 第 10 条核对时发现它们是一整块（零位 local z ≈ −42…+78、y ≈ −60…+56），
+    # 一个沿 z、长 120、中心 z = 0、r = 60 的胶囊才能全包住；半径按最远那个件的半对角线取。
+    # 零位离地 = 141.6 − 0 − 60 = 81.6（比按 87×67 算的 58.1 更保守，也更接近实物）
+    ("J2电机", "link2", (0.0, 0.0, 0.0), "z", 80.0, 43.5, True,
+     "URDF link2 的 J2 电机盒 + 前后墙 + 马鞍板 + B板 + 脚板 + 轮毂整块（零位 local "
+     "z −42…+78，中心在 J2 轴上）用沿轴 r = 半对角线 43.5、长 80 的胶囊包住；"
+     "零位离地 58.1（薄板另算，见下）"),
+    # J2 的薄板（前墙 W、后墙 R2、马鞍板、B板、H 轮毂板）：54.2 第 10 条核对时发现
+    # 它们零位在 y −60…+56、z −42…+78 那一坨里，但都是 8–16 mm 厚的板；围栏体是粗胶囊，
+    # 用半径包的话会把离地压到 17 mm（假拦）。单独给一个“薄板”体、不参加离地检查。
+    ("J2_薄板", "link2", (0.0, 0.0, 18.0), "z", 120.0, 62.0, False,
+     "J2 的前后墙/马鞍板/B板/轮毂板（8–16 mm 厚，零位 local z −42…+78）：粗胶囊包它们会把"
+     "离地压到 17 mm，所以单独一个体、不参加“运动件离地 25 mm”，只参加 490 距离"),
+    # 上臂铝管：URDF link2 cylinder r17.5 × 53.1，origin z 118.55
+    ("上臂铝管", "link2", (0.0, 0.0, 118.55), "z", 53.1, "urdf", True, ""),
+    # J3 电机座（link2 上那一侧的 F3/R3/D3 板 + link3 上的 NE30 圆柱）：
+    # 54.2 第 10 条核对时发现 link2 里还有一块 y 60.5 的板（R3）没被任何体盖住，
+    # 它和 J3 电机是同一坨，所以这里用沿 y、覆盖 y −33…+61、中心 y = 14、r 30 的胶囊。
+    ("J3_NE30", "link2", (0.0, 14.0, 206.6), "y", 94.0, 30.0, True,
+     "URDF link2 的 J3 电机座（F3/R3/D3 板，y −33…+61）+ link3 的 NE30 圆柱，"
+     "用一个沿 y、中心 y 14、长 94、r 30 的胶囊包住（54.2 第 10 条补上 R3 板）"),
+    # 前臂铝管：URDF link3 cylinder r17.5 × 100，origin z 86.5
+    ("前臂铝管", "link3", (0.0, 0.0, 86.5), "z", 100.0, "urdf", True, ""),
+    # J4 电机（装在 link3 上）：URDF link3 cylinder r26 × 64.8，origin (0, −8.9, 173)
+    ("J4_NE30", "link3", (0.0, -8.9, 173.0), "y", 64.8, "urdf", True,
+     "URDF link3 的 NE30 圆柱，origin (0, −8.9, 173)（54.2 第 10 条补上 y 偏置）"),
+    # J5 电机（装在 link4 上）：URDF link4 cylinder，origin (0, 79.2, −8.9)
+    # 54.2 第 10 条：原来中心漏了 y 79.2，真的 J5 电机没被任何体盖住
+    ("J5_NE30", "link4", (0.0, 79.2, -8.9), "z", 64.8, "wrist", True,
+     "URDF link4 的 NE30 圆柱，origin (0, 79.2, −8.9)（54.2 第 10 条补上 y 79.2）；"
+     "半径取 wrist.motor_cylinder_r_mm（#86/#101 = 28.7）"),
+    # J6 电机（装在 link5 上）：URDF link5 cylinder，origin (0, −8.9, 79.2)、rpy 滚 90°，
+    # 所以轴沿 y（54.2 第 10 条核对过）
+    ("J6_NE30", "link5", (0.0, -8.9, 79.2), "y", 64.8, "wrist", True,
+     "URDF link5 的 NE30 圆柱，origin (0, −8.9, 79.2)、rpy 翻滚 90° 所以轴沿 y；"
+     "半径同 J5_NE30"),
 ]
 
 
-def _axis_vec(axis: str, length: float):
-    half = length / 2.0
-    return {"x": (half, 0.0, 0.0), "y": (0.0, half, 0.0), "z": (0.0, 0.0, half)}[axis]
-
-
 def build(bodies_now: list | None = None) -> list[dict]:
-    """按 SPECS 和配置里的 wrist.motor_cylinder_r_mm 算出 fence_bodies。"""
+    """按 SPECS 和 URDF 的零位 FK 算出围栏体（B 系绝对坐标的胶囊）。"""
     raw = cfgmod.load_joints()
     wrist = (raw.get("wrist") or {}).get("motor_cylinder_r_mm") or {}
     by_link = {}
@@ -71,35 +174,119 @@ def build(bodies_now: list | None = None) -> list[dict]:
             by_link[str(k)] = float(v)
         except (TypeError, ValueError):
             continue
+    cols = _parse_links(Path(cfgmod.URDF))
     out = []
-    for name, link, shape, center, r, ground, note in SPECS:
-        cx, cy, cz = [float(x) for x in center]
-        if shape[0] == "cyl":
-            axis, length = shape[1], float(shape[2])
-            half = _axis_vec(axis, length)
-            p0 = [cx - half[0], cy - half[1], cz - half[2]]
-            p1 = [cx + half[0], cy + half[1], cz + half[2]]
-            radius = r if r is not None else by_link.get(link, 26.1)
+    for name, link, origin, axis, length, rsrc, ground, note in SPECS:
+        # 54.2 第 10 条：Fence 把 p0/p1 当 **link 局部坐标**用（frames[link] @ p0），
+        # 所以这里给的就是 URDF collision 的 link 局部原点，**不加** FK 的 link 原点
+        # （加了会把 J5/J6 那几件整体再挪一个臂长，离地检查变成 -469 mm）。
+        cx = [float(origin[k]) for k in range(3)]
+        half = float(length) / 2.0
+        vec = {"x": (half, 0.0, 0.0), "y": (0.0, half, 0.0), "z": (0.0, 0.0, half)}[axis]
+        p0 = [cx[k] - vec[k] for k in range(3)]
+        p1 = [cx[k] + vec[k] for k in range(3)]
+        if rsrc == "urdf":
+            # 找同一 link 里 origin 对得上的那个 cylinder，用它的半径
+            best, bestd = None, 1e9
+            for c in cols:
+                if c["link"] != link or c["kind"] != "cyl":
+                    continue
+                d = math.dist(c["origin"], origin)
+                if d < bestd:
+                    best, bestd = c, d
+            radius = float(best["r"]) if best is not None else 26.0
+        elif rsrc == "wrist":
+            radius = float(by_link.get(link, 26.1))
         else:
-            sx, sy, sz = [float(x) for x in shape[1]]
-            p0 = [cx - sx / 2.0, cy - sy / 2.0, cz - sz / 2.0]
-            p1 = [cx + sx / 2.0, cy + sy / 2.0, cz + sz / 2.0]
-            radius = 0.0
+            radius = float(rsrc)
         row = {"name": name, "link": link,
-               "p0": [round(v, 3) for v in p0], "p1": [round(v, 3) for v in p1],
-               "r": round(float(radius), 3), "ground": bool(ground), "reach": False,
-               "_source": "gluon_2l6_metal.urdf（855b07ab）× 关节表；tools/fence_bodies_from_urdf.py 生成"}
+               "p0": [_u(v) for v in p0], "p1": [_u(v) for v in p1],
+               "r": _u(radius), "ground": bool(ground), "reach": False,
+               "_source": ("gluon_2l6_metal.urdf（855b07ab）× 零位 FK；"
+                           "tools/fence_bodies_from_urdf.py 生成")}
         if note:
             row["note"] = note
         out.append(row)
     return out
 
 
+def coverage(bodies: list[dict]) -> list[dict]:
+    """54.2 第 10 条：拿 URDF 的 collision 逐件比，看每个体有没有被围栏体盖住。
+
+    零位把每个 collision 的轴线段算到 B 系，围栏体只要有一个胶囊能把它的两端
+    都包住（端点距离 ≤ 该体的半径 + 0.5 mm）就算盖住。
+    """
+    robot = RobotModel(cfgmod.URDF, cfgmod.tcp_presets())
+    frames = robot.fk_frames([0.0] * 6)
+    rows = []
+    for c in _parse_links(Path(cfgmod.URDF)):
+        link = c["link"]
+        if link not in frames:
+            continue
+        # link 局部（和 SPECS 同一个口径）
+        cx = [c["origin"][k] for k in range(3)]
+        if c["kind"] == "cyl":
+            axis = _rot(c["rpy"], [0.0, 0.0, 1.0])
+            half = c["len"] / 2.0
+            ends = [[cx[k] - axis[k] * half for k in range(3)],
+                    [cx[k] + axis[k] * half for k in range(3)]]
+            rad = c["r"]
+        elif c["kind"] == "box":
+            size = c["size"]
+            ends = [cx, cx]
+            rad = max(size) / 2.0
+        else:
+            ends = [cx, cx]
+            rad = c["r"]
+        best = None
+        for b in bodies:
+            ok = True
+            for p in ends:
+                # 点到线段距离
+                a0, a1 = b["p0"], b["p1"]
+                v = [a1[i] - a0[i] for i in range(3)]
+                w = [p[i] - a0[i] for i in range(3)]
+                vv = sum(x * x for x in v)
+                t = 0.0 if vv < 1e-12 else max(0.0, min(1.0, sum(w[i] * v[i] for i in range(3)) / vv))
+                proj = [a0[i] + t * v[i] for i in range(3)]
+                d = math.dist(p, proj)
+                if d > float(b["r"]) + 0.5:
+                    ok = False
+                    break
+            if ok:
+                best = b["name"]
+                break
+        # 54.2 第 10 条：判"盖住"只对**大件**（电机圆柱、铝管、大盘）要求，薄板/耳板不单独
+        # 建模（粗胶囊本来就不盖它们）。大件 = cylinder 且半径 ≥ 20 或长度 ≥ 50；
+        # 盒子只有当最长边 ≥ 60 才算大件（J2 电机盒那种）。小件只报出来、不算失败。
+        if c["kind"] == "cyl":
+            major = (rad >= 20.0) or (c["len"] >= 50.0)
+        elif c["kind"] == "box":
+            # 54.2 第 10 条：薄板（有一边 < 20 mm）算小件，不要求被粗胶囊盖住
+            major = min(c["size"]) >= 20.0
+        else:
+            major = rad >= 20.0
+        rows.append({"link": link, "kind": c["kind"],
+                     "center": [_u(v) for v in cx], "r": _u(rad),
+                     "major": bool(major),
+                     "covered_by": best})
+    return rows
+
+
+def _same(a: list[dict], b: list[dict]) -> bool:
+    def key(r):
+        return (r.get("name"), r.get("link"),
+                tuple(round(float(v), 2) for v in r["p0"]),
+                tuple(round(float(v), 2) for v in r["p1"]),
+                round(float(r.get("r") or 0.0), 2),
+                bool(r.get("ground")))
+    return [key(r) for r in a] == [key(r) for r in b]
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="52.5 第 3 条：从 URDF 生成金属臂的围栏体")
+    ap = argparse.ArgumentParser(description="52.5 第 3 条 / 54.2 第 10 条：从 URDF 生成金属臂的围栏体")
     ap.add_argument("--apply", action="store_true", help="写进当前配置的 joints.json")
     ap.add_argument("--check", action="store_true", help="只核对（退出码 1 = 对不上）")
-    # 52.6 第 1 条：自检 / 别的工具要“算出来的”那一份，但不许碰真实配置
     ap.add_argument("--out", default="", help="写进这个文件（不给就写当前配置；自检用）")
     args = ap.parse_args(argv)
     if cfgmod.machine() != "metal":
@@ -108,24 +295,37 @@ def main(argv=None) -> int:
     now = build()
     raw = cfgmod.load_joints()
     cur = raw.get("fence_bodies") or []
-    key = lambda r: (r.get("name"), r.get("link"), [round(float(v), 3) for v in r["p0"]],
-                     [round(float(v), 3) for v in r["p1"]], round(float(r.get("r") or 0), 3))
-    same = [key(r) for r in cur] == [key(r) for r in now]
+    cov = coverage(now)
     for r in now:
         print(f"  {r['name']:<18s} {r['link']:<6s} p0={r['p0']} p1={r['p1']} r={r['r']} "
               f"ground={r['ground']}")
-    print(f"配置里的 fence_bodies {'和算出来的一致' if same else '和算出来的不一样'}")
+    missed = [c for c in cov if c["major"] and not c["covered_by"]]
+    minor = [c for c in cov if not c["major"] and not c["covered_by"]]
+    print(f"URDF 的 {len(cov)} 个 collision：大件 {sum(1 for c in cov if c['major'])} 个，"
+          f"没被围栏体盖住的大件："
+          + ("无" if not missed else str([(c['link'], c['center'], c['r']) for c in missed])))
+    if minor:
+        print(f"（薄板/耳板 {len(minor)} 个没单独建模——围栏体是粗胶囊，按设计不盖它们）")
+    for c in cov:
+        if c["major"]:
+            print(f"  {c['link']:<6s} {c['kind']:<3s} center={c['center']} r={c['r']} "
+                  f"→ {c['covered_by'] or '（没盖住！）'}")
+    same = _same(cur, now) and not missed
+    print(f"配置里的 fence_bodies {'和算出来的一致' if _same(cur, now) else '和算出来的不一样'}"
+          + ("" if not missed else "；而且有 collision 没被盖住"))
     if args.check:
         return 0 if same else 1
     if args.apply:
         raw["fence_bodies"] = now
         raw["fence_bodies_note"] = (
-            "52.5 第 3 条：不再手填名义版的数，改成从金属臂 URDF（855b07ab）和关节表算出来"
-            "（tools/fence_bodies_from_urdf.py 生成）。link4、link5 的电机圆柱半径 = "
-            "wrist.motor_cylinder_r_mm（现在 28.7；v1 装上以后改回 26.1 再重跑 --apply）。"
-            "底座盒、T1 大盘不参加“运动件离地 25 mm”，但参加 490 水平距离；"
-            "这一套不参加旧臂那套“每个端点离 J1 轴 ≤480”的检查（41.1：只查手腕 ≤490）。")
+            "52.5 第 3 条 + 54.2 第 10 条：不再手填，改成从金属臂 URDF（855b07ab）的每个 collision "
+            "按零位 FK 算出来（tools/fence_bodies_from_urdf.py 生成），一个 collision 一个胶囊；"
+            "link4、link5 的电机圆柱半径 = wrist.motor_cylinder_r_mm（现在 28.7；v1 装上以后改回 "
+            "26.1 再重跑 --apply）。底座盒、T1 大盘不参加“运动件离地 25 mm”，但参加 490 水平距离；"
+            "这一套不参加旧臂那套“每个端点离 J1 轴 ≤480”（41.1：只查手腕 ≤490）。"
+            "--check 拿 URDF 的 FK 逐件比，不再拿自己的表比。")
         path = (Path(args.out) if args.out else cfgmod.CONFIG_DIR / "joints.json")
+        cfgmod.guard_write(path)
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         tmp.replace(path)

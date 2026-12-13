@@ -1,1 +1,468 @@
-{"_comment": "\u91d1\u5c5e\u81c2\u914d\u7f6e\uff0847.1 \u7b2c 2 \u6761\uff0c\u5b9e\u6d4b\u7248\uff0c2026-12-09\uff09\u3002\u8fd0\u52a8\u5b66 = urdf/gluon_2l6_metal.urdf\uff08PC \u539f\u4ef6 sha 855b07ab \u5bfc\u5165\uff09\u3002J2 \u8f74\u9ad8 141.6 / J2\u2192J3 206.6 / J3\u2192J4 173\u3002sign\u3001\u96f6\u70b9 offset \u6309 47.1 \u7b2c 2 \u6761 b \u5168\u90e8\u7559\u7a7a\uff1a47.3 \u6309\u624b\u62e8\u8bfb\u6570\u4ece\u96f6\u6807\u5b9a\uff0c\u4e0d\u6284\u65e7\u81c2\u548c PC \u9884\u8ba1\u300247.1 \u7b2c 2 \u6761 e\uff1a\u516d\u9897 sign / \u96f6\u70b9 / EEPROM \u9650\u4f4d\u4efb\u4f55\u4e00\u9879\u6ca1\u6807\u5b9a\uff0c\u91d1\u5c5e\u81c2\u771f\u673a\u4e0d\u542f\u52a8\u3001\u4e0d\u8fdb\u4fdd\u6301\u3002", "gear_ratio": 36.0, "joint_order": ["J1", "J2", "J3", "J4", "J5", "J6"], "joints": {"J1": {"id": 1, "sn4": "2D55", "model": "QDD-PR60-36", "sign": null, "offset_deg": 0.0, "eeprom_limits_deg": null, "soft_limits_deg": [-135.0, 135.0], "eeprom_speed_limit_out_deg_s": 60.0, "motion_speed_deg_s": 20.0, "motion_accel_time_s": 0.5, "required_current_limit_a": 3.0, "current_check_max_a": 3.5, "zero_date": "", "note": "41.2 \u00a73\uff1a\u9884\u8ba1\u4e0d\u53cd\uff08\u58f3\u4f53\u56fa\u5b9a\u5728\u5e95\u5ea7\u3001\u6cd5\u5170\u671d\u4e0a\u5e26\u81c2\u8f6c\uff0c\u4e24\u6b21\u62b5\u6d88\uff09\u3002sign \u672a\u6838\uff1b\u96f6\u4f4d\u672a\u8bbe\u3002J1 \u6ca1\u6709\u673a\u68b0\u9650\u4f4d\uff0c\u53ea\u53d7\u7ebf\u7f06\u9650\u5236\u3002", "sign_checked": false, "safe_limits_deg": [-133.0, 133.0], "_prefill_note": "47.1 b\uff1asign \u7559\u7a7a\uff0c\u7b49 47.3 \u624b\u62e8\u6838\u65b9\u5411\uff1b52.1 \u7b2c 3 \u6761\uff1aeeprom_limits_deg \u6e05\u6210 null\uff0c\u00a77 \u7684\u8bbe\u8ba1\u503c\u653e eeprom_limits_design_deg\uff08\u53ea\u7ed9 47.3 \u7b2c 4 \u6761\u53d6\u8f83\u7a84\u7528\uff0c\u95e8\u69db\u4e0d\u770b\uff09", "_calibrated": false, "_calibrated_at": "", "eeprom_limits_design_deg": [-140.0, 140.0]}, "J2": {"id": 2, "sn4": "9F2E", "model": "QDD-PR60-36", "sign": null, "offset_deg": 0.0, "eeprom_limits_deg": null, "soft_limits_deg": [-90.0, 90.0], "eeprom_speed_limit_out_deg_s": 60.0, "motion_speed_deg_s": 20.0, "motion_accel_time_s": 0.5, "required_current_limit_a": 6.0, "current_check_max_a": null, "zero_date": "", "note": "41.2 \u00a78\uff1a\u9650\u6d41\u6539 6 A\uff08\u63a2\u9488/\u7a7a\u6cd5\u5170\u4f59\u91cf\u7ea6 2\u00d7\uff1b\u5e26\u722a\u6293\u4e1c\u897f\u4e4b\u524d\u6539 8 A\uff09\u3002\u5bb9\u91cf = min(\u989d\u5b9a 22.9, \u9650\u6d41\u00d71.91)\uff0c\u4e0d\u518d\u6309 j2_bracket \u53d6\u3002\u542f\u52a8\u9608\u503c\u7531 j2_bracket \u63a8\u51fa\uff1a6.5 A\uff086 A \u6863\uff09/ 8.5 A\uff088 A \u6863\uff09\u3002", "sign_checked": false, "safe_limits_deg": [-88.0, 88.0], "j2_bracket": "6A", "capacity_j2_rated_nm": 22.9, "capacity_j2_kt": 1.91, "_prefill_note": "47.1 b\uff1asign \u7559\u7a7a\uff0c\u7b49 47.3 \u624b\u62e8\u6838\u65b9\u5411\uff1b52.1 \u7b2c 3 \u6761\uff1aeeprom_limits_deg \u6e05\u6210 null\uff0c\u00a77 \u7684\u8bbe\u8ba1\u503c\u653e eeprom_limits_design_deg\uff08\u53ea\u7ed9 47.3 \u7b2c 4 \u6761\u53d6\u8f83\u7a84\u7528\uff0c\u95e8\u69db\u4e0d\u770b\uff09", "_calibrated": false, "_calibrated_at": "", "eeprom_limits_design_deg": [-95.0, 95.0]}, "J3": {"id": 3, "sn4": "D2C4", "model": "QDD-NE30-36", "sign": null, "offset_deg": 0.0, "eeprom_limits_deg": null, "soft_limits_deg": [-127.0, 127.0], "eeprom_speed_limit_out_deg_s": 60.0, "motion_speed_deg_s": 20.0, "motion_accel_time_s": 0.5, "required_current_limit_a": 8.0, "current_check_max_a": null, "factory_current_limit_a": 8.0, "factory_current_limit_note": "8 A \u662f\u51fa\u5382\u503c\uff0816.5 A \u6ee1\u91cf\u7a0b\u7684 48%\uff09\uff0c\u4e0d\u52a8", "zero_date": "", "note": "41.2 \u00a73/\u00a77\uff1a\u9884\u8ba1 \u22121\uff08\u6cd5\u5170\u9501\u5728 F3 \u4e0a\u4e0d\u52a8\u3001\u58f3\u4f53\u5e26\u524d\u81c2\u8f6c\uff09\u3002\u9650\u4f4d\u6536\u7d27\uff1a\u673a\u68b0 \u00b1137\u00b0\u3001EEPROM \u00b1132\u00b0\u3001\u8f6f\u4ef6 \u00b1127\u00b0\u3001\u8fd0\u52a8\u4e2d \u00b1125\u00b0\u3002EEPROM \u8fd9\u4e00\u8f6e\u4e0d\u5199\u8fdb\u7535\u673a\uff0c\u53ea\u8bb0\u5728\u8fd9\u91cc\u3002", "sign_checked": false, "safe_limits_deg": [-125.0, 125.0], "_prefill_note": "47.1 b\uff1asign \u7559\u7a7a\uff0c\u7b49 47.3 \u624b\u62e8\u6838\u65b9\u5411\uff1b52.1 \u7b2c 3 \u6761\uff1aeeprom_limits_deg \u6e05\u6210 null\uff0c\u00a77 \u7684\u8bbe\u8ba1\u503c\u653e eeprom_limits_design_deg\uff08\u53ea\u7ed9 47.3 \u7b2c 4 \u6761\u53d6\u8f83\u7a84\u7528\uff0c\u95e8\u69db\u4e0d\u770b\uff09", "_calibrated": false, "_calibrated_at": "", "eeprom_limits_design_deg": [-132.0, 132.0]}, "J4": {"id": 4, "sn4": "F1FE", "model": "QDDLite-NE30-36", "sign": null, "offset_deg": 0.0, "eeprom_limits_deg": null, "soft_limits_deg": [-135.0, 135.0], "eeprom_speed_limit_out_deg_s": 60.0, "motion_speed_deg_s": 20.0, "motion_accel_time_s": 0.5, "required_current_limit_a": null, "current_check_max_a": null, "zero_date": "", "note": "47.1 \u7b2c 2 \u6761 a\uff1a\u673a\u68b0\u9650\u4f4d \u00b1146\u00b0\uff0c#86 \u51f8\u5757\u9876 47.2 \u7b2c 3 \u6761\u88c5\u7684\u6253\u5370\u6321\u5757\uff08\u7528\u6237 2026-12-09 \u5df2\u88c5\u5b8c\uff09\uff1bEEPROM \u00b1140\u00b0 \u7167 \u00a77\u3002sign \u7559\u7a7a\u5f85 47.3\u3002", "sign_checked": false, "safe_limits_deg": [-133.0, 133.0], "_prefill_note": "47.1 b\uff1asign \u7559\u7a7a\uff0c\u7b49 47.3 \u624b\u62e8\u6838\u65b9\u5411\uff1b52.1 \u7b2c 3 \u6761\uff1aeeprom_limits_deg \u6e05\u6210 null\uff0c\u00a77 \u7684\u8bbe\u8ba1\u503c\u653e eeprom_limits_design_deg\uff08\u53ea\u7ed9 47.3 \u7b2c 4 \u6761\u53d6\u8f83\u7a84\u7528\uff0c\u95e8\u69db\u4e0d\u770b\uff09", "_calibrated": false, "_calibrated_at": "", "eeprom_limits_design_deg": [-140.0, 140.0]}, "J5": {"id": 5, "sn4": "BB07", "model": "QDDLite-NE30-36", "sign": null, "offset_deg": 0.0, "eeprom_limits_deg": null, "soft_limits_deg": [-135.0, 135.0], "eeprom_speed_limit_out_deg_s": 60.0, "motion_speed_deg_s": 20.0, "motion_accel_time_s": 0.5, "required_current_limit_a": null, "current_check_max_a": null, "zero_date": "", "note": "47.1 a\uff1a\u673a\u68b0\u9650\u4f4d #86/#101 \u00b1145\u00b0\uff1bEEPROM \u00b1140\u00b0 \u7167 \u00a77\u3002sign \u7559\u7a7a\u5f85 47.3\u3002", "sign_checked": false, "safe_limits_deg": [-133.0, 133.0], "_prefill_note": "47.1 b\uff1asign \u7559\u7a7a\uff0c\u7b49 47.3 \u624b\u62e8\u6838\u65b9\u5411\uff1b52.1 \u7b2c 3 \u6761\uff1aeeprom_limits_deg \u6e05\u6210 null\uff0c\u00a77 \u7684\u8bbe\u8ba1\u503c\u653e eeprom_limits_design_deg\uff08\u53ea\u7ed9 47.3 \u7b2c 4 \u6761\u53d6\u8f83\u7a84\u7528\uff0c\u95e8\u69db\u4e0d\u770b\uff09", "_calibrated": false, "_calibrated_at": "", "eeprom_limits_design_deg": [-140.0, 140.0]}, "J6": {"id": 6, "sn4": "B5B0", "model": "QDDLite-NE30-36", "sign": null, "offset_deg": 0.0, "eeprom_limits_deg": null, "soft_limits_deg": [-165.0, 165.0], "eeprom_speed_limit_out_deg_s": 60.0, "motion_speed_deg_s": 20.0, "motion_accel_time_s": 0.5, "required_current_limit_a": null, "current_check_max_a": null, "zero_date": "", "note": "41.2 \u00a77\uff1a\u6ca1\u6709\u673a\u68b0\u9650\u4f4d\uff0c\u53ea\u53d7\u5939\u722a\u7ebf\u9650\u5236\u3002sign \u672a\u6838\uff1b\u96f6\u4f4d\u7b49\u5939\u722a\u88c5\u56de\u518d\u6309\u5f00\u5408\u65b9\u5411\u8bbe\u3002", "sign_checked": false, "safe_limits_deg": [-163.0, 163.0], "_prefill_note": "47.1 b\uff1asign \u7559\u7a7a\uff0c\u7b49 47.3 \u624b\u62e8\u6838\u65b9\u5411\uff1b52.1 \u7b2c 3 \u6761\uff1aeeprom_limits_deg \u6e05\u6210 null\uff0c\u00a77 \u7684\u8bbe\u8ba1\u503c\u653e eeprom_limits_design_deg\uff08\u53ea\u7ed9 47.3 \u7b2c 4 \u6761\u53d6\u8f83\u7a84\u7528\uff0c\u95e8\u69db\u4e0d\u770b\uff09", "_calibrated": false, "_calibrated_at": "", "eeprom_limits_design_deg": [-170.0, 170.0]}}, "version": "2026-12-12.1-metal-measured", "expected_count": 6, "gripper_installed": false, "_source": "\u8fd0\u52a8\u5b66\u53c2\u6570_\u91d1\u5c5e\u81c2.md\uff0823442 B\uff0csha256 84f27914\u2026\uff0c\u5b9e\u6d4b\u7248\uff09; gluon_2l6_metal.urdf\uff0816441 B\uff0csha256 855b07ab\u2026\uff0c\u5b9e\u6d4b\u7248\uff09", "machine": "metal", "gravity_drag": {"_comment": "46.1 \u7b2c 3 \u6761\uff082026-12-06\uff09\uff1a\u96f6\u91cd\u529b\uff0822.5 \u91cd\u529b\u8865\u507f\u62d6\u52a8\uff09\u7684\u914d\u7f6e\uff0c2026-12-06 \u52a0\u3002\u65e7\u81c2\u914d\u7f6e\u4e0d\u52a0\u8fd9\u4e00\u7ec4\u3002\u8fd9\u4e00\u8282\u53ea\u7ed9 MuJoCo \u8bd5\u9a8c\u53f0\u7528\uff0c\u6267\u884c\u5668\u7684\u771f\u673a\u8def\u5f84\u3001\u7f51\u9875\u3001API \u90fd\u4e0d\u63a5\u5b83\uff0846.1 \u7b2c 2 \u6761\uff09\uff1b\u4e0a\u771f\u81c2\u7b49 G3 \u4ee5\u540e PC \u53e6\u51fa\u4efb\u52a1\u3002", "k": 0.9, "speed_limit_deg_s": 40.0, "limit_margin_deg": 5.0, "reply_timeout_s": 0.3, "current_ratio": 0.8, "active_joints": ["J2", "J3"], "kt_eff": {"J1": 1.91, "J2": 1.91, "J3": 1.35, "J4": 1.91, "J5": 1.91, "J6": 1.91}, "c": {"J1": 0.0, "J2": 0.0, "J3": 0.0, "J4": 0.0, "J5": 0.0, "J6": 0.0}, "kt_source": "\u540d\u4e49\uff0c\u7b49 22.2"}, "fence_workspace": {"x": [-200.0, 600.0], "y": [-400.0, 400.0], "enabled": false, "note": "41.2 \u7b2c 9 \u6761\uff1a\u00a79 \u7b2c 4 \u6761\uff0c\u6c34\u5e73\u56f4\u680f 490 \u7167\u65e7\uff1b\u5de5\u4f5c\u533a\u77e9\u5f62\u4e0d\u5f00"}, "fence_bodies": [{"name": "base_B0\u7acb\u67f1F1\u76d6\u73af", "link": "base", "p0": [-65.0, -63.0, 0.0], "p1": [65.0, 63.0, 85.7], "r": 0.0, "ground": false, "reach": false, "_source": "gluon_2l6_metal.urdf\uff08855b07ab\uff09\u00d7 \u5173\u8282\u8868\uff1btools/fence_bodies_from_urdf.py \u751f\u6210", "note": "URDF \u5e95\u5ea7\u76d2\uff08B0+\u7acb\u67f1+F1+\u76d6\u73af\uff09\uff1b\u56fa\u5b9a\u4e0d\u52a8\uff0c\u4e0d\u53c2\u52a0\u79bb\u5730\u68c0\u67e5\uff0c\u53c2\u52a0 490 \u8ddd\u79bb"}, {"name": "J1_T1\u5927\u76d8", "link": "link1", "p0": [0.0, 0.0, 47.0], "p1": [0.0, 0.0, 55.0], "r": 75.0, "ground": false, "reach": false, "_source": "gluon_2l6_metal.urdf\uff08855b07ab\uff09\u00d7 \u5173\u8282\u8868\uff1btools/fence_bodies_from_urdf.py \u751f\u6210", "note": "T1 \u5927\u76d8 \u00d8150 \u00d7 8\uff0c\u8ddf\u7740 J1 \u8f6c\u3001\u56fa\u5b9a\u5728\u5e95\u5ea7\u4e0a\uff08\u79bb\u5730\u6052 141.6 \u2212 51 \u2212 4 = 86.6\uff09\uff1b\u548c\u5e95\u5ea7\u4e00\u6837\u4e0d\u53c2\u52a0\u79bb\u5730\u68c0\u67e5\uff08\u5e73\u653e\u65f6\u8fd9\u4e00\u7247\u672c\u6765\u5c31\u5728\u5e95\u5ea7\u9644\u8fd1\uff09"}, {"name": "J2\u7535\u673a", "link": "link2", "p0": [0.0, 0.0, -40.0], "p1": [0.0, 0.0, 40.0], "r": 43.5, "ground": true, "reach": false, "_source": "gluon_2l6_metal.urdf\uff08855b07ab\uff09\u00d7 \u5173\u8282\u8868\uff1btools/fence_bodies_from_urdf.py \u751f\u6210", "note": "URDF link2 \u7684 J2 \u7535\u673a\u76d2\uff0887 \u00d7 67 \u00d7 80\uff0c\u4e2d\u5fc3\u5728 J2 \u8f74\u4e0a\uff09\u7528\u6cbf\u8f74 r = \u534a\u5bf9\u89d2\u7ebf 43.5 \u7684\u80f6\u56ca\u5305\u4f4f\uff0c\u96f6\u4f4d\u79bb\u5730 58.1"}, {"name": "\u4e0a\u81c2\u94dd\u7ba1", "link": "link2", "p0": [0.0, 0.0, 92.0], "p1": [0.0, 0.0, 145.1], "r": 17.5, "ground": true, "reach": false, "_source": "gluon_2l6_metal.urdf\uff08855b07ab\uff09\u00d7 \u5173\u8282\u8868\uff1btools/fence_bodies_from_urdf.py \u751f\u6210"}, {"name": "J3_NE30", "link": "link2", "p0": [0.0, -33.35, 206.6], "p1": [0.0, 33.35, 206.6], "r": 26.0, "ground": true, "reach": false, "_source": "gluon_2l6_metal.urdf\uff08855b07ab\uff09\u00d7 \u5173\u8282\u8868\uff1btools/fence_bodies_from_urdf.py \u751f\u6210"}, {"name": "\u524d\u81c2\u94dd\u7ba1", "link": "link3", "p0": [0.0, 0.0, 36.5], "p1": [0.0, 0.0, 136.5], "r": 17.5, "ground": true, "reach": false, "_source": "gluon_2l6_metal.urdf\uff08855b07ab\uff09\u00d7 \u5173\u8282\u8868\uff1btools/fence_bodies_from_urdf.py \u751f\u6210"}, {"name": "J4_NE30", "link": "link3", "p0": [0.0, -32.4, 173.0], "p1": [0.0, 32.4, 173.0], "r": 26.0, "ground": true, "reach": false, "_source": "gluon_2l6_metal.urdf\uff08855b07ab\uff09\u00d7 \u5173\u8282\u8868\uff1btools/fence_bodies_from_urdf.py \u751f\u6210"}, {"name": "J5_NE30", "link": "link4", "p0": [0.0, 0.0, -41.3], "p1": [0.0, 0.0, 23.5], "r": 28.7, "ground": true, "reach": false, "_source": "gluon_2l6_metal.urdf\uff08855b07ab\uff09\u00d7 \u5173\u8282\u8868\uff1btools/fence_bodies_from_urdf.py \u751f\u6210", "note": "\u534a\u5f84\u53d6 wrist.motor_cylinder_r_mm\uff08#86/#101 = 28.7\uff1bv1 \u88c5\u4e0a\u4ee5\u540e 26.1\uff09"}, {"name": "J6_NE30", "link": "link5", "p0": [0.0, -41.3, 79.2], "p1": [0.0, 23.5, 79.2], "r": 28.7, "ground": true, "reach": false, "_source": "gluon_2l6_metal.urdf\uff08855b07ab\uff09\u00d7 \u5173\u8282\u8868\uff1btools/fence_bodies_from_urdf.py \u751f\u6210", "note": "\u534a\u5f84\u540c J5_NE30\uff1b\u96f6\u4f4d\u65f6\u6cbf y\u3001z = 600.4\uff0c\u957f 64.8\uff08URDF\uff09"}], "fence_bodies_note": "52.5 \u7b2c 3 \u6761\uff1a\u4e0d\u518d\u624b\u586b\u540d\u4e49\u7248\u7684\u6570\uff0c\u6539\u6210\u4ece\u91d1\u5c5e\u81c2 URDF\uff08855b07ab\uff09\u548c\u5173\u8282\u8868\u7b97\u51fa\u6765\uff08tools/fence_bodies_from_urdf.py \u751f\u6210\uff09\u3002link4\u3001link5 \u7684\u7535\u673a\u5706\u67f1\u534a\u5f84 = wrist.motor_cylinder_r_mm\uff08\u73b0\u5728 28.7\uff1bv1 \u88c5\u4e0a\u4ee5\u540e\u6539\u56de 26.1 \u518d\u91cd\u8dd1 --apply\uff09\u3002\u5e95\u5ea7\u76d2\u3001T1 \u5927\u76d8\u4e0d\u53c2\u52a0\u201c\u8fd0\u52a8\u4ef6\u79bb\u5730 25 mm\u201d\uff0c\u4f46\u53c2\u52a0 490 \u6c34\u5e73\u8ddd\u79bb\uff1b\u8fd9\u4e00\u5957\u4e0d\u53c2\u52a0\u65e7\u81c2\u90a3\u5957\u201c\u6bcf\u4e2a\u7aef\u70b9\u79bb J1 \u8f74 \u2264480\u201d\u7684\u68c0\u67e5\uff0841.1\uff1a\u53ea\u67e5\u624b\u8155 \u2264490\uff09\u3002", "tcp_presets_expected": {"flange": 0.0, "probe": 90.0, "gripper_tip": 161.65, "gripper_center": 139.15}, "tcp_presets_expected_note": "41.2 \u7b2c 1 \u6761 / \u00a74\uff1a\u914d\u7f6e\u91cc\u7684 L \u4ecd\u6309 40.4 \u5199\u6210\u63a2\u9488\u5b9e\u6d4b 89.0\uff08PC \u00a74 \u5199\u7684\u662f 90\uff0c\u7b49 PC \u5b9a\uff09", "wrist": {"state": "86_101", "motor_cylinder_r_mm": {"link4": 28.7, "link5": 28.7}, "note": "47.1 \u7b2c 2 \u6761 a\uff1a#86\u3001#101 \u88c5\u7740\u671f\u95f4 J4\u3001J5 \u7535\u673a\u5706\u67f1\u534a\u5f84 28.7\uff1b\u624b\u8155\u652f\u67b6 v1 \u88c5\u4e0a\u540e\u6539\u56de 26.1\uff08PC \u5230\u65f6\u5019\u8bf4\uff09\u3002", "motor_cylinder_r_mm_used_by": "fence.py \u7684 J5_NE30 / J6_NE30 \u56f4\u680f\u4f53\uff0852.5 \u7b2c 3 \u6761\uff09"}, "version_note": "52.5 \u7b2c 8 \u6761\uff1aversion / _source \u6362\u6210\u5b9e\u6d4b\u7248\uff08\u539f\u6765\u8fd8\u662f\u540d\u4e49\u7248 2026-12-06.2\uff0c/api/state \u62a5\u7684\u5c31\u662f\u5b83\uff09\u3002", "calibration": {"state": "uncalibrated", "started_at": "", "finished_at": "", "j4_has_stop": true, "j4_has_stop_source": "\u7528\u6237 2026-12-12 \u8bf4\uff1aJ4 \u6253\u5370\u6321\u5757\u5df2\u7ecf\u88c5\u4e86\uff0c\u8d70\u673a\u68b0\u9650\u4f4d\u5206\u652f\uff0847.3 \u7b2c 3 \u6761\uff0c\u00b1146\u00b0\uff09", "j4_has_stop_at": "2026-12-12", "note": "47.1 e / 47.3\uff1asign\u3001\u96f6\u70b9\u3001EEPROM \u9650\u4f4d\u4efb\u4f55\u4e00\u9879\u7a7a\u7740\uff0c\u91d1\u5c5e\u81c2\u771f\u673a\u4e0d\u542f\u52a8\u3001\u4e0d\u8fdb\u4fdd\u6301\u3001\u62d2\u7edd\u8fd0\u52a8\uff0c\u53ea\u5f00\u653e\u6821\u51c6\u5de5\u5177\u300252.1 \u7b2c 3 \u6761\uff1a\u95e8\u69db\u6309\u8fd9\u91cc\u516d\u9897\u7684\u201c47.3 \u8bb0\u5f55\u201d\u5224\uff08sign / \u4e24\u6b21\u624b\u62e8\u4e00\u81f4 / \u96f6\u70b9 / offset / EEPROM \u5199\u8bfb / \u4e09\u5c42\u9650\u4f4d\uff09\u3002"}}
+{
+ "_comment": "金属臂配置（47.1 第 2 条，实测版，2026-12-09）。运动学 = urdf/gluon_2l6_metal.urdf（PC 原件 sha 855b07ab 导入）。J2 轴高 141.6 / J2→J3 206.6 / J3→J4 173。sign、零点 offset 按 47.1 第 2 条 b 全部留空：47.3 按手拨读数从零标定，不抄旧臂和 PC 预计。47.1 第 2 条 e：六颗 sign / 零点 / EEPROM 限位任何一项没标定，金属臂真机不启动、不进保持。",
+ "gear_ratio": 36.0,
+ "joint_order": [
+  "J1",
+  "J2",
+  "J3",
+  "J4",
+  "J5",
+  "J6"
+ ],
+ "joints": {
+  "J1": {
+   "id": 1,
+   "sn4": "2D55",
+   "model": "QDD-PR60-36",
+   "sign": null,
+   "offset_deg": 0.0,
+   "eeprom_limits_deg": null,
+   "soft_limits_deg": [
+    -135.0,
+    135.0
+   ],
+   "eeprom_speed_limit_out_deg_s": 60.0,
+   "motion_speed_deg_s": 20.0,
+   "motion_accel_time_s": 0.5,
+   "required_current_limit_a": 3.0,
+   "current_check_max_a": 3.5,
+   "zero_date": "",
+   "note": "41.2 §3：预计不反（壳体固定在底座、法兰朝上带臂转，两次抵消）。sign 未核；零位未设。J1 没有机械限位，只受线缆限制。",
+   "sign_checked": false,
+   "safe_limits_deg": [
+    -133.0,
+    133.0
+   ],
+   "_prefill_note": "47.1 b：sign 留空，等 47.3 手拨核方向；52.1 第 3 条：eeprom_limits_deg 清成 null，§7 的设计值放 eeprom_limits_design_deg（只给 47.3 第 4 条取较窄用，门槛不看）",
+   "_calibrated": false,
+   "_calibrated_at": "",
+   "eeprom_limits_design_deg": [
+    -140.0,
+    140.0
+   ]
+  },
+  "J2": {
+   "id": 2,
+   "sn4": "9F2E",
+   "model": "QDD-PR60-36",
+   "sign": null,
+   "offset_deg": 0.0,
+   "eeprom_limits_deg": null,
+   "soft_limits_deg": [
+    -90.0,
+    90.0
+   ],
+   "eeprom_speed_limit_out_deg_s": 60.0,
+   "motion_speed_deg_s": 20.0,
+   "motion_accel_time_s": 0.5,
+   "required_current_limit_a": 6.0,
+   "current_check_max_a": null,
+   "zero_date": "",
+   "note": "41.2 §8：限流改 6 A（探针/空法兰余量约 2×；带爪抓东西之前改 8 A）。容量 = min(额定 22.9, 限流×1.91)，不再按 j2_bracket 取。启动阈值由 j2_bracket 推出：6.5 A（6 A 档）/ 8.5 A（8 A 档）。",
+   "sign_checked": false,
+   "safe_limits_deg": [
+    -88.0,
+    88.0
+   ],
+   "j2_bracket": "6A",
+   "capacity_j2_rated_nm": 22.9,
+   "capacity_j2_kt": 1.91,
+   "_prefill_note": "47.1 b：sign 留空，等 47.3 手拨核方向；52.1 第 3 条：eeprom_limits_deg 清成 null，§7 的设计值放 eeprom_limits_design_deg（只给 47.3 第 4 条取较窄用，门槛不看）",
+   "_calibrated": false,
+   "_calibrated_at": "",
+   "eeprom_limits_design_deg": [
+    -95.0,
+    95.0
+   ]
+  },
+  "J3": {
+   "id": 3,
+   "sn4": "D2C4",
+   "model": "QDD-NE30-36",
+   "sign": null,
+   "offset_deg": 0.0,
+   "eeprom_limits_deg": null,
+   "soft_limits_deg": [
+    -127.0,
+    127.0
+   ],
+   "eeprom_speed_limit_out_deg_s": 60.0,
+   "motion_speed_deg_s": 20.0,
+   "motion_accel_time_s": 0.5,
+   "required_current_limit_a": 8.0,
+   "current_check_max_a": null,
+   "factory_current_limit_a": 8.0,
+   "factory_current_limit_note": "8 A 是出厂值（16.5 A 满量程的 48%），不动",
+   "zero_date": "",
+   "note": "41.2 §3/§7：预计 −1（法兰锁在 F3 上不动、壳体带前臂转）。限位收紧：机械 ±137°、EEPROM ±132°、软件 ±127°、运动中 ±125°。EEPROM 这一轮不写进电机，只记在这里。",
+   "sign_checked": false,
+   "safe_limits_deg": [
+    -125.0,
+    125.0
+   ],
+   "_prefill_note": "47.1 b：sign 留空，等 47.3 手拨核方向；52.1 第 3 条：eeprom_limits_deg 清成 null，§7 的设计值放 eeprom_limits_design_deg（只给 47.3 第 4 条取较窄用，门槛不看）",
+   "_calibrated": false,
+   "_calibrated_at": "",
+   "eeprom_limits_design_deg": [
+    -132.0,
+    132.0
+   ]
+  },
+  "J4": {
+   "id": 4,
+   "sn4": "F1FE",
+   "model": "QDDLite-NE30-36",
+   "sign": null,
+   "offset_deg": 0.0,
+   "eeprom_limits_deg": null,
+   "soft_limits_deg": [
+    -135.0,
+    135.0
+   ],
+   "eeprom_speed_limit_out_deg_s": 60.0,
+   "motion_speed_deg_s": 20.0,
+   "motion_accel_time_s": 0.5,
+   "required_current_limit_a": null,
+   "current_check_max_a": null,
+   "zero_date": "",
+   "note": "47.1 第 2 条 a：机械限位 ±146°，#86 凸块顶 47.2 第 3 条装的打印挡块（用户 2026-12-09 已装完）；EEPROM ±140° 照 §7。sign 留空待 47.3。",
+   "sign_checked": false,
+   "safe_limits_deg": [
+    -133.0,
+    133.0
+   ],
+   "_prefill_note": "47.1 b：sign 留空，等 47.3 手拨核方向；52.1 第 3 条：eeprom_limits_deg 清成 null，§7 的设计值放 eeprom_limits_design_deg（只给 47.3 第 4 条取较窄用，门槛不看）",
+   "_calibrated": false,
+   "_calibrated_at": "",
+   "eeprom_limits_design_deg": [
+    -140.0,
+    140.0
+   ]
+  },
+  "J5": {
+   "id": 5,
+   "sn4": "BB07",
+   "model": "QDDLite-NE30-36",
+   "sign": null,
+   "offset_deg": 0.0,
+   "eeprom_limits_deg": null,
+   "soft_limits_deg": [
+    -135.0,
+    135.0
+   ],
+   "eeprom_speed_limit_out_deg_s": 60.0,
+   "motion_speed_deg_s": 20.0,
+   "motion_accel_time_s": 0.5,
+   "required_current_limit_a": null,
+   "current_check_max_a": null,
+   "zero_date": "",
+   "note": "47.1 a：机械限位 #86/#101 ±145°；EEPROM ±140° 照 §7。sign 留空待 47.3。",
+   "sign_checked": false,
+   "safe_limits_deg": [
+    -133.0,
+    133.0
+   ],
+   "_prefill_note": "47.1 b：sign 留空，等 47.3 手拨核方向；52.1 第 3 条：eeprom_limits_deg 清成 null，§7 的设计值放 eeprom_limits_design_deg（只给 47.3 第 4 条取较窄用，门槛不看）",
+   "_calibrated": false,
+   "_calibrated_at": "",
+   "eeprom_limits_design_deg": [
+    -140.0,
+    140.0
+   ]
+  },
+  "J6": {
+   "id": 6,
+   "sn4": "B5B0",
+   "model": "QDDLite-NE30-36",
+   "sign": null,
+   "offset_deg": 0.0,
+   "eeprom_limits_deg": null,
+   "soft_limits_deg": [
+    -165.0,
+    165.0
+   ],
+   "eeprom_speed_limit_out_deg_s": 60.0,
+   "motion_speed_deg_s": 20.0,
+   "motion_accel_time_s": 0.5,
+   "required_current_limit_a": null,
+   "current_check_max_a": null,
+   "zero_date": "",
+   "note": "41.2 §7：没有机械限位，只受夹爪线限制。sign 未核；零位等夹爪装回再按开合方向设。",
+   "sign_checked": false,
+   "safe_limits_deg": [
+    -163.0,
+    163.0
+   ],
+   "_prefill_note": "47.1 b：sign 留空，等 47.3 手拨核方向；52.1 第 3 条：eeprom_limits_deg 清成 null，§7 的设计值放 eeprom_limits_design_deg（只给 47.3 第 4 条取较窄用，门槛不看）",
+   "_calibrated": false,
+   "_calibrated_at": "",
+   "eeprom_limits_design_deg": [
+    -170.0,
+    170.0
+   ]
+  }
+ },
+ "version": "2026-12-12.1-metal-measured",
+ "expected_count": 6,
+ "gripper_installed": false,
+ "_source": "运动学参数_金属臂.md（23442 B，sha256 84f27914…，实测版）; gluon_2l6_metal.urdf（16441 B，sha256 855b07ab…，实测版）",
+ "machine": "metal",
+ "gravity_drag": {
+  "_comment": "46.1 第 3 条（2026-12-06）：零重力（22.5 重力补偿拖动）的配置，2026-12-06 加。旧臂配置不加这一组。这一节只给 MuJoCo 试验台用，执行器的真机路径、网页、API 都不接它（46.1 第 2 条）；上真臂等 G3 以后 PC 另出任务。",
+  "k": 0.9,
+  "speed_limit_deg_s": 40.0,
+  "limit_margin_deg": 5.0,
+  "reply_timeout_s": 0.3,
+  "current_ratio": 0.8,
+  "active_joints": [
+   "J2",
+   "J3"
+  ],
+  "kt_eff": {
+   "J1": 1.91,
+   "J2": 1.91,
+   "J3": 1.35,
+   "J4": 1.91,
+   "J5": 1.91,
+   "J6": 1.91
+  },
+  "c": {
+   "J1": 0.0,
+   "J2": 0.0,
+   "J3": 0.0,
+   "J4": 0.0,
+   "J5": 0.0,
+   "J6": 0.0
+  },
+  "kt_source": "名义，等 22.2"
+ },
+ "fence_workspace": {
+  "x": [
+   -200.0,
+   600.0
+  ],
+  "y": [
+   -400.0,
+   400.0
+  ],
+  "enabled": false,
+  "note": "41.2 第 9 条：§9 第 4 条，水平围栏 490 照旧；工作区矩形不开"
+ },
+ "fence_bodies": [
+  {
+   "name": "base_B0立柱F1盖环",
+   "link": "base",
+   "p0": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "p1": [
+    0.0,
+    0.0,
+    85.7
+   ],
+   "r": 0.0,
+   "ground": false,
+   "reach": false,
+   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
+   "note": "URDF 底座盒（B0+立柱+F1+盖环）；固定不动，不参加离地检查，参加 490 距离"
+  },
+  {
+   "name": "J1_T1大盘",
+   "link": "link1",
+   "p0": [
+    0.0,
+    0.0,
+    -55.0
+   ],
+   "p1": [
+    0.0,
+    0.0,
+    -47.0
+   ],
+   "r": 75.0,
+   "ground": false,
+   "reach": false,
+   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
+   "note": "URDF link1 的 T1 大盘 Ø150 × 8，origin z = −51（原来写成 +51，54.2 第 10 条改）；跟着 J1 转、固定在底座上，不参加离地检查"
+  },
+  {
+   "name": "J2电机",
+   "link": "link2",
+   "p0": [
+    0.0,
+    0.0,
+    -40.0
+   ],
+   "p1": [
+    0.0,
+    0.0,
+    40.0
+   ],
+   "r": 43.5,
+   "ground": true,
+   "reach": false,
+   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
+   "note": "URDF link2 的 J2 电机盒 + 前后墙 + 马鞍板 + B板 + 脚板 + 轮毂整块（零位 local z −42…+78，中心在 J2 轴上）用沿轴 r = 半对角线 43.5、长 80 的胶囊包住；零位离地 58.1（薄板另算，见下）"
+  },
+  {
+   "name": "J2_薄板",
+   "link": "link2",
+   "p0": [
+    0.0,
+    0.0,
+    -42.0
+   ],
+   "p1": [
+    0.0,
+    0.0,
+    78.0
+   ],
+   "r": 62.0,
+   "ground": false,
+   "reach": false,
+   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
+   "note": "J2 的前后墙/马鞍板/B板/轮毂板（8–16 mm 厚，零位 local z −42…+78）：粗胶囊包它们会把离地压到 17 mm，所以单独一个体、不参加“运动件离地 25 mm”，只参加 490 距离"
+  },
+  {
+   "name": "上臂铝管",
+   "link": "link2",
+   "p0": [
+    0.0,
+    0.0,
+    92.0
+   ],
+   "p1": [
+    0.0,
+    0.0,
+    145.1
+   ],
+   "r": 17.5,
+   "ground": true,
+   "reach": false,
+   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成"
+  },
+  {
+   "name": "J3_NE30",
+   "link": "link2",
+   "p0": [
+    0.0,
+    -33.0,
+    206.6
+   ],
+   "p1": [
+    0.0,
+    61.0,
+    206.6
+   ],
+   "r": 30.0,
+   "ground": true,
+   "reach": false,
+   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
+   "note": "URDF link2 的 J3 电机座（F3/R3/D3 板，y −33…+61）+ link3 的 NE30 圆柱，用一个沿 y、中心 y 14、长 94、r 30 的胶囊包住（54.2 第 10 条补上 R3 板）"
+  },
+  {
+   "name": "前臂铝管",
+   "link": "link3",
+   "p0": [
+    0.0,
+    0.0,
+    36.5
+   ],
+   "p1": [
+    0.0,
+    0.0,
+    136.5
+   ],
+   "r": 17.5,
+   "ground": true,
+   "reach": false,
+   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成"
+  },
+  {
+   "name": "J4_NE30",
+   "link": "link3",
+   "p0": [
+    0.0,
+    -41.3,
+    173.0
+   ],
+   "p1": [
+    0.0,
+    23.5,
+    173.0
+   ],
+   "r": 26.0,
+   "ground": true,
+   "reach": false,
+   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
+   "note": "URDF link3 的 NE30 圆柱，origin (0, −8.9, 173)（54.2 第 10 条补上 y 偏置）"
+  },
+  {
+   "name": "J5_NE30",
+   "link": "link4",
+   "p0": [
+    0.0,
+    79.2,
+    -41.3
+   ],
+   "p1": [
+    0.0,
+    79.2,
+    23.5
+   ],
+   "r": 28.7,
+   "ground": true,
+   "reach": false,
+   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
+   "note": "URDF link4 的 NE30 圆柱，origin (0, 79.2, −8.9)（54.2 第 10 条补上 y 79.2）；半径取 wrist.motor_cylinder_r_mm（#86/#101 = 28.7）"
+  },
+  {
+   "name": "J6_NE30",
+   "link": "link5",
+   "p0": [
+    0.0,
+    -41.3,
+    79.2
+   ],
+   "p1": [
+    0.0,
+    23.5,
+    79.2
+   ],
+   "r": 28.7,
+   "ground": true,
+   "reach": false,
+   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
+   "note": "URDF link5 的 NE30 圆柱，origin (0, −8.9, 79.2)、rpy 翻滚 90° 所以轴沿 y；半径同 J5_NE30"
+  }
+ ],
+ "fence_bodies_note": "52.5 第 3 条 + 54.2 第 10 条：不再手填，改成从金属臂 URDF（855b07ab）的每个 collision 按零位 FK 算出来（tools/fence_bodies_from_urdf.py 生成），一个 collision 一个胶囊；link4、link5 的电机圆柱半径 = wrist.motor_cylinder_r_mm（现在 28.7；v1 装上以后改回 26.1 再重跑 --apply）。底座盒、T1 大盘不参加“运动件离地 25 mm”，但参加 490 水平距离；这一套不参加旧臂那套“每个端点离 J1 轴 ≤480”（41.1：只查手腕 ≤490）。--check 拿 URDF 的 FK 逐件比，不再拿自己的表比。",
+ "tcp_presets_expected": {
+  "flange": 0.0,
+  "probe": 90.0,
+  "gripper_tip": 161.65,
+  "gripper_center": 139.15
+ },
+ "tcp_presets_expected_note": "41.2 第 1 条 / §4：配置里的 L 仍按 40.4 写成探针实测 89.0（PC §4 写的是 90，等 PC 定）",
+ "wrist": {
+  "state": "86_101",
+  "motor_cylinder_r_mm": {
+   "link4": 28.7,
+   "link5": 28.7
+  },
+  "note": "47.1 第 2 条 a：#86、#101 装着期间 J4、J5 电机圆柱半径 28.7；手腕支架 v1 装上后改回 26.1（PC 到时候说）。",
+  "motor_cylinder_r_mm_used_by": "fence.py 的 J5_NE30 / J6_NE30 围栏体（52.5 第 3 条）"
+ },
+ "version_note": "52.5 第 8 条：version / _source 换成实测版（原来还是名义版 2026-12-06.2，/api/state 报的就是它）。",
+ "calibration": {
+  "state": "uncalibrated",
+  "started_at": "",
+  "finished_at": "",
+  "j4_has_stop": true,
+  "j4_has_stop_source": "用户 2026-12-12 说：J4 打印挡块已经装了，走机械限位分支（47.3 第 3 条，±146°）",
+  "j4_has_stop_at": "2026-12-12",
+  "note": "47.1 e / 47.3：sign、零点、EEPROM 限位任何一项空着，金属臂真机不启动、不进保持、拒绝运动，只开放校准工具。52.1 第 3 条：门槛按这里六颗的“47.3 记录”判（sign / 两次手拨一致 / 零点 / offset / EEPROM 写读 / 三层限位）。"
+ }
+}
