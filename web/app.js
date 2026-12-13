@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { TransformControls } from './vendor/TransformControls.js';
-import { nonBlockingConfirm, nbAlert, nbPrompt } from './dialog.js';
+import { nonBlockingConfirm, nbAlert, nbPrompt, spaceMeansStop } from './dialog.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
 const WEB_VERSION = '2026-12-13.48';
@@ -1810,11 +1810,25 @@ window.addEventListener('keydown', (e) => {
       return;
     }
   }
-  if (e.code !== 'Space') return;
+  // 55.1 第 5 条：空格在任何焦点下都是“停”（输入框 / 下拉框里打字除外）。
+  // 原来焦点在按钮上就直接 return：确认框一弹出来焦点就在“确定”上，用户想按停、
+  // 一按空格就确认了设零 / 写限位；鼠标点过的按钮也会被空格再点一次。
+  // 确认框开着时 = 停 + 这个框按“取消”。
+  spaceMeansStop(e, doStop);
+});
+window.addEventListener('keyup', (e) => {
+  // 按钮靠空格的 keyup 触发点击：keydown 上 preventDefault 以后这里也拦一道
+  if (!e || e.code !== 'Space') return;
   const t = document.activeElement && document.activeElement.tagName;
-  if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(t)) return;
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(t)) return;
   e.preventDefault();
-  doStop();
+});
+// 55.1 第 2 条：J1、J6 “这一头条还没绷紧”的勾选状态（面板重画不丢）
+document.addEventListener('change', (e) => {
+  const t = e.target;
+  if (!t || !t.id) return;
+  if (t.id === 'm473-none-plus') M473_NONE.plus = !!t.checked;
+  if (t.id === 'm473-none-minus') M473_NONE.minus = !!t.checked;
 });
 
 $('btn-home').addEventListener('click', async () => {
@@ -2424,6 +2438,9 @@ function renderCalib(c) {
 // ---------------------------------------------------------------------------
 // 47.3 从零完整校准（金属臂；手拨、电机全程零扭矩）
 // ---------------------------------------------------------------------------
+// 55.1 第 2 条：J1、J6 的“这一头条还没绷紧”勾选状态（面板重画不丢；换一颗就清）
+const M473_NONE = { joint: null, plus: false, minus: false };
+
 function render473(c) {
   const m = c.m47 || {};
   const info = m.info || {};
@@ -2431,13 +2448,26 @@ function render473(c) {
   const isEyeball = info.group === 'no_mech';
   const votes = m.sign_votes || [];
   const signChosen = m.sign_chosen;
+  // 55.1 第 2 条：J1、J6 的“这一头条还没绷紧”——点“记”的时候勾着就记成“没绷紧”（那一头用 §7）。
+  // 面板每点一下就重画，勾的状态留在这里；换了一颗就清。
+  const wn = m.wire_none || {};
+  if (M473_NONE.joint !== info.joint) { M473_NONE.joint = info.joint; M473_NONE.plus = false; M473_NONE.minus = false; }
+  const nonePlus = !!(M473_NONE.plus || wn.plus);
+  const noneMinus = !!(M473_NONE.minus || wn.minus);
+  const hasPlus = (m.q_plus !== null && m.q_plus !== undefined) || (isEyeball && nonePlus);
+  const hasMinus = (m.q_minus !== null && m.q_minus !== undefined) || (isEyeball && noneMinus);
   const both = (m.q_plus !== null && m.q_plus !== undefined
-                && m.q_minus !== null && m.q_minus !== undefined);
-  const mid = both ? ((Number(m.q_plus) + Number(m.q_minus)) / 2) : null;
-  const travel = both ? (Number(m.q_plus) - Number(m.q_minus)) : null;
+                && m.q_minus !== null && m.q_minus !== undefined)
+    || (isEyeball && hasPlus && hasMinus);
+  const qPlusNum = (m.q_plus === null || m.q_plus === undefined) ? null : Number(m.q_plus);
+  const qMinusNum = (m.q_minus === null || m.q_minus === undefined) ? null : Number(m.q_minus);
+  const mid = (qPlusNum !== null && qMinusNum !== null) ? (qPlusNum + qMinusNum) / 2 : null;
+  const travel = (qPlusNum !== null && qMinusNum !== null) ? (qPlusNum - qMinusNum) : null;
   const re = m.remeasure || null;
   const lim = m.limits || null;
   const zeroed = !!m.zero_ok || String(c.stage || '').startsWith('zeroed_m47');
+  // 55.1 第 2 条：复核分两步（+10 一次、转回来一次），两次都过才是“复核过了”
+  const verified = !!m.eyeball_verified;
   const reBoth = !!(re && re.q_plus_new !== null && re.q_plus_new !== undefined
                     && re.q_minus_new !== null && re.q_minus_new !== undefined);
   const L = [];
@@ -2487,22 +2517,35 @@ function render473(c) {
       <div class="calib-actions" style="margin-top:6px">
         <button class="btn primary m473-act" data-act="m473_eyeball_zero" ${READONLY || !signChosen ? 'disabled' : ''}>目测设零</button>
       </div>
-      ${(m.eyeball_checks || []).length ? `<div>复核：${(m.eyeball_checks || []).map((x) => `${x.signed_deg}°${x.ok ? '（对）' : '（不对）'}`).join('；')}</div>` : ''}
     </div>`);
+    // 55.1 第 2 条：复核分两步（+10 点一次、转回来点一次），两次都过才算过
+    const checks = m.eyeball_checks || [];
+    const lastChk = checks.length ? checks[checks.length - 1] : null;
+    const expectBack = !!(lastChk && lastChk.kind === 'out' && lastChk.ok);
     L.push(`<div class="calib-note">
-      <b>c. 复核</b>：往正方向转约 10°，屏幕上“乘过 sign 的”应当是 +10 左右；转回来再点“记复核”。
+      <b>c. 复核</b>（两步，55.1 第 2 条）：① 往正方向转约 10°，屏幕上“乘过 sign 的”是 +10 左右，点一次“记复核”；
+      ② 转回来（读数回到 0 附近），再点一次“记复核”。<b>两次都过了才能记两头。</b>
       <div class="calib-actions" style="margin-top:6px">
-        <button class="btn m473-act" data-act="m473_eyeball_check" ${READONLY || !zeroed ? 'disabled' : ''}>记复核（这时应在 +10 附近）</button>
+        <button class="btn m473-act" data-act="m473_eyeball_check" ${READONLY || !zeroed ? 'disabled' : ''}>${expectBack ? '记第 2 次复核（这时应已转回 0 附近）' : '记第 1 次复核（这时应在 +10 附近）'}</button>
       </div>
+      ${checks.length ? `<div>复核：${checks.map((x) => `${x.kind === 'back' ? '转回来' : '出去'} ${x.signed_deg}°${x.ok ? '（对）' : '（不对）'}`).join('；')}${verified ? '　→ <b>复核过了</b>' : '　→ 还没过'}</div>` : '<div class="muted">（还没复核）</div>'}
     </div>`);
+    const qPlusTxt = nonePlus ? `没绷紧（这一头用 §7 ${c.joint === 'J6' ? '170' : '140'}°）` : `${m.q_plus ?? '—'}°`;
+    const qMinusTxt = noneMinus ? `没绷紧（这一头用 §7 ${c.joint === 'J6' ? '170' : '140'}°）` : `${m.q_minus ?? '—'}°`;
+    const cantRec = !signChosen ? '先核方向（a）' : (!zeroed ? '先目测设零（b）' : (!verified ? '先过两步复核（c）' : ''));
     L.push(`<div class="calib-note">
       <b>d. 记两头的线</b>：扶着臂慢慢转到两头（${c.joint === 'J6' ? 'J6 到 ±175°' : 'J1 到 ±150°'}），
-      线开始绷紧就停，点“记 q+ / q−”。<b>J1、J6 不复测、不算 offset</b>（offset = 0）；
+      线开始绷紧就停，点“记 q+ / q−”；转到头线<b>还没绷紧</b>的，先把那一头的“没绷紧”勾上再点。
+      <b>J1、J6 不复测、不算 offset</b>（offset = 0）；
       两头各用“绷紧角 − 10°”和 §7 比取较窄，两边可以不一样（54.1 第 3 条）。
-      <div>q+ = ${m.q_plus ?? '—'}°　q− = ${m.q_minus ?? '—'}°${both ? `　中点 m = ${mid.toFixed(2)}°　两头之和 ${travel.toFixed(2)}°` : ''}</div>
+      ${cantRec ? `<div class="warn" style="margin-top:4px">现在还不能记两头：${cantRec}。</div>` : ''}
+      <div>q+ = ${qPlusTxt}　q− = ${qMinusTxt}${mid !== null ? `　中点 m = ${mid.toFixed(2)}°　两头之和 ${travel.toFixed(2)}°` : ''}</div>
       <div class="calib-actions" style="margin-top:6px">
-        <button class="btn primary m473-act" data-act="m473_plus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q+（正方向那头，线绷紧就停）</button>
-        <button class="btn primary m473-act" data-act="m473_minus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q−（负方向那头）</button>
+        <button class="btn primary m473-act" data-act="m473_plus" ${READONLY || cantRec ? 'disabled' : ''}>记 q+（正方向那头，线绷紧就停）</button>
+        <label style="margin-left:4px"><input type="checkbox" id="m473-none-plus" ${nonePlus ? 'checked' : ''}> 正方向这头条还没绷紧</label>
+        <br>
+        <button class="btn primary m473-act" data-act="m473_minus" ${READONLY || cantRec ? 'disabled' : ''}>记 q−（负方向那头）</button>
+        <label style="margin-left:4px"><input type="checkbox" id="m473-none-minus" ${noneMinus ? 'checked' : ''}> 负方向这头条还没绷紧</label>
       </div>
     </div>`);
   } else {
@@ -2534,7 +2577,8 @@ function render473(c) {
   }
 
   // d. 复测两头（程序读、另存一组）
-  if (zeroed) {
+  // 55.1 第 1 条：J1、J6 不复测、不算 offset——它们的面板上不显示这一块
+  if (zeroed && !isEyeball) {
     L.push(`<div class="calib-note">
       <b>d. 复测两头</b>（47.3 第 3 条 d）：设完零再碰一次两头，同样点“记 q+ / q−（复测）”。
       复测另存一组，不覆盖第一次的。然后点“算 offset 和重复性”。
@@ -2552,12 +2596,12 @@ function render473(c) {
   // 47.3 第 4 条：写三层限位
   L.push(`<div class="calib-note">
     <b>47.3 第 4 条：三层限位</b>（EEPROM / 软件 / 运动中，和 §7 比取较窄的；J3 的 §7 上限是 ±132°）
-    ${lim ? `<div>EEPROM ${lim.eeprom_deg[0]}…${lim.eeprom_deg[1]}°　软件 ${lim.soft_deg[0]}…${lim.soft_deg[1]}°　运动中 ${lim.safe_deg[0]}…${lim.safe_deg[1]}°<br>${(lim.notes || []).join('；')}</div>` : '<div class="muted">（复测完自动算）</div>'}
+    ${lim ? `<div>EEPROM ${lim.eeprom_deg[0]}…${lim.eeprom_deg[1]}°　软件 ${lim.soft_deg[0]}…${lim.soft_deg[1]}°　运动中 ${lim.safe_deg[0]}…${lim.safe_deg[1]}°<br>${(lim.notes || []).join('；')}</div>` : `<div class="muted">（${isEyeball ? '记完两头' : '复测完'}自动算）</div>`}
     <div class="muted">写 EEPROM 换成电机坐标（乘 sign、减 offset）；写前写后各读一次位置，差 ≤0.05° 才过。</div>
     ${c.joint === 'J2' ? `<div>J2 限流：47.3 第 4 条要改成 6 A，<b>要用户先说“换”</b>
       <label style="margin-left:6px"><input type="checkbox" id="m473-j2-6a"> 用户说“换”6 A</label></div>` : ''}
     <div class="calib-actions" style="margin-top:6px">
-      <button class="btn primary m473-act" data-act="m473_write" ${READONLY || !(re && re.ok) ? 'disabled' : ''}>写 EEPROM 限位并回读比对</button>
+      <button class="btn primary m473-act" data-act="m473_write" ${READONLY || !(isEyeball ? (zeroed && verified && hasPlus && hasMinus) : !!(re && re.ok)) ? 'disabled' : ''}>写 EEPROM 限位并回读比对</button>
     </div>
   </div>`);
 
@@ -2627,28 +2671,31 @@ async function calib47Tools(act) {
         qs[n] = s.record ? s.record.q_deg : null;
         await apiPost('/api/calib/abort', {});
       }
-      STATE.calib = Object.assign({}, STATE.calib, {
-        m47: Object.assign({}, (STATE.calib || {}).m47, { park_readings: qs }) });
-      STATE.parkReadings = qs;
-      p47SetText('m47-park-out', '六个位置：' + Object.entries(qs).map(([n, v]) => `${n} ${Number(v).toFixed(3)}°`).join('，'));
-      updateCalib(STATE.calib);
+      // 55.1 第 3 条：读数存在执行器里（/api/calib/m47/start_reading 存的，进 /api/state 的
+      // 快照）；网页不再往 STATE 里塞——applyState 每次（20 Hz）都把 STATE 整个换掉，
+      // 原来放进去的读数下一次推送就没了。这里只显示这一次读到的。
+      p47SetText('m47-park-out', '六个位置：' + Object.entries(qs).map(([n, v]) => `${n} ${v === null ? '读不到' : Number(v).toFixed(3) + '°'}`).join('，')
+        + (Object.values(qs).some((v) => v === null) ? '　（有读不到的：先别保存，重读）' : ''));
+      log('六个位置已读，存在执行器里', 'g');
     } else if (act === 'clear') {
-      STATE.calib = Object.assign({}, STATE.calib, {
-        m47: Object.assign({}, (STATE.calib || {}).m47, { park_readings: null }) });
+      // 55.1 第 3 条：清的是执行器里存的那份
+      const r = await apiPost('/api/calib/m47/park_clear', {});
+      if (r && r.m47) STATE.calib = Object.assign({}, STATE.calib, { m47: r.m47 });
       updateCalib(STATE.calib);
     } else if (act === 'apply') {
+      // 55.1 第 3 条：“算并保存”用执行器自己存的六个读数，不从网页传 q
       const readings = (((STATE.calib || {}).m47 || {}).park_readings) || {};
-      // 54.4 第 5 条：有一颗没读到（null）就不许保存——原来 Number(null) 会变成 0
-      const q = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6'].map((n) =>
-        (readings[n] === null || readings[n] === undefined) ? NaN : Number(readings[n]));
-      if (q.some((x) => !isFinite(x))) {
-        p47SetText('m47-park-out', '六颗都要读到（有一颗是空：先点“读六个位置”，读不到就重读）');
+      const names = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6'];
+      const lack = names.filter((n) => readings[n] === undefined || readings[n] === null
+        || readings[n].q_deg === undefined || readings[n].q_deg === null);
+      if (lack.length) {
+        p47SetText('m47-park-out', '六颗都要读到（还没读到：' + lack.join('、') + '）：先点“读六个位置”，读不到就重读');
         return;
       }
       const h3 = Number((document.getElementById('m47-park-h3') || {}).value);
       const h4 = Number((document.getElementById('m47-park-h4') || {}).value);
       if (!isFinite(h3) || !isFinite(h4)) { p47SetText('m47-park-out', '两头长度都要填'); return; }
-      const r = await apiPost('/api/park/calib47', { q, h3_mm: h3, h4_mm: h4, apply: true });
+      const r = await apiPost('/api/park/calib47', { h3_mm: h3, h4_mm: h4, apply: true });
       const lines = ((r.result || {}).verdict || {}).lines || [];
       p47SetText('m47-park-out', (r.ok ? '已保存。' : '有一条不过：什么都不存。') + '\n' + lines.join('\n'));
       log(r.ok ? '搁架标定已保存' : '搁架标定没过', r.ok ? 'g' : 'b');
@@ -2685,8 +2732,16 @@ async function calib473Act(act) {
       r = await apiPost('/api/calib/m47/measure_sign', {});
     } else if (act === 'm473_plus' || act === 'm473_minus') {
       const which = act === 'm473_plus' ? 'plus' : 'minus';
-      if (!await nonBlockingConfirm(`已经轻轻碰到${which === 'plus' ? '正方向' : '负方向'}的${j.startsWith('J1') || j === 'J6' ? '线（绷紧就停）' : '机械限位'}、手没在压？`)) return;
-      r = await apiPost('/api/calib/m47/measure_limit', { which });
+      const isWire = j.startsWith('J1') || j === 'J6';
+      // 55.1 第 2 条：转到头线还没绷紧的，勾着就记成“没绷紧”（那一头用 §7）
+      const none = isWire && !!(document.getElementById('m473-none-' + which) || {}).checked;
+      const side = which === 'plus' ? '正方向' : '负方向';
+      if (none) {
+        if (!await nonBlockingConfirm(`确认${side}这一头已经转到位（${j === 'J6' ? '±175°' : '±150°'}）、线还没绷紧？\n记成“没绷紧”，这一头按 §7 用。`)) return;
+      } else if (!await nonBlockingConfirm(`已经轻轻碰到${side}${isWire ? '的线（绷紧就停）' : '机械限位'}、手没在压？`)) return;
+      // 55.1 第 1 条：phase 明确传 first（原来不传，后端靠 stage 猜；J1、J6 设零以后会被猜成“复测”）
+      r = await apiPost('/api/calib/m47/measure_limit', { which, phase: 'first', ...(none ? { no_tension: true } : {}) });
+      M473_NONE[which] = false;
     } else if (act === 'm473_re_plus' || act === 'm473_re_minus') {
       const which = act === 'm473_re_plus' ? 'plus' : 'minus';
       if (!await nonBlockingConfirm(`复测：已经轻轻碰到${which === 'plus' ? '正方向' : '负方向'}那头、手没在压？`)) return;

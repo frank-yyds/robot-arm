@@ -53,8 +53,25 @@ export function nonBlockingConfirm(text, cb) {
     row.appendChild(ok);
     box.appendChild(msg);
     box.appendChild(row);
-    ok.focus();
+    // 55.1 第 5 条：不自动把焦点给“确定”（原来 ok.focus()，用户想按停、一按空格就确认了）
   });
+}
+
+// 55.1 第 5 条：空格在任何焦点下都是“停”（只有在输入框 / 下拉框里打字时除外）。
+//   * preventDefault，不让浏览器去点那个带焦点的按钮（鼠标点过的按钮一直带着焦点）；
+//   * 确认框开着时按空格 = 停 + 这个框按“取消”（等确认的那个请求不会发出去）；
+//   * 返回 true 表示这次按键已经当成“停”处理了。
+export function spaceMeansStop(e, doStop) {
+  if (!e || e.code !== 'Space') return false;
+  const el = document.activeElement;
+  const t = el && el.tagName ? String(el.tagName).toUpperCase() : '';
+  if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return false;
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(t) && !(t === 'INPUT' && el.type === 'button')) return false;
+  e.preventDefault();
+  if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+  if (NB_STATE.cur) NB_STATE.cur.close(false);
+  doStop();
+  return true;
 }
 
 // 54.1 第 1 条：alert / prompt 同样不能卡心跳，换成同一个不阻塞的框。
