@@ -1921,14 +1921,15 @@ class Executor:
         except Exception:  # noqa: BLE001
             return bool(self._on_shelf)
         try:
-            tcp = self.robot.tcp(q, self.end_effector, self.tcp_yaw)
+            tcp = self.robot.tcp(q, self.end_effector, self.yaw_deg)
             pts = [tcp[:3, 3]]
             for key in ("tube_points", "shelf_guard_points"):
                 fn = getattr(self.motion, key, None)
                 if fn is not None:
                     try:
-                        for p in fn(q):
-                            pts.append(p)
+                        for row in fn(q):
+                            # shelf_guard_points 给的是 {"xyz": [...], ...}，tube_points 给的是点
+                            pts.append(row["xyz"] if isinstance(row, dict) else row)
                     except Exception:  # noqa: BLE001
                         pass
             return all(self.motion._inside_footprint(p, fp) for p in pts)
