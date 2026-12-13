@@ -3,8 +3,9 @@
 """关节层：配置文件、ID↔SN 核对、使能、参数读写、单位换算。
 
 对外角度一律是“URDF 正方向”的输出端角度：
-    out_deg = sign × 电机位置(电机侧圈数) × 10°/圈 + offset
+    out_deg = sign × 电机位置(电机侧圈数) × 10°/圈 − offset
     target_turns = sign × (q_target − offset) / 10
+（55.4 第 7 条：原来第一行写成“+ offset”，和代码、和 limits_turns（乘 sign、减 offset）都不一致。）
 """
 from __future__ import annotations
 

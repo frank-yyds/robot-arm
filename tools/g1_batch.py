@@ -39,6 +39,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import os
 import json
 import shutil
@@ -688,9 +689,12 @@ class Batcher:
             pass
         return None
 
-    def stop_backlash_from_events(self) -> dict:
+    def stop_backlash_from_events(self, before=None) -> dict:
         """执行器在每次按停后 1.5 s 会记一条 stop_backlash 事件（38.2 定义的回拉 +
-        刹车距离，六颗都有）。这里把它取回来放进报告。mock 直连时直接读执行器对象。"""
+        刹车距离，六颗都有）。这里把它取回来放进报告。mock 直连时直接读执行器对象。
+
+        before（55.3 第 6 条）：按停以前的那一份；取回来的和它一样就是上一次的，不算。
+        """
         last = self.track().get("stop_backlash") or {}
         if self.e is not None:
             # mock 里 _backlash_last 是执行器后台线程过 1.5 s 才写的：等它
@@ -700,6 +704,13 @@ class Batcher:
                 if last:
                     break
                 time.sleep(0.2)
+        elif before:
+            t0 = now_s()
+            while now_s() - t0 < 3.0 and last == before:
+                time.sleep(0.2)
+                last = self.track().get("stop_backlash") or {}
+            if last == before:
+                return {}
         # 52.4 第 4 条：从执行器的结构化字段取，不从中文事件文字里切
         if isinstance(last, dict) and last:
             out = {k: (v.get("backlash_deg") if isinstance(v, dict) else None)
@@ -817,17 +828,30 @@ class Batcher:
             print("\n>>> 停机：请**在网页上勾**三项前提（夹爪里没有东西 / 工作区已清空 /"
                   " 搁架已放好），然后点“停机（18.3）”。脚本不代勾、也不发这条请求；"
                   "你点完以后脚本自动往下看结果。", flush=True)
+            # 55.3 第 1 条：记下提示这一刻的停机 id，只认以后才开始的那一次（上一轮的 parked 不算）
             self.pending_park_manual = True
+            self._park_id0 = (self.park_step() or {}).get("park_id")
             return
         self._post("/api/park", body)
 
     def wait_manual_park(self, timeout: float = 900.0) -> dict:
         """54.3 第 1 条：等用户在网页上点完停机，返回停机结果（超时就报错）。"""
         t0 = now_s()
+        id0 = getattr(self, "_park_id0", None)
+        id_new = None
         while now_s() - t0 < timeout:
             r = self.park_result()
+            # 55.3 第 1 条：先等这一次开始（park_id 变了），再等它的结果
+            if id_new is None:
+                if r.get("park_id") in (None, id0):
+                    time.sleep(0.5)
+                    continue
+                id_new = r.get("park_id")
+            if r.get("park_id") != id_new:
+                raise StopByRule("停机结果的 id 变了", "收尾",
+                                 f"等的是第 {id_new} 次停机，state 里是第 {r.get('park_id')} 次")
             res = str(r.get("park_result") or r.get("phase") or "")
-            if res in ("parked", "catch_failed", "contact_mismatch",
+            if res in ("parked", "catch_failed", "contact_mismatch", "dropped_onto_shelf",
                        "disable_failed", "disable_aborted", "aborted", "error"):
                 return r
             time.sleep(0.5)
@@ -840,6 +864,7 @@ class Batcher:
         pk = (st.get("park") or {})
         step = pk.get("step") or {}
         return {"phase": step.get("phase"), "park_result": step.get("park_result"),
+                "park_id": step.get("park_id"),
                 "contact_z": step.get("contact_z"), "I0": step.get("I0"),
                 "I1": step.get("I1"), "z": step.get("z"), "step": step.get("step"),
                 "disabled": step.get("disabled"), "reason": step.get("reason"),
@@ -1395,6 +1420,9 @@ class G1Runner:
                 self.b.e._backlash_last = None
         except Exception:  # noqa: BLE001
             pass
+        # 55.3 第 6 条：真机（HTTP）下没有对象可清，改成记下“按停以前的那一份”，
+        # 取的时候和它一样就当是上一次的
+        self._bl_before = copy.deepcopy(self.b.track().get("stop_backlash") or None)
         self._trace_start(seconds=45.0)
         total_T = float(sum(float(sg.get("T") or 0) for sg in segs) or 30.0)
         frac_goal = float(self.args.press_at or 0.5)
@@ -1455,7 +1483,7 @@ class G1Runner:
         t_ev = now_s()
         while now_s() - t_ev < 3.0:
             try:
-                ev_back = self.b.stop_backlash_from_events()
+                ev_back = self.b.stop_backlash_from_events(getattr(self, "_bl_before", None))
             except Exception:  # noqa: BLE001
                 ev_back = {}
             if ev_back.get("backlash"):
@@ -1625,8 +1653,10 @@ class G1Runner:
         self.end_batch()
 
     # ---- 收尾：停机回搁架 ----
+    # 55.3 第 7 条：补 disable_failed、dropped_onto_shelf
     PARK_END = ("parked", "catch_failed", "contact_mismatch", "aborted",
-                "disable_aborted", "error", "support_parked")
+                "disable_aborted", "disable_failed", "dropped_onto_shelf", "error",
+                "support_parked")
 
     def finish_park(self):
         """收尾：停机回搁架。
@@ -1637,12 +1667,19 @@ class G1Runner:
         """
         self.begin_batch("收尾 停机回搁架")
         if self.b.e is None:
+            # 55.3 第 2 条：脚本占着控制权时网页的“停机”是灰的——先交出去
+            self.notes.append("收尾停机：控制权先交给网页（真机由用户在网页上点）")
+            self.b.release()
             print("\n>>> 收尾停机：前提三项请**在网页上勾**（脚本不再代勾）；"
-                  "勾好、看过搁架以后在终端输入“继续”", flush=True)
-            try:
-                input("    勾好输入“继续”：")
-            except EOFError:
-                pass
+                  "网页上点“停机”以后脚本自动往下看结果。", flush=True)
+            # 55.3 第 8 条：只收“继续”（EOF、回车都算没确认 → 停）
+            if not self.args.auto_go:
+                try:
+                    ans = input("    看过搁架、可以停了就输入“继续”：").strip()
+                except EOFError:
+                    ans = ""
+                if ans != "继续":
+                    raise StopByRule("用户没有确认收尾停机", "收尾", f"输入的是“{ans}”")
         try:
             # 52.4 第 5 条 + 54.3 第 1 条：真机脚本**不发停机**（前提三项要用户在网页上勾），
             # 只请用户去点、然后脚本看 state；mock 的“网页”就是脚本自己，按下三项。
@@ -1654,7 +1691,10 @@ class G1Runner:
                 self.b.park()
                 self.notes.append("收尾停机：请用户在网页上点（脚本没发这条请求）")
                 res = self.b.wait_manual_park(900.0)
-                self.notes.append(f"停机结果：{res.get('park_result') or res.get('phase')}")
+                # 停机走完（六颗失能）以后脚本再拿回控制权，把报告收完
+                self.b.acquire()
+                self.notes.append(f"停机结果：第 {res.get('park_id')} 次，"
+                                  f"{res.get('park_result') or res.get('phase')}")
                 self.end_batch()
                 if str(res.get("park_result") or res.get("phase")) != "parked":
                     raise StopByRule("收尾停机没成功（臂还在保持，**不要断电**）", "收尾",
@@ -1905,6 +1945,11 @@ def main(argv=None) -> int:
     else:
         try:
             rep = run_hw(args)
+        except KeyboardInterrupt:
+            # 55.3 第 3 条：接 Ctrl-C。脚本停了，执行器照旧保持；停机没成功以前不要断电。
+            print("\n>>> 收到 Ctrl-C：G1 脚本停了。执行器照旧在保持；"
+                  "**不要断电**，先看实物，再决定继续、停机还是扶持停机。", flush=True)
+            return 130
         except SystemExit:
             raise
         except Exception as exc:  # noqa: BLE001

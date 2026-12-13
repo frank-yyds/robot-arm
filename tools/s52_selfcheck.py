@@ -62,7 +62,7 @@ cfgmod.BACKUP_DIR = _TMP_CFG.parent / "backups"
 from arm import executor as exmod                 # noqa: E402
 from arm import gravity, motion as motionmod      # noqa: E402
 from arm.calib import (Calib473, CalibError, calibrate_all_mock,          # noqa: E402
-                       limits_turns, reset_all, write_park_calib_direct)
+                       limits_turns, reset_all)
 from arm.executor import Executor                 # noqa: E402
 from arm.joints import JointBus, load_joint_configs                    # noqa: E402
 from arm.motion import Motion, MotionError         # noqa: E402
@@ -565,7 +565,7 @@ def s52_2() -> None:
     make_calibrated()
     q_hand = [-90.0, 86.0, 4.0, 90.0, 0.0, 0.0]
     try:
-        res = write_park_calib_direct(e, 40.4, 19.6, q=q_hand)
+        res = e.calib.m47.park_calib(q=q_hand, h3_mm=40.4, h4_mm=19.6, apply=True)
     except Exception as exc:  # noqa: BLE001
         import traceback as _tb
         _tb.print_exc()
@@ -582,7 +582,7 @@ def s52_2() -> None:
            and park["auto_park_disabled"] is False)
     check("52.2-7 搁架标定：h 156.0、外形 y −323…−283、park_taught、parked_q 手放、清 contact_j4_z",
           ok7, f"h={park.get('nominal_contact_j4_z')} center={park['shelf']['center']}")
-    res2 = write_park_calib_direct(e, 40.4, 19.6, q=[-93.0, 86.0, 4.0, 90.0, 0.0, 0.0])
+    res2 = e.calib.m47.park_calib(q=[-93.0, 86.0, 4.0, 90.0, 0.0, 0.0], h3_mm=40.4, h4_mm=19.6, apply=True)
     park2 = e.park_cfg
     park_ok2 = abs(float(park2.get("nominal_contact_j4_z") or 0) - 156.0) < 0.1
     check("52.2-7 q1 = −93° 时中线方向用 (cos q1, sin q1)：中心 x 不再恒为 0",
@@ -590,9 +590,9 @@ def s52_2() -> None:
           and abs(park2["shelf"]["rotate_deg"] + 3.0) < 1e-9,
           f"ok={park_ok2} center={park2['shelf']['center']} rotate={park2['shelf']['rotate_deg']} "
           f"h={park2['nominal_contact_j4_z']}")
-    res3 = write_park_calib_direct(e, 60.0, 40.0, q=q_hand)
-    check("52.2-7 判据不过什么都不存", res3["ok"] is False, res3["msg"][:50])
-    write_park_calib_direct(e, 40.4, 19.6, q=q_hand)   # 恢复
+    res3 = e.calib.m47.park_calib(q=q_hand, h3_mm=60.0, h4_mm=40.0, apply=True)
+    check("52.2-7 判据不过什么都不存", res3["ok"] is False, str(res3.get("msg") or (res3.get("result") or {}).get("verdict", {}).get("lines"))[:50])
+    e.calib.m47.park_calib(q=q_hand, h3_mm=40.4, h4_mm=19.6, apply=True)   # 恢复
 
     # ---- 52.2 第 8 条：断电重上电核零点
     from arm.calib import check_zero_after_power

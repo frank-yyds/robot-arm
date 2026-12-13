@@ -227,6 +227,7 @@ class Executor:
                                              {"park_state.json", "disabled_latch.json"}))
         self._stop_ctx: dict = {}
         self._abort_key_seen: tuple | None = None   # 55.2 第 3 条：上一次看到的中止状态
+        self.write_count = 0                         # 55.3 第 5 条：真机写命令总数
         self._backlash_pending: dict | None = None
         self._backlash_last: dict = {}
         self.scripted_stop_log: list[dict] = []
@@ -1212,9 +1213,13 @@ class Executor:
                     and now_t - last_t >= INV_TEMP_EVERY_S):
                 self._inv_temp_at = now_t
                 got = self.bus.read_inverter_temps()
-                if got:
+                # 55.3 第 4 条：{J: None} 是真值，原来照样刷新“最后读到”的时刻，10 s 规则永远不触发。
+                # 至少有一颗读到数才算读到了。
+                if got and any(v is not None for v in got.values()):
                     self.inv_temps = got
                     self._inv_temp_ok_at = now_t
+                elif got:
+                    self.inv_temps = got
         except Exception:  # noqa: BLE001
             pass
 
@@ -1278,10 +1283,21 @@ class Executor:
         except Exception:  # noqa: BLE001
             return {}
 
+    def write_count_total(self):
+        """55.3 第 5 条：写命令总数。真机：总线事件钩子里数的；mock：MockJointBus.writes。"""
+        try:
+            if self.bus is not None and getattr(self.bus, "is_mock", False):
+                return int(getattr(self.bus, "writes", 0))
+        except Exception:  # noqa: BLE001
+            pass
+        return int(getattr(self, "write_count", 0))
+
     def _on_bus_event(self, addr: int, cmd: int, data: bytes, ok):
         """A5：EcbTransport 的写命令钩子。只记写命令，读不回灌记录。"""
         if cmd not in self.WRITE_CMDS:
             return
+        # 55.3 第 5 条：每发一条写命令 +1，进 /api/state（G1“预演期间没有写命令”真机下才核得了）
+        self.write_count = int(getattr(self, "write_count", 0)) + 1
         if self.recorder is None:
             return
         joint = "?"
@@ -2152,6 +2168,8 @@ class Executor:
             },
             "track": dict(self.motion_metrics or {}),
             "inverter_temp": dict(getattr(self, "inv_temps", {}) or {}),
+            # 55.3 第 5 条：执行器发出去的写命令总数（真机每条 +1；mock 用 MockJointBus.writes）
+            "write_count": self.write_count_total(),
             # 54.2 第 11 条：G1 用最近一次读到的值；"连续 10 s 读不到"才停（脚本判）
             "inverter_temp_age_s": (None if not getattr(self, "_inv_temp_ok_at", None)
                                     else round(time.monotonic() - self._inv_temp_ok_at, 2)),
@@ -4138,9 +4156,13 @@ class Executor:
                 self._save_park_state_safe(self.park_state)
             except Exception:  # noqa: BLE001
                 pass
+            # 55.3 第 1 条：每一次停机带一个 id 和开始时刻；脚本只认提示以后才开始的那一次
             self.park_step = {"phase": "moving_pre", "reason": "", "z": None, "step": 0,
                               "I0": None, "I2": None, "I1": None, "contact_z": None,
-                              "disabled": [], "park_result": ""}
+                              "disabled": [], "park_result": "",
+                              "park_id": int((self.park_step or {}).get("park_id") or 0) + 1,
+                              "park_started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                              "park_started_mono": round(time.monotonic(), 3)}
             m.begin_command()      # 整个停机流程一开始就可以被“停”打断
 
         def worker():
@@ -6020,7 +6042,11 @@ class Handler(BaseHTTPRequestHandler):
                         raise MotionError("还没连接")
                     q = []
                     read_raw = calibration.metal()
+                    # 55.4 第 3 条：中途按了停就停在这一颗（看按停时刻是不是在读数开始以后）
+                    _t0 = time.monotonic()
                     for n in EXEC.robot.joint_names:
+                        if float((EXEC._stop_ctx or {}).get("since") or 0.0) >= _t0:
+                            raise MotionError(f"已按停：核零点停在 {n} 以前，没做完；要核就再点一次")
                         if read_raw:
                             # 52.1 第 2 条：只读一次、读完失能，不切位置模式、不给目标
                             # 54.1 第 9 条：比 **q_deg**（parked_q 存的就是 sign·raw − offset）；

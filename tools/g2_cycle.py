@@ -46,8 +46,10 @@ POWER_OFF_WAIT_S = 1800.0   # 断电/上电这两步等用户操作，最多等 
 POWER_ON_WAIT_S = 1800.0
 POSE_C = [0.0, 60.0, 30.0, 0.0, -90.0, 0.0]
 # 52.4 第 1 条：停机结束的几种结果（parked 以外一律停下、不提示断电）
+# 55.3 第 7 条：补 disable_failed（原来缺，会等满 600 s）和 dropped_onto_shelf（就地失能）
 PARK_END = ("parked", "catch_failed", "contact_mismatch", "aborted",
-            "disable_aborted", "error", "support_parked")
+            "disable_aborted", "disable_failed", "dropped_onto_shelf", "error",
+            "support_parked")
 # 52.4 第 9 条：ECB 连续多久没应答才算断电
 ECB_OFF_CONFIRM_S = 10.0
 
@@ -111,6 +113,44 @@ class Cycle:
         print(f"[{time.strftime('%H:%M:%S')}] {text}", flush=True)
         self.out["notes"].append(f"{time.strftime('%H:%M:%S')} {text}")
 
+    # ---------------- 55.3 第 2、8 条：要用户在网页上做的那一步 ----------------
+    def _ask(self, text: str, accept=("继续",)) -> str:
+        """真机下问用户；只收 accept 里的那几个词（EOF、回车、别的都算没确认 → 停）。"""
+        if self.args.mode == "mock" or self.args.auto:
+            return accept[0]
+        try:
+            ans = input("    " + text).strip()
+        except EOFError:
+            ans = ""
+        if ans not in accept:
+            raise RuntimeError(f"用户没有确认（输入的是“{ans}”，要“{'/'.join(accept)}”）：停在这一步")
+        return ans
+
+    def hand_to_web(self, b, what: str) -> None:
+        """55.3 第 2 条：脚本占着控制权时网页的按钮是灰的。要用户在网页上点的那一步，
+        脚本先把控制权交回去（网页刷新一下或点“拿回控制权”就能点）。"""
+        self.log(f"把控制权交给网页：{what}")
+        self.out["notes"].append(f"控制权交给网页：{what}")
+        try:
+            b.release()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"释放控制权失败：{exc}；网页上的按钮点不了") from exc
+
+    def take_back(self, b, what: str) -> None:
+        """用户在网页上做完以后拿回控制权（网页那边先点“只查看”，或者在这里输入“接管”）。"""
+        self._ask(f"网页上“{what}”做完了、网页点了“只查看”（或关掉）以后，输入“继续”：")
+        try:
+            b.acquire()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"拿回控制权失败：{exc}") from exc
+        if not getattr(b, "token", ""):
+            raise RuntimeError("没有拿到控制权：停在这一步")
+        try:
+            b.start_heartbeat_thread()
+        except Exception:  # noqa: BLE001
+            pass
+        self.log("脚本已拿回控制权")
+
     # ---------------- 各步 ----------------
     def step_connect(self, b, first: bool) -> dict:
         """连接真机 + 拿控制权 + 确认使能。"""
@@ -134,7 +174,20 @@ class Cycle:
                 self.out["notes"].append("使能：mock 由脚本按下 confirmed_supported（真机要在网页上点）")
                 b.enable(confirmed_supported=True)
             else:
-                b.enable(confirmed_supported=False)
+                # 55.3 第 2 条：真机下启动由用户在网页上点（脚本不代点）。脚本先交出控制权，
+                # 等网页把启动序列走完，再拿回来。
+                self.out["notes"].append("使能：真机由用户在网页上点（脚本交出控制权，做完再拿回）")
+                if b.token:
+                    self.hand_to_web(b, "请在网页上点“使能”，走完启动序列")
+                t0 = now_s()
+                while now_s() - t0 < 600.0:
+                    st = b.state()
+                    if st.get("startup_done"):
+                        break
+                    time.sleep(0.5)
+                else:
+                    raise RuntimeError("10 分钟内网页上没有完成使能（startup_done 还是假）：停在这一步")
+                self.take_back(b, "使能")
             st = b.state()
         q = [j.get("out_deg") for j in (st.get("joints") or [])]
         return {"connected": st.get("connected"), "q": q,
@@ -176,11 +229,11 @@ class Cycle:
         self.log("执行 18.3 停机（J6→J1 依次失能落到搁架）……")
         print("\n>>> 停机前提三项（夹爪里没有东西 / 工作区已清空 / 搁架已放好）"
               "请在网页上勾好，再在终端输入“继续”", flush=True)
+        id0 = (b.park_step() or {}).get("park_id")
         if self.args.mode != "mock":
-            try:
-                input("    勾好输入“继续”：")
-            except EOFError:
-                pass
+            # 55.3 第 2 条：停机由用户在网页上点（三项也在网页上勾）。脚本先交出控制权。
+            self.hand_to_web(b, "请在网页上勾三项、点“停机”")
+            self._ask("在网页上勾好三项、点“停机”以后，网页点“只查看”，这里输入“继续”：")
         rec: dict = {"phases": []}
         # 姿态 C 那一段还没完全落定（state 里 busy 还在）时停机会被“正在运动，先按停”拒掉；
         # 先等它静下来（最多 20 s）
@@ -195,10 +248,22 @@ class Cycle:
             b.park(prereq={"gripper_empty": True, "workspace_clear": True,
                            "shelf_ready": True})
         else:
-            # 54.3 第 1 条：真机脚本不发停机，请用户在网页上点，然后看 state
+            # 54.3 第 1 条：真机脚本不发停机，用户在网页上点（55.3 第 2 条：控制权已经交出去了）
             self.out["notes"].append("停机：请用户在网页上勾三项、点停机（脚本没发这条请求）")
-            b.park()
-            b.wait_idle(1.0)
+        # 55.3 第 1 条：只认提示以后才开始的那一次停机——等 park_id 变了才算开始
+        t0 = now_s()
+        id_new = id0
+        while now_s() - t0 < 300.0:
+            ps = b.park_step() or {}
+            if ps.get("park_id") not in (None, id0):
+                id_new = ps.get("park_id")
+                break
+            time.sleep(0.2)
+        else:
+            raise ParkNotDone("（没开始）", "提示以后 5 分钟内停机没有开始（park_id 没变）：用户没有点，或者被拒了")
+        if self.args.mode != "mock":
+            self.take_back(b, "停机已经开始")
+        rec["park_id"] = id_new
         t0 = now_s()
         last_phase = None
         # 54.3 第 3 条：`q_before` 不能取姿态 C（停机刚开始时还在 C，和搁架位差 90°）；
@@ -224,9 +289,13 @@ class Cycle:
             if ph in PARK_END:
                 break
             time.sleep(0.2)
-        ps_final = b.park_step()
+        ps_final = b.park_step() or {}
         rec.update({"final_phase": last_phase, "park_result": ps_final.get("park_result"),
                     "park_step": ps_final, "q_before_disable": q_before})
+        # 55.3 第 1 条：结果必须是这一次（park_id 对得上）的；上一轮的 parked 不算
+        if ps_final.get("park_id") != id_new:
+            raise ParkNotDone(last_phase or "（空）",
+                             f"停机结果的 id 是 {ps_final.get('park_id')}，不是这一次的 {id_new}")
         if self.args.mode == "mock":
             q_after = [0.0] * 6
         else:
@@ -303,6 +372,8 @@ class Cycle:
 
     def _park_ok(self, b, rec: dict) -> tuple[bool, str]:
         phase = rec.get("park_result") or rec.get("final_phase")
+        if (rec.get("park_step") or {}).get("park_id") != rec.get("park_id"):
+            return False, "停机结果不是这一次的（park_id 对不上）"
         if phase != "parked":
             return False, f"停机最后一步是 {phase}（不是 parked）"
         ratios = rec.get("I1_over_I0") or {}
@@ -403,12 +474,8 @@ class Cycle:
                  f"park_stop={lat.get('park_stop')}（脚本不删锁存文件）")
         # 52.4 第 9 条：ECB 连续 10 s 没应答以后，等用户确认“已断电”再往下（正对实物断电的人是他）
         if self.args.mode != "mock" and not self.args.auto:
-            try:
-                ans = input("    ECB 连续 10 s 没应答；拉下直流空开以后输入“已断电”：").strip()
-            except EOFError:
-                ans = ""
-            if ans not in ("已断电", "断电", "y", "yes", "Y"):
-                raise RuntimeError("用户没有确认“已断电”：停在断电这一步（臂已经停了，人看着）")
+            # 55.3 第 8 条：只收“已断电”（EOF、回车、别的都算没确认）
+            self._ask("ECB 连续 10 s 没应答；拉下直流空开以后输入“已断电”：", ("已断电",))
             self.log("用户确认已断电")
         return {"power_off_s": round(now_s() - t0, 1), "latch_before": lat}
 
@@ -428,10 +495,8 @@ class Cycle:
                 raise RuntimeError(f"mock 重连失败：{exc}") from None
             return {"power_on_s": 0.0, "mock": True}
         # 52.4 第 9 条：断电 ≥10 s 以后，等用户输入“已上电”，再连 ECB
-        try:
-            input("    断电 ≥10 s、合闸上电以后，在终端输入“已上电”：")
-        except EOFError:
-            pass
+        # 55.3 第 8 条：只收“已上电”；后面还要 ECB 真的应答才算上电
+        self._ask("断电 ≥10 s、合闸上电以后，在终端输入“已上电”：", ("已上电",))
         self.log("请合闸上电（脚本在等 ECB 回来）")
         t0 = now_s()
         nxt = t0 + 30.0
@@ -474,8 +539,27 @@ class Cycle:
             self.out["notes"].append("使能：mock 由脚本按下 confirmed_supported（真机要在网页上点）")
             b.enable(confirmed_supported=True)
         else:
-            b.enable(confirmed_supported=False)
+            # 55.3 第 2 条：真机下由用户在网页上点“使能”（脚本原来发 confirmed_supported=False，
+            # 一定被拒；而且脚本占着控制权，网页按钮是灰的）。
+            self.out["notes"].append("使能：真机由用户在网页上点（脚本交出控制权，做完再拿回）")
+            self.hand_to_web(b, "请在网页上点“使能”（勾“已经断电重上电”），走完启动序列")
+            t0 = now_s()
+            while now_s() - t0 < 600.0:
+                st = b.state()
+                chk = ((st.get("park") or {}).get("check") or {})
+                rec["park_check"] = {"ok": chk.get("ok"), "max_diff_deg": chk.get("max_diff_deg"),
+                                     "reason": chk.get("reason")}
+                if st.get("startup_done"):
+                    break
+                time.sleep(0.5)
+            else:
+                raise RuntimeError("10 分钟内网页上没有完成使能：停在这一步（臂还在搁架上）")
+            self.take_back(b, "使能")
         st = b.state()
+        chk = ((st.get("park") or {}).get("check") or {})
+        rec["park_check"] = {"ok": chk.get("ok"), "max_diff_deg": chk.get("max_diff_deg"),
+                             "reason": chk.get("reason")}
+        self.log(f"启动比对：{rec['park_check']}")
         rec["enabled"] = [j.get("enabled") for j in (st.get("joints") or [])]
         rec["alarms"] = [j.get("error") for j in (st.get("joints") or [])]
         self.log("离开搁架（J2 单独抬到 30° → 收拢点）")
@@ -521,6 +605,17 @@ class Cycle:
         except Exception as exc:  # noqa: BLE001
             rec["error"] = str(exc)
             self.log(f"第 {i} 轮失败：{exc}")
+            # 55.3 第 3 条：没走到“已断电”就失败的，臂可能还在保持 → **不要断电**
+            if "power_off" not in rec["steps"]:
+                rec["no_power_off"] = True
+                msg = (f"第 {i} 轮停在这一步：{exc}。臂可能还在保持，**不要断电**；"
+                       "请用户看一眼实物，再决定重新停机 / 扶持停机")
+                print(f"\n>>> {msg}", flush=True)
+                self.log(msg)
+                try:
+                    b._post("/api/msg", {"msg": msg})
+                except Exception:  # noqa: BLE001
+                    pass
         rec["wall_s"] = round(now_s() - t0, 1)
         return rec
 
@@ -532,6 +627,8 @@ class Cycle:
         if self.args.mode != "mock" and self.args.auto:
             raise RuntimeError("真机下不能用 --auto：它会跳过“已断电”“已上电”和 30 s 静置")
         b = self.batcher()
+        # 55.3 第 8 条：第 1 次循环之前先要一句“开始”（mock / --auto 不问）
+        self._ask("真机 G2 要开始了：人坐在直流空开旁、看清楚臂周围了，输入“开始”：", ("开始",))
         try:
             for i in range(1, int(self.args.cycles) + 1):
                 self.log(f"===== 第 {i}/{self.args.cycles} 轮 =====")
@@ -542,6 +639,12 @@ class Cycle:
                     break
             else:
                 self.out["result"] = "完成"
+        except KeyboardInterrupt:
+            # 55.3 第 3 条：接 Ctrl-C。脚本停了，执行器照旧保持；没断电成功以前不要断电。
+            self.out["result"] = "用户按了 Ctrl-C（脚本停了）"
+            self.out["notes"].append("Ctrl-C：脚本停了。执行器照旧在保持；停机没成功以前**不要断电**")
+            print("\n>>> 收到 Ctrl-C：脚本停了。执行器照旧保持；"
+                  "还没确认“已断电”的，**不要断电**，先看实物。", flush=True)
         finally:
             try:
                 b.stop_heartbeat_thread()
@@ -597,7 +700,11 @@ def main(argv=None) -> int:
                     help="不等回车、静置不真等 30 s（自检用）")
     ap.add_argument("--out", default="")
     args = ap.parse_args(argv)
-    rep = Cycle(args).run()
+    try:
+        rep = Cycle(args).run()
+    except KeyboardInterrupt:
+        print("\n>>> 收到 Ctrl-C：脚本停了（还没开始动臂）。", flush=True)
+        return 130
     out = Path(args.out) if args.out else ROOT / "runs" / \
         f"{time.strftime('%Y%m%d_%H%M%S')}_g2"
     out.mkdir(parents=True, exist_ok=True)

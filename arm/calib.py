@@ -1012,8 +1012,14 @@ class Calib473:
         return self.sign_chosen
 
     def _out(self, raw_deg: float, sign: int | None = None, offset: float = 0.0) -> float:
+        """乘过 sign 的读数（offset 默认 0：47.3 里 offset 只来自这一颗这一次的复测）。
+
+        55.4 第 1 条：sign 没定就拒绝，不再当成 +1。
+        """
         s = self.sign_chosen if sign is None else sign
-        return (1 if s is None else int(s)) * raw_deg + offset
+        if s is None:
+            raise CalibError("还没核方向（sign 没定），读数不能当 +1 算：先做 47.3 第 3 条 a")
+        return int(s) * raw_deg + offset
 
     def reset_joint(self, j4_has_stop: bool | None = None):
         with self.lock:
@@ -1172,10 +1178,10 @@ class Calib473:
                 raise CalibError(
                     f"{j} 还没设零并过复核：先“目测设零”，再往正方向转约 +10° 点一次、"
                     "转回来点一次，两次都过了才能记两头")
-            cfg = load_joint_configs().get(self.s.joint)
-            # 两头读数用“乘过 sign 的读数 − offset”（offset 之前是 0，复测以后才是算出来的）
-            off = (cfg.offset_deg if cfg is not None else 0.0) or 0.0
-            val = self._out(self._raw_out(), self.sign_chosen, -off)
+            # 55.4 第 6 条：两头读数 = sign × 原始读数，**不**减配置里的 offset
+            # （原来减了，复测重做时把 re["offset_deg"] 置 0 不起作用；47.3 里 offset 只来自
+            #   这一颗这一次的复测，设零以后读数本身就是减过 offset 的关节角）
+            val = self._out(self._raw_out(), self.sign_chosen)
             stage = self.s.stage or ""
             # 57.3 第 3 条：J2–J5 设零（zero_ok）以后，phase="auto" 一律当复测，不看 stage
             # （原来只认 stage 里有 "remeasur" / "zeroed_m47"，stage 是 error 这类时 auto 会记进第一组）。
@@ -1765,8 +1771,8 @@ class Calib473:
         """记当前 q 读数（零扭矩）。搁架标定（47.3 第 5 条）就靠这个记六个读数。"""
         with self.lock:
             raw = self._raw_out()
-            cfg = load_joint_configs()[self.s.joint]
-            q = self._out(raw, cfg.sign, -float(cfg.offset_deg or 0.0))
+            # 55.4 第 1 条 / 第 6 条：按这一颗已核的 sign 算，不按配置里的（可能还是空的）sign
+            q = self._out(raw, self.sign_chosen)
             row = {"at": _now(), "joint": self.s.joint, "label": label,
                    "raw_out_deg": _r2(raw), "q_deg": _r3(q)}
             if extra:
@@ -2124,74 +2130,8 @@ def _patch_calibration_record(joint: str, **kw) -> None:
     tmp.replace(path)
 
 
-def write_park_calib_direct(executor, h3_mm: float, h4_mm: float,
-                            q: list | None = None) -> dict:
-    """52.2 第 7 条：网页“标定搁架”入口的直接实现。
-
-    - q 不给：依次对六颗做零扭矩读一次位置（不使能也能读；真机 uPD 断电也能读），
-      读完就失能，**不进位置模式**；
-    - 用户输两头长度（H3 那头、H4 那头）；
-    - 当场算、判、存（存的东西见 Calib473.park_calib → _write_park：poses.park、
-      park_taught、parked_q“手放”、名义接住高度、搁架外形、清掉 contact_j4_z）；
-    - --arm old 时拒绝（52.2 第 7 条）。
-    """
-    _assert_metal_config()
-    ex = executor
-    if q is None:
-        if ex.bus is None:
-            raise CalibError("还没连接：先连上（mock 或真机）")
-        q = []
-        for n in ex.robot.joint_names:
-            mm = ex.bus.motors.get(n)
-            p = mm.pos_turns(timeout=0.25, retries=2) if mm is not None else None
-            if p is None:
-                raise CalibError(f"{n} 读不到位置（零扭矩读一次）")
-            q.append(float(p) * DEG_PER_MOTOR_TURN)
-    res = park_calib_mod.compute_park(q, float(h3_mm), float(h4_mm))
-    if not res["verdict"]["ok"]:
-        return {"ok": False, "result": res,
-                "msg": "搁架标定有一条判据不过：什么都不存\n" + "\n".join(res["verdict"]["lines"])}
-    path = Path(cfgmod.CONFIG_DIR) / "park.json"
-    base = json.loads(path.read_text(encoding="utf-8"))
-    poses = dict(base.get("poses") or {})
-    poses["park"] = [round(float(q[0]), 4), round(float(q[1]), 4),
-                     round(float(q[2]), 4), 90.0, 0.0, 0.0]
-    base["poses"] = poses
-    base["park_taught"] = True
-    base["park_taught_at"] = _now()
-    base["park_taught_source"] = "47.3 第 5 条 e：手放读数（用户把臂放到搁架上）"
-    base["park_side"] = -1 if float(q[0]) < 0 else 1
-    base["parked_q"] = {"q": [round(float(v), 4) for v in q],
-                        "source": "手放（47.3 第 5 条 a）", "ts": _now()}
-    base["nominal_contact_j4_z"] = res["seat_j3_axis_z"]
-    base["nominal_contact_j4_z_source"] = "47.3 第 5 条 e：用臂标定的接住高度"
-    base["contact_j4_z"] = None
-    base["contact_j4_z_at"] = ""
-    sh = dict(base.get("shelf") or {})
-    sh.update({"height": res["top_z"], "center": res["center"],
-               "u_floor_z": res["u_floor_z"], "seat_axis_z": res["seat_j3_axis_z"],
-               "rotate_deg": res.get("rotate_deg", 0.0),
-               "place_lines": {"center_x": res["center"][0],
-                               "end_faces_y": [res["y_range_mm"][0], res["y_range_mm"][1]]},
-               "_calibrated_47_3": True,
-               "_source": "47.3 第 5 条 e：用臂标定（q1…q6 手放读数 + 两头长度）"})
-    base["shelf"] = sh
-    base["auto_park_disabled"] = False
-    base["auto_park_disabled_reason"] = ("47.1 第 2 条 f / 52.3 第 4 条：搁架标定完以后，"
-                                         "空闲 10 分钟回零位等待（金属臂）")
-    tmp = path.with_suffix(".json.tmp")
-    cfgmod.guard_write(path)      # 54.1 第 10 条：自检不许写真配置
-    tmp.write_text(json.dumps(base, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
-    ex.park_cfg = base
-    try:
-        ex._log_cfg_write("park.json", "parked_q / nominal_contact_j4_z / poses.park",
-                          None, poses.get("park"), "47.3 第 5 条 搁架标定")
-    except Exception:  # noqa: BLE001
-        pass
-    return {"ok": True, "result": res, "park": str(path)}
-
-
+# （55.4 第 7 条：这里原来有 write_park_calib_direct——读原始读数、不乘 sign，只有 s52 自检在用，
+#   已删。搁架标定只走 Calib473.park_calib / park_calib47()。）
 
 def calibrate_all_mock(j4_has_stop: bool = True) -> dict:
     """52.6 第 1 条：在**临时目录里的配置**上，用 47.3 工具自己的写盘函数生成一份“已标定”。

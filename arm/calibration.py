@@ -147,11 +147,17 @@ def record_missing(raw: dict | None = None) -> dict[str, list[str]]:
             if (cur.get("offset_deg") is not None
                     and abs(float(cur["offset_deg"]) - float(rec["offset_deg"])) > 1e-6):
                 miss.append("记录里的 offset 和配置不一致")
-            el = cur.get("eeprom_limits_deg")
-            if el and rec.get("eeprom_limits_deg") and len(el) == 2:
-                if (abs(float(el[0]) - float(rec["eeprom_limits_deg"][0])) > 0.01
-                        or abs(float(el[1]) - float(rec["eeprom_limits_deg"][1])) > 0.01):
-                    miss.append("记录里的 EEPROM 限位和配置不一致")
+            # 55.4 第 4 条：配置里那一项是空的也算不一致（原来跳过）；软限位、运动中限位也比
+            for label, ck, rk in (("EEPROM 限位", "eeprom_limits_deg", "eeprom_limits_deg"),
+                                  ("软限位", "soft_limits_deg", "soft_limits_deg"),
+                                  ("运动中限位", "safe_limits_deg", "safe_limits_deg")):
+                cv, rv = cur.get(ck), rec.get(rk)
+                if not (isinstance(cv, (list, tuple)) and len(cv) == 2):
+                    miss.append(f"配置里没有{label}（{ck}）")
+                elif isinstance(rv, (list, tuple)) and len(rv) == 2:
+                    if (abs(float(cv[0]) - float(rv[0])) > 0.01
+                            or abs(float(cv[1]) - float(rv[1])) > 0.01):
+                        miss.append(f"记录里的{label}和配置不一致")
         except Exception as exc:  # noqa: BLE001
             miss.append(f"比对配置失败：{exc}")
         out[n] = miss

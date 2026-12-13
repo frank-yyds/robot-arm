@@ -2295,6 +2295,13 @@ function updateCalibLive(c) {
   set('calib-batt', `${batt} V · ${err}`);
   set('calib-mode', `${c.mode ?? '—'} · ${c.current_a ?? '—'} A`);
   set('calib-stage', calibStageText(c));
+  // 55.4 第 5 条：“读数 − m”和“乘过 sign 的读数”要实时显示（原来这两个 span 只在重画时更新）
+  const m = c.m47 || {};
+  const rawNow = (m.raw_now_deg === null || m.raw_now_deg === undefined) ? '—' : Number(m.raw_now_deg).toFixed(2);
+  const signedNow = (m.signed_now_deg === null || m.signed_now_deg === undefined)
+    ? '—' : Number(m.signed_now_deg).toFixed(2);
+  set('m473-raw', rawNow);
+  set('m473-signed', signedNow);
 }
 
 $('calib-body').addEventListener('change', (e) => {
@@ -2681,7 +2688,11 @@ async function calib47Tools(act) {
       if (!await nonBlockingConfirm('读六个位置：会一颗一颗零扭矩使能（电流模式 0 A）、读一次、失能。\n\n'
         + '先确认：臂已放稳在搁架上（或者已经用手扶住），周围没有东西挡着。继续？')) return;
       const qs = {};
+      // 55.4 第 3 条：中途按了停（空格 / 停按钮）就停在这一颗，不再往下读
+      const stopKey0 = JSON.stringify(STATE.last_stop || null);
+      let stoppedAt = '';
       for (const n of ['J1', 'J2', 'J3', 'J4', 'J5', 'J6']) {
+        if (JSON.stringify(STATE.last_stop || null) !== stopKey0) { stoppedAt = n; break; }
         await apiPost('/api/calib/m47/prepare', { joint: n, confirmed_supported: true });
         const s = await apiPost('/api/calib/m47/start_reading', { joint: n });
         qs[n] = s.record ? s.record.q_deg : null;
@@ -2691,8 +2702,9 @@ async function calib47Tools(act) {
       // 快照）；网页不再往 STATE 里塞——applyState 每次（20 Hz）都把 STATE 整个换掉，
       // 原来放进去的读数下一次推送就没了。这里只显示这一次读到的。
       p47SetText('m47-park-out', '六个位置：' + Object.entries(qs).map(([n, v]) => `${n} ${v === null ? '读不到' : Number(v).toFixed(3) + '°'}`).join('，')
+        + (stoppedAt ? `　（读到一半按了停：停在 ${stoppedAt} 以前，没读完；先别保存）` : '')
         + (Object.values(qs).some((v) => v === null) ? '　（有读不到的：先别保存，重读）' : ''));
-      log('六个位置已读，存在执行器里', 'g');
+      log(stoppedAt ? `读六个位置中途按了停：停在 ${stoppedAt} 以前` : '六个位置已读，存在执行器里', stoppedAt ? 'b' : 'g');
     } else if (act === 'clear') {
       // 55.1 第 3 条：清的是执行器里存的那份
       const r = await apiPost('/api/calib/m47/park_clear', {});
@@ -2716,6 +2728,9 @@ async function calib47Tools(act) {
       p47SetText('m47-park-out', (r.ok ? '已保存。' : '有一条不过：什么都不存。') + '\n' + lines.join('\n'));
       log(r.ok ? '搁架标定已保存' : '搁架标定没过', r.ok ? 'g' : 'b');
     } else if (act === 'zero') {
+      // 55.4 第 3 条：先让用户确认“臂在搁架上”（要一颗一颗零扭矩使能读位置）
+      if (!await nonBlockingConfirm('核零点：会一颗一颗零扭矩使能（电流模式 0 A）、读一次、失能，'
+        + '和 47.3 第 5 条的“手放”读数逐颗比。\n\n先确认：臂现在正放在搁架上、周围没有东西挡着。继续？')) return;
       const r = await apiPost('/api/calib/m47/check_zero', {});
       p47SetText('m47-zero-out', (r.ok ? '过：' : '不过：') + '最大差 '
         + r.max_diff_deg + '°（限 ' + r.tol_deg + '°）；'
@@ -2780,10 +2795,11 @@ async function calib473Act(act) {
       r = await apiPost('/api/calib/m47/remeasure', {});
     } else if (act === 'm473_write') {
       const j2 = document.getElementById('m473-j2-6a');
-      if (j === 'J2' && !(j2 && j2.checked)) {
-        nbAlert('J2 限流 6 A 要先问用户；用户说“换”再勾上那一项。没勾的话 J2 的限流不改，只写限位。');
-      }
-      if (!await nonBlockingConfirm('写 EEPROM 限位（换成电机坐标）并回读比对？')) return;
+      // 55.4 第 2 条：这句提示原来用 nbAlert，马上被下一个确认框盖掉——写进确认框里
+      const j2Note = (j === 'J2' && !(j2 && j2.checked))
+        ? '\n\n注意：J2 限流 6 A 要先问用户；用户说“换”再勾上那一项。没勾的话 J2 的限流不改，只写限位。'
+        : (j === 'J2' ? '\n\n注意：勾了“用户说换”，这一次会把 J2 的限流改成 6 A（带夹爪抓东西前要再改 8 A）。' : '');
+      if (!await nonBlockingConfirm('写 EEPROM 限位（换成电机坐标）并回读比对？' + j2Note)) return;
       r = await apiPost('/api/calib/m47/write_limits', { j2_6a: !!(j2 && j2.checked) });
     }
     if (r && r.calib) {
