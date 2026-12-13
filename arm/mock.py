@@ -299,8 +299,8 @@ class MockJointBus:
         still_on = self.still_enabled()
         if still_on:
             raise StartupRefused(
-                "还有 " + "、".join(still_on) + " 在保持：请用户扶住臂，点“全部失能”"
-                "（或者断电），再启动")
+                "还有 " + "、".join(still_on) + " 在保持：请用户扶住臂 → 点“全部失能” → "
+                "拉空开断电 ≥10 s → 上电 → 再启动")
         if self.disabled_latch:
             if not power_cycle_confirmed:
                 self.enable_refused_log.append("latch")
@@ -332,7 +332,7 @@ class MockJointBus:
         self.enabled = True
         self.startup_done = True
         self._ever_enabled = True
-        # 52.3 第 3 条：启动成功 = 六颗又都在保持里，park_stop 标记这时才清掉
+        # 54.2 第 3 条：park_stop 标记在启动序列走完、成功以后才清（和 JointBus 一致）
         self.park_stop_latch = False
         self.park_stop_at = None
         self.park_stop_reason = ""
@@ -370,10 +370,9 @@ class MockJointBus:
             raise StartupRefused("全部失能要二次确认")
         self.enabled = False
         self.startup_done = False
-        # 52.3 第 3 条：全部失能 = 正常停机的一种，不置真锁存（和 JointBus 一致）
-        self.park_stop_latch = True
-        self.park_stop_at = time.strftime("%Y-%m-%dT%H:%M:%S")
-        self.park_stop_reason = f"全部失能（{reason or '用户'}）"
+        # 54.2 第 3 条：和 JointBus 一致——紧急全部失能 / 扶持停机 / 通信中断失能
+        # 都置 27.2 第 3 条的真锁存（要断电 ≥10 s、重新上电才能再启动）。
+        self.latch_disabled(reason or "全部失能")
         return True
 
     def try_takeover(self):

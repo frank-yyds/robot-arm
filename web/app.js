@@ -1096,7 +1096,9 @@ function updateUI(s) {
   const busy = s.motion && s.motion.busy;
   const dragActive = !!(s.drag && s.drag.active);
   const stale = !!s.config_stale;
-  // 39.x：正常停机（park_stop）之后可以直接“使能”重走启动序列，不用断电
+  // 39.x / 54.2 第 3 条：只有**正常停机走完**（park_stop、没有真锁存）可以直接“使能”
+  // 重走启动序列；紧急全部失能 / 扶持停机 / 通信中断失能 / 停机中途中止都置了真锁存，
+  // 要拉空开断电 ≥10 s、重新上电、勾“已经断电重上电”才能启动。
   const latS = s.disabled_latch || {};
   const parkStopOnly = !!latS.park_stop && !latS.disabled_latch;
   $('btn-enable').disabled = !s.connected || !owner || s.startup_done || busy || dragActive || stale;
@@ -1104,8 +1106,8 @@ function updateUI(s) {
   if (psNote) {
     if (parkStopOnly && !s.startup_done) {
       psNote.style.display = 'block';
-      psNote.textContent = '刚才是正常停机：可以直接点“使能”重新走一遍启动序列（不用断电），'
-        + '或者点“离开搁架”后继续。';
+      psNote.textContent = '刚才是正常停机（六颗按停机流程失能、回读都是失能）：'
+        + '可以直接点“使能”重新走一遍启动序列（不用断电），或者点“离开搁架”后继续。';
     } else {
       psNote.style.display = 'none';
     }

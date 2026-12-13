@@ -1665,13 +1665,24 @@ class Executor:
                     return
             except Exception:  # noqa: BLE001
                 return
-            if self._on_shelf or not getattr(self.bus, "startup_done", False):
+            # 54.2 第 1 条：`_on_shelf` 靠不住（离开搁架预演就清、停机失败以后不置），
+            # 改成按位置判；六颗失能着的也不动（读不到可靠位置，不能自己动）。
+            disabled = not getattr(self.bus, "startup_done", False)
+            on_shelf = False
+            if not disabled:
+                try:
+                    on_shelf = self._on_shelf_by_position(self.motion.read_q())
+                except Exception:  # noqa: BLE001
+                    on_shelf = False
+            if disabled or on_shelf:
                 limit = float(getattr(self, "idle_park_s", 600.0) or 600.0)
                 if time.monotonic() - getattr(self, "_last_op_at",
                                               time.monotonic()) >= limit:
                     self._idle_triggered = True
-                    self.msg = "空闲 10 分钟：臂在搁架上（失能着），不做动作"
+                    self.msg = ("空闲 10 分钟：臂在搁架上（失能着），不做动作" if on_shelf
+                                else "空闲 10 分钟：六颗失能着，不做动作")
                     self._idle_log("idle_on_shelf", self.msg)
+                    self._idle_report(self.msg)
                 return
         if not getattr(self.bus, "startup_done", False):
             return
@@ -1760,11 +1771,24 @@ class Executor:
                 pass
 
     def _idle_go_home(self) -> None:
-        """52.3 第 4 条：金属臂空闲到点 → 一步规划回零位（25% 速度），过力矩预检、
-        围栏、路径碰撞；到了就保持、不失能、报警。规划或预检不过就原地保持 + 报警。
+        """52.3 第 4 条 + 54.2 第 1 条：金属臂空闲到点 → 回零位保持（25% 速度）。
 
-        （自动停机回搁架要等 G2 过了、PC 说了才改回来，见 47.6 第 3 条。）
+        54.2 第 1 条改的四件事：
+        * **不自己恢复**：中止/报警/保持失效/停机异常时只报警、原地保持（出口只有
+          16.4 第 7 条那三个）；原来会自己 recover()、还会悄悄清报警码；
+        * **先降速再规划**（原来先规划、后降速，比例没生效）；
+        * 走 `_apply_shelf_guard`（臂在搁架上方时先抬 J2）+ 围栏 + 力矩预检 + 路径碰撞；
+        * 只在这几样都满足时才动：已标定、park_result 不是失败类、TCP 和管子都在搁架
+          判定区外且离搁架上沿 ≥ 30 mm、路线过得了上面那几道检查。
+        "报警"要真报：网页横幅 + 事件；到了零位也报一次。
         """
+        why = self._idle_home_blocked_reason()
+        if why:
+            text = f"空闲 10 分钟：不动（{why}），原地保持、没有失能"
+            self.msg = text
+            self._idle_log("idle_blocked", text)
+            self._idle_report(text)
+            return
         text = "空闲 10 分钟：回零位保持（25% 速度；金属臂，G2 之前不回搁架）"
         self.msg = text
         self._idle_log("idle_auto_home", text)
@@ -1773,24 +1797,23 @@ class Executor:
             self._idle_running = True
             prev = self.speed_scale
             try:
-                if self.motion and self.motion.status.get("phase") in (
-                        "aborted", "error", "stopping"):
-                    self.recover()
                 m = self.motion
-                q0 = m.read_q()
-                segs = m.plan_joint_move([0.0] * 6, descend=False,
-                                         label="空闲回零位")
+                # 54.2 第 1 条：先降速，再规划（规划时用的是这个比例）
                 self.speed_scale = min(0.25, prev)
                 m.speed_scale = self.speed_scale
+                q0 = m.read_q()
+                segs = self._guarded_segments([0.0] * 6, "空闲回零位")
                 m.begin_command()
                 m.execute(segs, preview=False, clear_stop=True)
                 self.msg = ("空闲 10 分钟：已回零位并保持（没有失能）；"
                             "请看一眼臂是不是竖在零位附近")
                 self._idle_log("idle_home_done", self.msg)
+                self._idle_report(self.msg)
             except Exception as exc:  # noqa: BLE001
                 self.msg = (f"空闲 10 分钟：回零位没做成（{exc}），原地保持、没有失能、"
                             "报警；请看一眼")
                 self._idle_log("idle_blocked", self.msg)
+                self._idle_report(self.msg)
             finally:
                 self.speed_scale = prev
                 if self.motion:
@@ -1798,6 +1821,84 @@ class Executor:
                 self._idle_running = False
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _idle_report(self, text: str) -> None:
+        """54.2 第 1 条：空闲动作要真"报警"——网页横幅（self.msg 已经写了）+ 一条事件。"""
+        try:
+            if self.recorder:
+                self.recorder.command("idle_alarm", text)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self.session:
+                self.session.event("idle_alarm", text)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _idle_home_blocked_reason(self) -> str | None:
+        """54.2 第 1 条：空闲回零位前面那几道前提，任一条不满足就只报警、不动。"""
+        if not self.calibrated()[0]:
+            return "还没标定完"
+        # 中止 / 报警 / 保持失效：只报警，不自己恢复
+        try:
+            ph = (self.motion.status or {}).get("phase") if self.motion else "idle"
+        except Exception:  # noqa: BLE001
+            ph = "idle"
+        if ph in ("aborted", "error", "stopping"):
+            return f"现在是 {ph}（中止/异常以后不自动恢复）"
+        if self.hold_failure:
+            return "保持失效"
+        if self.park_active or (self._park_thread and self._park_thread.is_alive()):
+            return "停机还在走"
+        # 停机结果是失败类：臂可能在导入斜面上，不能自己动
+        res = str((self.park_step or {}).get("park_result")
+                  or (self.park_step or {}).get("phase") or "")
+        if res in ("catch_failed", "contact_mismatch", "disable_failed",
+                   "disable_aborted", "aborted", "error"):
+            return f"上一次停机结果是 {res}"
+        # 在搁架上（按位置判，不靠 _on_shelf 标记）：不动
+        try:
+            q = self.motion.read_q() if self.motion else None
+            if q and self._on_shelf_by_position(q):
+                return "臂在搁架上（按位置判）"
+        except Exception:  # noqa: BLE001
+            pass
+        # 离搁架上沿 ≥ 30 mm
+        try:
+            if self.motion and self.motion.shelf_overhead(self.motion.read_q())["over"]:
+                return "臂在搁架判定区上方，路线过不了搁架保护"
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+    def _on_shelf_by_position(self, q: list) -> bool:
+        """54.2 第 1 条：`_on_shelf` 按位置判——TCP 和管子都在判定区里就算在搁架上。"""
+        try:
+            fp = self.motion.shelf_footprint(self.park_config())
+        except Exception:  # noqa: BLE001
+            return bool(self._on_shelf)
+        try:
+            tcp = self.robot.tcp(q, self.end_effector, self.tcp_yaw)
+            pts = [tcp[:3, 3]]
+            for key in ("tube_points", "shelf_guard_points"):
+                fn = getattr(self.motion, key, None)
+                if fn is not None:
+                    try:
+                        for p in fn(q):
+                            pts.append(p)
+                    except Exception:  # noqa: BLE001
+                        pass
+            return all(self.motion._inside_footprint(p, fp) for p in pts)
+        except Exception:  # noqa: BLE001
+            return bool(self._on_shelf)
+
+    def _guarded_segments(self, q_target: list, label: str) -> list[dict]:
+        """54.2 第 1 条：规划 + 搁架保护 + 围栏 + 力矩预检 + 路径碰撞，过不了就抛。"""
+        m = self.motion
+        q0 = [float(v) for v in m.read_q()]
+        segs = m.plan_joint_move(list(q_target), q_from=q0, descend=False, label=label)
+        segs, _guard = self._apply_shelf_guard(m, segs, q0, list(q_target), label)
+        return segs
 
     def state(self) -> dict:
         with self._lock:
@@ -2913,7 +3014,17 @@ class Executor:
             self.hold["warn"] = ""
 
     def _park_check(self, q) -> dict:
+        # 54.2 第 2 条：`park_state.json` 里没有时，用 47.3 第 5 条存在 park.json 里的
+        # `parked_q`（“手放”）。原来只读 park_state.json，47.4 第 1 条的启动比对
+        # 一直被跳过。
         parked = (self.park_state or {}).get("parked_q")
+        source = "park_state.json"
+        if not parked:
+            try:
+                parked = _parked_q_list(self.park_cfg)
+                source = "park.json（47.3 第 5 条 手放）" if parked else source
+            except Exception:  # noqa: BLE001
+                parked = None
         if not parked:
             return {"has_parked": False, "ok": None}
         if (self.park_state or {}).get("valid") is False:
@@ -2930,6 +3041,7 @@ class Executor:
         return {"has_parked": True, "ok": d <= float(
                     (self.park_cfg.get("restart_check_deg") or 2.0)),
                 "max_diff_deg": round(d, 2), "diffs": diffs, "parked_q": parked,
+                "source": source,
                 "ts": (self.park_state or {}).get("ts", "")}
 
     def ik_all(self, target, axis=(0.0, 0.0, -1.0), yaw=None,

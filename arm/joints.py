@@ -377,8 +377,8 @@ class JointBus:
         still_on = self.still_enabled()
         if still_on:
             raise StartupRefused(
-                "还有 " + "、".join(still_on) + " 在保持：请用户扶住臂，点“全部失能”"
-                "（或者断电），再启动")
+                "还有 " + "、".join(still_on) + " 在保持：请用户扶住臂 → 点“全部失能” → "
+                "拉空开断电 ≥10 s → 上电 → 再启动")
         # 52.3 第 3 条：park_stop 标记不拦“六颗都失能以后重新启动”——那就是完整启动
         # 序列（逐颗零扭矩、核对、回读）；上面那条已经保证了没有一颗还在保持里。
         # 真锁存（报警 / 自检不合格）照旧由下面的 disabled_latch 拦（要断电重上电）。
@@ -388,11 +388,6 @@ class JointBus:
                 raise StartupRefused("预检未通过：" + "；".join(r.get("mismatch", [])))
 
         t_start = time.monotonic()
-        # 52.3 第 3 条：走到这里还没拒绝 = 启动成功，park_stop 标记这时候才清掉
-        self.park_stop_latch = False
-        self.park_stop_at = None
-        self.park_stop_reason = ""
-        self._persist_latch()
         report = {"enabled": [], "voltages": {}, "zero_torque": [],
                   "warnings": [], "chain": {}}
         positions: dict[str, float] = {}
@@ -588,6 +583,12 @@ class JointBus:
                 "已全部失能：" + "；".join(moved)
                 + "。请确认臂已支撑、J2/J3 没被重力带走，再重试")
         self.startup_done = True
+        # 54.2 第 3 条：park_stop 标记在**启动序列走完、成功以后**才清（原来在预检之后、
+        # 启动序列开始之前就清了）
+        self.park_stop_latch = False
+        self.park_stop_at = None
+        self.park_stop_reason = ""
+        self._persist_latch()
         report["ok"] = True
         report["elapsed_s"] = round(time.monotonic() - t_start, 2)
         report["msg"] = "零扭矩使能/读核/成链检查通过；已切 S 曲线保持"
@@ -784,12 +785,11 @@ class JointBus:
             ok &= self.motors[name].disable()
             self._enabled_cache[name] = False
         self.startup_done = False
-        # 52.3 第 3 条：全部失能也是“正常停机”的一种（用户扶住、主动失能）：不置
-        # 27.2 第 3 条的真锁存，只把 park_stop 标记写上，之后走完整启动序列即可。
-        self.park_stop_latch = True
-        self.park_stop_at = time.strftime("%Y-%m-%dT%H:%M:%S")
-        self.park_stop_reason = f"全部失能（{reason or '用户'}）"
-        self._persist_latch()
+        # 54.2 第 3 条（PC 纠正 52.3 第 3 条写错的那句）：**紧急全部失能、扶持停机、
+        # 通信中断失能都要置 27.2 第 3 条的真锁存**——要断电 ≥10 s、重新上电、
+        # 勾“已经断电重上电”才能再启动。正常停机走完（六颗按停机流程失能、回读都是
+        # 失能）不在这里，它走 park_stop（可以直接点使能重走启动序列）。
+        self.latch_disabled(reason or "全部失能")
         return ok
 
     def latch_disabled(self, reason: str = ""):
