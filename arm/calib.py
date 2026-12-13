@@ -148,6 +148,12 @@ class CalibSession:
         return self.joint is not None and self.transport is not None
 
     def snapshot(self) -> dict:
+        # 查出来的死锁（55.1 做完在浏览器里走 J6 时卡住，873fd40 上就能复现）：
+        # 这里原来是在**会话锁里面**调 self.m47.snapshot()（再拿 m47 的锁）；而 47.3 面板的
+        # 操作是先拿 m47 的锁、里面 _set() 再拿会话的锁。状态推送（≥10 Hz）、看门狗的 abort
+        # 都走这里，只要落在“目测设零”这种 1.5 s 的操作中间，两边就对头等死。
+        # 改成进会话锁**之前**先把 m47 的快照取好：全代码只剩“m47 锁 → 会话锁”一个顺序。
+        m47_snap = self.m47.snapshot()
         with self.lock:
             cfg = load_joint_configs()
             done = {n: bool(c.zero_date and c.sign_checked) for n, c in cfg.items()}
@@ -175,7 +181,7 @@ class CalibSession:
                 "sign_checked": {n: bool(c.sign_checked) for n, c in cfg.items()},
                 "signs": {n: c.sign for n, c in cfg.items()},
                 # 47.3：从零标定的测量状态
-                "m47": self.m47.snapshot(),
+                "m47": m47_snap,   # 在会话锁外面取好的，见上
                 "calibrated": {n: bool(c.zero_date and c.sign_checked
                                        and c.sign is not None and c.eeprom_limits_deg)
                                for n, c in cfg.items()},
