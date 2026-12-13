@@ -817,9 +817,12 @@ class Motion:
         cx, cy = (sh.get("center") or [0.0, 0.0])[:2]
         # 52.2 第 7 条：用臂标定的搁架带 rotate_deg（= q1 + 90°）；没标定过的照配置里的值
         rotate = float(sh.get("rotate_deg") or 0.0)
+        midline_deg = None
         if sh.get("bxf") and sh.get("byf"):
             half_side = float(sh["bxf"]) / 2.0 + SHELF_GUARD_MARGIN_MM   # 横向（B 系 x）
             half_along = float(sh["byf"]) / 2.0 + SHELF_GUARD_MARGIN_MM  # 沿管（B 系 y）
+            # 金属臂 v5：外形直接给（bxf 横向 × byf 沿管），rotate_deg = 0 时沿管方向是 +y
+            midline_deg = (90.0 + rotate) % 180.0
         else:
             base_x = float(sh.get("base_x") or 100.0)     # 沿管方向
             base_y = float(sh.get("base_y") or 122.0)     # 横向（含脚耳）
@@ -827,13 +830,17 @@ class Motion:
             top_y = float(sh.get("top_y") or 44.0)
             half_along = max(base_x, top_x) / 2.0 + SHELF_GUARD_MARGIN_MM
             half_side = max(base_y, top_y) / 2.0 + SHELF_GUARD_MARGIN_MM
+            # 55.2 第 11 条：旧臂 v3 的 rotate_deg 是“绕 z 转的角度”（−90° = 沿 −y 那条），
+            # base_x/top_x 本来就是沿管方向在 B 系 x 上的长度，所以中线 = 转角本身
+            # （原来也按 90° + rotate 算，旧臂（rotate −90）和 +y 镜像的判定区转了 90°）。
+            midline_deg = rotate % 180.0
         return {"cx": float(cx), "cy": float(cy),
                 "half_along": half_along,
                 "half_side": half_side,
                 "rotate_deg": rotate,
-                # 52.3 第 5 条：判定区“横竖反了”的按转角修：rotate_deg ≠ 0 时沿中线 = 转角，
-                # 横向 = 转角 + 90°；转角是 0 或 180 时中线就是 y，横向就是 x。
-                "midline_deg": (90.0 + rotate) % 180.0}
+                # 52.3 第 5 条 / 55.2 第 11 条：沿中线 = midline_deg，横向 = 中线 + 90°。
+                # 金属臂 v5（bxf × byf）：rotate_deg = 0 时中线是 y；旧臂 v3：中线 = 转角本身。
+                "midline_deg": midline_deg}
 
     @staticmethod
     def _inside_footprint(p, fp: dict) -> bool:

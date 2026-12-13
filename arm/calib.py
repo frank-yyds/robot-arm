@@ -68,13 +68,17 @@ EXPECTED = {
 
 
 def busy_op(fn):
-    """标记校准会话正在执行一条长命令；这期间心跳超时先不中止。"""
+    """标记校准会话正在执行一条长命令；这期间心跳超时先不中止。
+
+    57.3 第 4 条：busy 是计数（进 +1、出 −1，大于 0 算忙），不再是布尔——
+    两个慢操作叠着的时候，先做完的那个不会把 busy 清掉。
+    """
     def wrapper(self, *args, **kwargs):
-        self.busy = True
+        self._busy_enter()
         try:
             return fn(self, *args, **kwargs)
         finally:
-            self.busy = False
+            self._busy_exit()
     return wrapper
 
 
@@ -83,11 +87,11 @@ def m47_busy_op(fn):
     把会话标成 busy：看门狗等它做完再判心跳。用户按停走的是 calib.abort()，不看 busy，照旧马上失能。
     """
     def wrapper(self, *args, **kwargs):
-        self.s.busy = True
+        self.s._busy_enter()
         try:
             return fn(self, *args, **kwargs)
         finally:
-            self.s.busy = False
+            self.s._busy_exit()
     return wrapper
 
 
@@ -100,6 +104,30 @@ def patch_joint(name: str, **kw):
     cfgmod.guard_write(path)      # 54.1 第 10 条：自检不许写真配置
     tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+class CalibError(RuntimeError):
+    pass
+
+
+class CalibStopped(CalibError):
+    """57.3 第 2 条：用户按了停，慢操作在存 EEPROM / 写配置之前停下来。"""
+
+    def __init__(self, joint: str, what: str, saved: bool):
+        self.joint = joint
+        self.what = what
+        self.saved = saved
+        if saved:
+            text = (f"已按停：{joint} {what}的 EEPROM 已经存了，配置没写；"
+                    "拉空开断电以后这一颗从头再做")
+        else:
+            text = f"已按停，{joint} 这一步（{what}）没写：EEPROM 没存、配置没写"
+        super().__init__(text)
+
+
+def _raise_if_stopped(session, what: str, saved: bool):
+    if session._stop.is_set():
+        raise CalibStopped(session.joint or "这一颗", what, saved=saved)
 
 
 def _disable_checked(m, joint: str = "") -> tuple[bool, str]:
@@ -150,7 +178,8 @@ class CalibSession:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._jog_from: float | None = None
-        self.busy = False
+        self._busy_n = 0                 # 57.3 第 4 条：慢操作计数
+        self._m47_last: dict | None = None   # 最近一次拿到的 m47 快照（abort 不等 m47 锁时先用它）
         # 47.3：从零完整校准的测量状态（同一会话里共用 motor/transport）
         self.m47 = Calib473(self)
         self.j2_6a_confirmed = False
@@ -160,13 +189,42 @@ class CalibSession:
     def active(self) -> bool:
         return self.joint is not None and self.transport is not None
 
-    def snapshot(self) -> dict:
+    # ---------------- 忙 / 快照 ----------------
+    @property
+    def busy(self) -> bool:
+        """有慢操作在做（57.3 第 4 条：计数，嵌套/叠加都算忙）。"""
+        return self._busy_n > 0
+
+    def _busy_enter(self):
+        self._busy_n += 1
+
+    def _busy_exit(self):
+        self._busy_n = max(0, self._busy_n - 1)
+
+    def _m47_snap(self, wait: float | None = None) -> dict:
+        """取 m47 的快照。wait=None 一直等；给了 wait 就只等这么多秒，
+        等不到（慢操作还拿着 m47 的锁）就先用上一次的，标 m47_pending（57.3 第 1 条）。"""
+        if wait is None:
+            return self.m47.snapshot()
+        got = self.m47.lock.acquire(timeout=wait)
+        if got:
+            try:
+                snap = self.m47.snapshot()
+            finally:
+                self.m47.lock.release()
+            self._m47_last = snap
+            return snap
+        pending = dict(self._m47_last or {})
+        pending["m47_pending"] = True
+        return pending
+
+    def snapshot(self, wait_m47: float | None = None) -> dict:
         # 查出来的死锁（55.1 做完在浏览器里走 J6 时卡住，873fd40 上就能复现）：
         # 这里原来是在**会话锁里面**调 self.m47.snapshot()（再拿 m47 的锁）；而 47.3 面板的
         # 操作是先拿 m47 的锁、里面 _set() 再拿会话的锁。状态推送（≥10 Hz）、看门狗的 abort
         # 都走这里，只要落在“目测设零”这种 1.5 s 的操作中间，两边就对头等死。
         # 改成进会话锁**之前**先把 m47 的快照取好：全代码只剩“m47 锁 → 会话锁”一个顺序。
-        m47_snap = self.m47.snapshot()
+        m47_snap = self._m47_snap(wait_m47)
         with self.lock:
             cfg = load_joint_configs()
             done = {n: bool(c.zero_date and c.sign_checked) for n, c in cfg.items()}
@@ -195,6 +253,7 @@ class CalibSession:
                 "signs": {n: c.sign for n, c in cfg.items()},
                 # 47.3：从零标定的测量状态（在会话锁外面取好的，见上）
                 "m47": m47_snap,
+                "m47_pending": bool(m47_snap.get("m47_pending")),
                 "calibrated": {n: bool(c.zero_date and c.sign_checked
                                        and c.sign is not None and c.eeprom_limits_deg)
                                for n, c in cfg.items()},
@@ -652,7 +711,10 @@ class CalibSession:
             self._set(stage="idle", msg=(not_off or reason))
         elif not_off:
             self._set(stage="idle", msg=not_off)
-        return self.snapshot()
+        # 57.3 第 1 条：最后取快照时不等 m47 的锁——慢操作（设零、写限位）还拿着它的时候
+        # 最多等 50 ms，等不到就先用上一次的 m47 快照、标 m47_pending，网页下一次状态推送再显示完整的。
+        # 按停要紧的是上面那几步（失能、回读、关连接），应答不能被慢操作拖住。
+        return self.snapshot(wait_m47=0.05)
 
     def _close_transport(self):
         t = self.transport
@@ -881,9 +943,6 @@ def limits_from_measure(name: str, travel: float, wire_stop: float | None = None
     }
 
 
-class CalibError(RuntimeError):
-    pass
-
 
 class Calib473:
     """47.3 的测量与写参数。由 CalibSession 持有（共用同一个 motor/transport）。
@@ -1084,7 +1143,8 @@ class Calib473:
         """记一头的限位读数（轻轻碰到就停，不要压）。
 
         which = "plus" / "minus"。phase：
-          - "first"/"auto"：没复测过就是第一次；设零以后自动记到“复测”那一组；
+          - "first"/"auto"：没复测过就是第一次；设零以后自动记到“复测”那一组
+            （57.3 第 3 条：J2–J5 设零以后 auto 一律当复测，不看 stage）；
           - "remeasure"：设零以后的复测（另存一组，不覆盖第一次的）。
         程序直接从电机读（52.2 第 2 条），不让用户手填。
 
@@ -1117,9 +1177,13 @@ class Calib473:
             off = (cfg.offset_deg if cfg is not None else 0.0) or 0.0
             val = self._out(self._raw_out(), self.sign_chosen, -off)
             stage = self.s.stage or ""
+            # 57.3 第 3 条：J2–J5 设零（zero_ok）以后，phase="auto" 一律当复测，不看 stage
+            # （原来只认 stage 里有 "remeasur" / "zeroed_m47"，stage 是 error 这类时 auto 会记进第一组）。
+            # 网页总是写明 phase，只有直接调接口走得到。选的是“当复测”，不是拒绝。
             is_remeasure = (not wire_joint) and (
                 (phase == "remeasure")
-                or (phase == "auto" and ("remeasur" in stage or stage == "zeroed_m47")))
+                or (phase == "auto" and (self.zero_ok or "remeasur" in stage
+                                         or stage == "zeroed_m47")))
             is_none = bool(no_tension) and wire_joint and not is_remeasure
             if is_none and abs(val) < WIRE_NONE_MIN_DEG[j]:
                 # 56.2 第 3 条：“没绷紧”是转到 ±150° / ±175° 线还没绷紧；留 5° 手抖
@@ -1356,6 +1420,7 @@ class Calib473:
         mtr = self._motor()
         cfg = load_joint_configs()[j]
         design = _design_limits(j)
+        saved = False           # EEPROM 存过了没有（按停时的提示要看这个）
         try:
             mtr.set_mode(MODE_HOMING)
             time.sleep(0.25)
@@ -1380,7 +1445,9 @@ class Calib473:
                                       offset=offset_now)
             mtr.set_pos_limits_turns(lo_t, hi_t)
             mtr.set_speed_limit_out_deg_s(cfg.eeprom_speed_limit_out_deg_s)
+            _raise_if_stopped(self.s, "设零", saved=False)      # 57.3 第 2 条：按停以后不存 EEPROM
             mtr.save()
+            saved = True
             time.sleep(0.4)
             lim2 = mtr.pos_limits_turns()
             pos2 = mtr.pos_turns()
@@ -1401,9 +1468,16 @@ class Calib473:
             mode_now = mtr.mode()
             if mode_now != MODE_CURRENT:
                 raise CalibError(f"设零后切回电流模式没成功（回读模式 {mode_now}）")
+        except CalibStopped:
+            # 57.3 第 2 条：用户按了停。abort() 已经在失能、回读、关连接，这里不再回读
+            # （连接是按停关的，回读不到不等于没失能；失能结果以 abort() 写的那条为准），
+            # 也不拿“设零失败，而且没失能”盖掉按停的消息。
+            raise
         except Exception as exc:  # noqa: BLE001
             # 52.2 第 4 条：失败 → 这一颗失能、配置不写、停下
             # 54.4 第 3 条：失能要看返回值 + 回读电源
+            if self.s._stop.is_set():
+                raise CalibStopped(j, "设零", saved=saved) from None
             ok_off, why_off = _disable_checked(mtr, j)
             if not ok_off:
                 self.s._set(msg=f"{j} 设零失败，而且{why_off}")
@@ -1412,6 +1486,7 @@ class Calib473:
             raise CalibError(f"{j} 设零失败（配置没写，这一颗已失能）：{exc}") from None
         # 全部成功：现在才写配置。设零以后读数就是 0 (q=0)：sign 在这里定下来，
         # 所以先写 sign / sign_checked / zero_date（52.1 第 3 条：这几项也是“设零成功”的一部分）
+        _raise_if_stopped(self.s, "设零", saved=saved)      # 57.3 第 2 条：按停以后不写配置
         today = _dt.date.today().isoformat()
         patch_joint(j, sign=int(sign), sign_checked=True, zero_date=today,
                     zero_source=method)
@@ -1488,6 +1563,7 @@ class Calib473:
                 return self.snapshot()
             # 52.2 第 5 条：offset = (q+ + q−)/2 写进配置；以后显示和运动都用
             # “乘过 sign 的读数 − offset”（配置里的 offset_deg 放在这里）
+            _raise_if_stopped(self.s, "复测算 offset", saved=False)   # 57.3 第 2 条
             patch_joint(self.s.joint, offset_deg=_r3(off), sign_checked=True,
                         raw_q_plus_deg=_r2(qpn), raw_q_minus_deg=_r2(qmn),
                         offset_new_deg=_r3(off),
@@ -1583,12 +1659,15 @@ class Calib473:
                         "先问用户；用户说“换”，在网页上勾上那一项再点“写限位”")
             # 52.2 第 6 条：写之前读一次位置
             p_before = mtr.pos_turns(timeout=0.25, retries=2)
+            saved = False
             try:
                 mtr.set_pos_limits_turns(lo_t, hi_t)
                 if cur_target is not None:
                     mtr.set_current_limit_a(float(cur_target))
                 mtr.set_speed_limit_out_deg_s(cfg.eeprom_speed_limit_out_deg_s)
+                _raise_if_stopped(self.s, "写限位", saved=False)     # 57.3 第 2 条：按停以后不存 EEPROM
                 mtr.save()
+                saved = True
                 time.sleep(0.4)
                 lim2 = mtr.pos_limits_turns()
                 pos2 = mtr.pos_turns()
@@ -1612,7 +1691,11 @@ class Calib473:
                 if problems:
                     # 52.2 第 6 条：失败就这一颗失能、配置不写、停下；不把旧限位写回电机
                     raise CalibError("回读不符（不恢复旧值、不存储）：" + "；".join(problems))
+            except CalibStopped:
+                raise                                   # 57.3 第 2 条：按停，见 _do_set_zero
             except Exception as exc:  # noqa: BLE001
+                if self.s._stop.is_set():
+                    raise CalibStopped(j, "写限位", saved=saved) from None
                 ok_off, why_off = _disable_checked(mtr, j)   # 54.4 第 3 条
                 if not ok_off:
                     self.s._set(msg=f"{j} 写限位失败，而且{why_off}")
@@ -1623,6 +1706,7 @@ class Calib473:
             if j == "J2" and lim["safe_deg"][1] < 88.0:
                 j2_low_note = ("J2 的运动中限位 < 88°：停机分步下降的下限 151.9（J2 87.1°）"
                                "超了，停机一直拒绝，要告诉 PC 重算下限")
+            _raise_if_stopped(self.s, "写限位", saved=saved)         # 57.3 第 2 条：按停以后不写配置
             self.drop_park_readings(f"{j} 写了 EEPROM 限位")     # 56.2 第 6 条
             _patch_calibration_record(
                 j, sign=int(cfg.sign), sign_votes=_sign_votes(self),

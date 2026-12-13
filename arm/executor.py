@@ -83,6 +83,9 @@ class AuthError(RuntimeError):
     pass
 
 
+SHELF_OVERHEAD_CLEAR_MM = 30.0   # 55.2 第 1 条：空闲动作要求离搁架上沿 ≥ 30 mm
+
+
 class Executor:
     def __init__(self, cfg: dict | None = None):
         self.cfg = dict(cfg or cfgmod.load_executor())
@@ -223,6 +226,7 @@ class Executor:
         self.runtime_cfg_files = set(getattr(cfgmod, "RUNTIME_FILES",
                                              {"park_state.json", "disabled_latch.json"}))
         self._stop_ctx: dict = {}
+        self._abort_key_seen: tuple | None = None   # 55.2 第 3 条：上一次看到的中止状态
         self._backlash_pending: dict | None = None
         self._backlash_last: dict = {}
         self.scripted_stop_log: list[dict] = []
@@ -746,17 +750,24 @@ class Executor:
             # 52.1 第 6 条：“强制接管 ECB”只对这一次加锁生效，用完就清
             allow_force = bool(getattr(self, "ecb_allow_force", False))
             self.ecb_allow_force = False
-            self.bus = JointBus(ip, port, self.joint_cfg, debug=debug,
-                                allow_force=allow_force)
-            self.mode = "hw"
-            self.ip = f"{ip}:{port}"
             # 54.2 第 15 条：两套配置的 ID/SN 一样，预检会过；`--arm old` 连到金属臂上会被
             # 当成"已经标定好的旧臂"。旧臂装回去以前，真机下 `--arm old` 一律拒绝连接。
+            # 55.2 第 7 条：在建总线**之前**就拒（原来 JointBus 建好、self.bus 还留着才抛，
+            # /api/enable 只看 EXEC.bus 和门槛，直接发 API 就能在金属臂上跑旧臂的启动序列）。
             if cfgmod.machine() == "old":
                 self.msg = ("这一套是旧臂配置（--arm old），但旧臂已经换成金属臂了："
                             "真机下不许用 --arm old 连接。金属臂请用 --arm metal。"
                             "（旧臂装回去以后删掉 executor.py 里的这条检查）")
                 raise MotionError(self.msg)
+            self.bus = None
+            try:
+                self.bus = JointBus(ip, port, self.joint_cfg, debug=debug,
+                                    allow_force=allow_force)
+            except Exception:
+                self.bus = None
+                raise
+            self.mode = "hw"
+            self.ip = f"{ip}:{port}"
             rep = self.bus.preflight()
             self.connected = bool(rep.get("ok"))
             if self.connected:
@@ -1149,6 +1160,10 @@ class Executor:
                 self.cache["near_limit"] = fr.near_limit
             except Exception as exc:  # noqa: BLE001
                 self.msg = f"场景计算异常：{exc}"
+        try:
+            self._clear_tokens_on_abort()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             self._idle_tick()
         except Exception:  # noqa: BLE001
@@ -1584,7 +1599,9 @@ class Executor:
         return {"enabled": enabled, "remaining_s": round(remain, 1),
                 "limit_s": round(limit, 1), "park_s": round(remain, 1),
                 "blocked": self._idle_blocked_reason,
-                "triggered": bool(self._idle_triggered)}
+                "triggered": bool(self._idle_triggered),
+                # 55.2 第 10 条：到点做什么（金属臂回零位保持 / 旧臂自动停机），网页横幅照实写
+                "action": "home" if calibration.metal() else "park"}
 
     # ---------------- 39.3 第 2 条：按停回拉（38.2 的定义） ----------------
     def _trace_position(self, joint_name: str, t_since: float) -> list[tuple[float, float]]:
@@ -1669,20 +1686,26 @@ class Executor:
             return "保持失效"
         if self.park_block:
             return "启动比对还没解除"
+        # 55.2 第 2 条：只读、不清（原来 check_alarm_latch 会顺手 clear_error）
         try:
-            lat = self.check_alarm_latch()
+            lat = self.check_alarm_latch(clear=False)
             if not lat.get("ok"):
-                return "报警码非 0：" + "，".join(lat.get("bad") or [])
+                return "报警码非 0（不清、不动）：" + "，".join(lat.get("bad") or [])
         except Exception as exc:  # noqa: BLE001
             return f"读报警失败：{exc}"
         try:
             st = self.cache.get("states") or {}
+            if any(st.get(n) is None for n in self.robot.joint_names):
+                return "读不到状态（有的关节没有状态），判不了"
             bad = [n for n in self.robot.joint_names
-                   if st.get(n) is not None and getattr(st[n], "pos_invalid", False)]
+                   if getattr(st[n], "pos_invalid", False)]
             if bad:
                 return "读数异常：" + "、".join(bad)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            return f"读状态失败：{exc}"
+        if self.config_stale:
+            # 55.2 第 10 条：空闲不看 config_stale → 看了，配置变了就不动
+            return "配置已变（" + (self.config_stale_msg or "config_stale") + "）"
         if self.end_effector != "flange":
             return f"末端是 {self.end_effector}，停机只对空法兰开放"
         try:
@@ -1714,10 +1737,11 @@ class Executor:
             disabled = not getattr(self.bus, "startup_done", False)
             on_shelf = False
             if not disabled:
+                # 55.2 第 1 条：读不到、判不了就当在搁架上（不动），不是放行
                 try:
                     on_shelf = self._on_shelf_by_position(self.motion.read_q())
                 except Exception:  # noqa: BLE001
-                    on_shelf = False
+                    on_shelf = True
             if disabled or on_shelf:
                 limit = float(getattr(self, "idle_park_s", 600.0) or 600.0)
                 if time.monotonic() - getattr(self, "_last_op_at",
@@ -1746,11 +1770,9 @@ class Executor:
             self._idle_blocked_reason = why
             text = f"空闲超时，状态异常（{why}），没有自动停机"
             self.msg = text
-            if self.recorder:
-                try:
-                    self.recorder.command("idle_blocked", text)
-                except Exception:  # noqa: BLE001
-                    pass
+            # 55.2 第 10 条：不只写 CSV，也记一条事件、上网页横幅
+            self._idle_log("idle_blocked", text)
+            self._idle_report(text)
             return
         self._idle_triggered = True
         self._idle_last_trigger_at = time.monotonic()
@@ -1799,6 +1821,7 @@ class Executor:
                     if self.motion:
                         self.motion.speed_scale = prev
             except Exception as exc:  # noqa: BLE001
+                self.clear_force_tokens(f"新中止：空闲自动停机失败（{exc}）")   # 55.2 第 3 条
                 self.msg = f"空闲自动停机失败：{exc}"
                 self._idle_log("idle_blocked",
                                f"空闲自动停机失败：{exc}；按停机流程规则原地保持")
@@ -1854,6 +1877,7 @@ class Executor:
                 self._idle_log("idle_home_done", self.msg)
                 self._idle_report(self.msg)
             except Exception as exc:  # noqa: BLE001
+                self.clear_force_tokens(f"新中止：空闲回零位没做成（{exc}）")   # 55.2 第 3 条
                 self.msg = (f"空闲 10 分钟：回零位没做成（{exc}），原地保持、没有失能、"
                             "报警；请看一眼")
                 self._idle_log("idle_blocked", self.msg)
@@ -1900,42 +1924,71 @@ class Executor:
         if res in ("catch_failed", "contact_mismatch", "disable_failed",
                    "disable_aborted", "aborted", "error"):
             return f"上一次停机结果是 {res}"
-        # 在搁架上（按位置判，不靠 _on_shelf 标记）：不动
+        # 55.2 第 1 条：正常停机走完（parked）以后臂在搁架上保持，离开搁架以前不算拦的对象以外的
+        # 情况——它也不动。park_result 在离开搁架时改成 "unparked"。
+        if res == "parked":
+            return "上一次停机结果是 parked（正常停在搁架上，离开搁架以前不动）"
+        # 55.2 第 10 条：配置变了（config_stale）不动
+        if self.config_stale:
+            return "配置已变（" + (self.config_stale_msg or "config_stale") + "）"
+        # 55.2 第 1 条：在搁架上 / 离搁架上沿不到 30 mm —— 按位置判，不靠 _on_shelf 标记。
+        # 任何一个采样点在判定区里而且 z < 搁架上沿 + 30 就算；读不到、判不了就拦。
+        if self.motion is None:
+            return "没有运动层，判不了臂在不在搁架上"
         try:
-            q = self.motion.read_q() if self.motion else None
-            if q and self._on_shelf_by_position(q):
-                return "臂在搁架上（按位置判）"
-        except Exception:  # noqa: BLE001
-            pass
-        # 离搁架上沿 ≥ 30 mm
+            hit = self._shelf_zone_hit(self.motion.read_q())
+        except Exception as exc:  # noqa: BLE001
+            return f"判不了臂在不在搁架上：{exc}"
+        if hit["on"]:
+            return ("臂在搁架上或离搁架上沿不到 30 mm（按位置判："
+                    + "、".join(hit["names"]) + f"在判定区里，z 低于 {hit['z_lim']:.1f}）")
+        # 搁架保护那一条也要过（带停机配置，不然搁架外形是默认值，金属臂永远不算“在上方”）
         try:
-            if self.motion and self.motion.shelf_overhead(self.motion.read_q())["over"]:
+            if self.motion.shelf_overhead(self.motion.read_q(), self.park_config())["over"]:
                 return "臂在搁架判定区上方，路线过不了搁架保护"
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            return f"判不了臂在不在搁架上方：{exc}"
         return None
 
+    def _shelf_zone_hit(self, q: list) -> dict:
+        """55.2 第 1 条：臂在不在搁架上 / 搁架上方（按位置判）。
+
+        采样点 = TCP、前臂铝管的点、搁架保护点（J4/J5/J6 电机、腕）。**任何一个**点在搁架
+        判定区（外形 + 10 mm）里、而且 z < 搁架上沿 + 30 mm，就算在搁架上。
+        原来（54.2 第 1 条）要求所有点都在判定区里，可判定区沿管只有 ±30、前臂管比它长，
+        真停在搁架上也不成立；而且两处都包在 `except: pass` 里，出错就当没事。
+        读不到、判不了：**抛异常**，调用方按“不动”处理。
+        """
+        if self.motion is None:
+            raise RuntimeError("没有运动层")
+        pk = self.park_config()
+        sh = pk.get("shelf") or {}
+        top = sh.get("height")
+        if top is None:
+            raise RuntimeError("停机配置里没有搁架高度 shelf.height")
+        fp = self.motion.shelf_footprint(pk)
+        z_lim = float(top) + SHELF_OVERHEAD_CLEAR_MM
+        tcp = self.robot.tcp(q, self.end_effector, self.yaw_deg)
+        pts = [("TCP", [float(v) for v in tcp[:3, 3]])]
+        for key, label in (("tube_points", "前臂铝管"), ("shelf_guard_points", "")):
+            fn = getattr(self.motion, key, None)
+            if fn is None:
+                continue
+            for row in fn(q):
+                # shelf_guard_points 给的是 {"name", "xyz"}，tube_points 给的是点
+                if isinstance(row, dict):
+                    pts.append((str(row.get("name") or label), [float(v) for v in row["xyz"]]))
+                else:
+                    pts.append((label or key, [float(v) for v in row]))
+        names = sorted({name for name, p in pts
+                        if p[2] < z_lim and self.motion._inside_footprint(p, fp)})
+        return {"on": bool(names), "names": names, "z_lim": z_lim, "top": float(top),
+                "n_points": len(pts), "footprint": dict(fp)}
+
     def _on_shelf_by_position(self, q: list) -> bool:
-        """54.2 第 1 条：`_on_shelf` 按位置判——TCP 和管子都在判定区里就算在搁架上。"""
-        try:
-            fp = self.motion.shelf_footprint(self.park_config())
-        except Exception:  # noqa: BLE001
-            return bool(self._on_shelf)
-        try:
-            tcp = self.robot.tcp(q, self.end_effector, self.yaw_deg)
-            pts = [tcp[:3, 3]]
-            for key in ("tube_points", "shelf_guard_points"):
-                fn = getattr(self.motion, key, None)
-                if fn is not None:
-                    try:
-                        for row in fn(q):
-                            # shelf_guard_points 给的是 {"xyz": [...], ...}，tube_points 给的是点
-                            pts.append(row["xyz"] if isinstance(row, dict) else row)
-                    except Exception:  # noqa: BLE001
-                        pass
-            return all(self.motion._inside_footprint(p, fp) for p in pts)
-        except Exception:  # noqa: BLE001
-            return bool(self._on_shelf)
+        """54.2 第 1 条 + 55.2 第 1 条：按位置判在不在搁架上（见 _shelf_zone_hit；
+        判不了就抛，不返回猜测值）。"""
+        return bool(self._shelf_zone_hit(q)["on"])
 
     def _guarded_segments(self, q_target: list, label: str) -> list[dict]:
         """54.2 第 1 条：规划 + 搁架保护 + 围栏 + 力矩预检 + 路径碰撞，过不了就抛。"""
@@ -2343,6 +2396,24 @@ class Executor:
     def _force(self, key: str) -> bool:
         """取用一次强制令牌（取走就没了；过期的先清）。"""
         return self.force_tokens.take(key)
+
+    def _clear_tokens_on_abort(self) -> None:
+        """55.2 第 3 条 / 54.2 第 6 条：**任何**中止都清强制继续令牌。
+
+        原来只有通信中止（读位置丢包）那一处清；限位、趋势、目标丢失的中止，停机、空闲的
+        中止都不清。这里在每一拍看运动层的状态：进到 aborted / error / stopping
+        （或者中止原因换了一条）就清一次。
+        """
+        m = self.motion
+        if m is None:
+            return
+        key = (str(m.status.get("phase") or ""), str(m.status.get("reason") or ""))
+        if key[0] in ("aborted", "error", "stopping") and key != getattr(
+                self, "_abort_key_seen", None):
+            self._abort_key_seen = key
+            self.clear_force_tokens(f"新中止：{key[1] or key[0]}")
+        elif key[0] not in ("aborted", "error", "stopping"):
+            self._abort_key_seen = None
 
     def clear_force_tokens(self, why: str) -> list[str]:
         keys = self.force_tokens.clear(why)
@@ -3115,8 +3186,13 @@ class Executor:
                               "不比对数值；请看实物后点“已确认”解除",
                     "parked_q": parked,
                     "ts": (self.park_state or {}).get("ts", "")}
-        if not q:
-            return {"has_parked": True, "ok": None}
+        if not q or len(q) != len(self.robot.joint_names) or any(v is None for v in q):
+            # 55.2 第 10 条：读不到当前姿态就不说“比对通过”，按不过处理（要用户看过实物确认）
+            return {"has_parked": True, "ok": False,
+                    "reason": "读不到完整六关节姿态，启动比对做不了；"
+                              "请看实物后点“已确认”解除",
+                    "parked_q": parked,
+                    "ts": (self.park_state or {}).get("ts", "")}
         diffs = {n: round(abs(float(a) - float(b)), 2)
                  for n, a, b in zip(self.robot.joint_names, q, parked)}
         d = max(diffs.values())
@@ -3707,8 +3783,9 @@ class Executor:
             cal = (cfgmod.load_joints() or {}).get("calibration") or {}
             if cal.get("j2_descent_limit_blocked"):
                 return str(cal.get("j2_descent_note") or "j2_descent_limit_blocked")
-        except Exception:  # noqa: BLE001
-            return ""
+        except Exception as exc:  # noqa: BLE001
+            # 55.2 第 10 条：读不到标记不等于没有标记（原来返回空 = 放行）
+            return f"读不到 J2 下限标记（{exc}），判不了，先当要重算"
         return ""
 
     def park_z_start(self) -> float:
@@ -3721,9 +3798,6 @@ class Executor:
 
     def park(self, preview: bool = False, prereq: dict | None = None) -> dict:
         self._reject_if_parking()
-        # 54.2 第 14 条：停机流程里 `_safe` 出错就中止这一步（不静默往下走）
-        if self.bus is not None and hasattr(self.bus, "safety_strict"):
-            self.bus.safety_strict = True
         if not preview:
             self._require_gate("停机")
             self._mark_operation("park")
@@ -3804,6 +3878,11 @@ class Executor:
                                 "note": note},
                     "phases": {"lift": len(plan["lift"]), "tuck": len(plan["tuck"]),
                                "pre": len(plan["pre"]), "descent": note}}
+        # 54.2 第 14 条：停机流程里 `_safe` 出错就中止这一步（不静默往下走）。
+        # 55.2 第 9 条：到这一步（检查都过了、真的要开始）才开 strict——原来在 park() 开头
+        # 就开，预演或者被拒的停机以后它一直开着。
+        if self.bus is not None and hasattr(self.bus, "safety_strict"):
+            self.bus.safety_strict = True
         self._start_park(plan)
         return {"ok": True, "started": True, "msg": "停机流程已启动（到预停机点后分步下降）"}
 
@@ -3856,6 +3935,34 @@ class Executor:
                 "park_side": int(pk["park_side"]),
                 "taught_at": pk["park_taught_at"], "msg": self.msg}
 
+    def park_drop_z_max(self) -> float:
+        """55.2 第 5 条：就地失能的 J4 轴高上限（mm）。
+
+        金属臂：名义接住高度 ``nominal_contact_j4_z`` + 允差 ``nominal_contact_tol_mm``
+        （现在是 156.0 + 5.0 = 161.0），两项都从 park.json 读，缺一项就拒绝（判不了就拦）。
+        旧臂：照旧用 ``park_drop_max_j4_z_mm``（175）。
+        """
+        if calibration.metal():
+            nom = self.park_cfg.get("nominal_contact_j4_z")
+            tol = self.park_cfg.get("nominal_contact_tol_mm")
+            try:
+                return float(nom) + float(tol)
+            except (TypeError, ValueError):
+                raise MotionError(
+                    "停机配置里没有 nominal_contact_j4_z / nominal_contact_tol_mm，"
+                    "算不出就地失能的上限：拒绝") from None
+        z_max = self.park_cfg.get("park_drop_max_j4_z_mm")
+        try:
+            return float(z_max) if z_max is not None else 175.0
+        except (TypeError, ValueError):
+            return 175.0
+
+    def park_drop_z_max_text(self) -> str:
+        if calibration.metal():
+            return (f"名义接住高度 {self.park_cfg.get('nominal_contact_j4_z')} + 允差 "
+                    f"{self.park_cfg.get('nominal_contact_tol_mm')}")
+        return "旧臂 park_drop_max_j4_z_mm"
+
     def park_ack(self) -> dict:
         """18.3 从停机启动比对不过：用户看过实物后点“已确认”，解除硬拦。"""
         if not self.park_block:
@@ -3892,38 +3999,48 @@ class Executor:
         if len(q) != 6 or any(v is None for v in q):
             raise MotionError("读不到完整六关节位置，不能做就地失能")
         dq1 = abs(float(q[0]) - q1p)
-        if dq1 > 2.0:
+        if dq1 > 1.5:
+            # 55.2 第 5 条：≤2° 会落到导入斜面上（斜面大约从 1.75° 开始）
             raise MotionError(
-                f"q1={q[0]:.2f}° 和教的 q1={q1p:.2f}° 差 {dq1:.1f}° > 2°："
-                "不在搁架正上方，就地失能会摔倒，拒绝")
+                f"q1={q[0]:.2f}° 和教的 q1={q1p:.2f}° 差 {dq1:.1f}° > 1.5°："
+                "不在搁架正上方（再偏就落到导入斜面上），就地失能会摔倒，拒绝")
         # 54.2 第 8 条：175 mm 是旧臂的数，按配置取（`park_drop_max_j4_z_mm`，
         # 没有就退回 175 并说明）；`contact_mismatch` 时不许用（臂可能正压在导入斜面上）。
         if phase == "contact_mismatch":
             raise MotionError(
                 "现在是 contact_mismatch（接住高度和记录差太多，臂可能压在导入斜面上）："
                 "不许用“就地失能”，请扶持停机或者人工处理")
-        z_max = self.park_cfg.get("park_drop_max_j4_z_mm")
-        try:
-            z_max = float(z_max) if z_max is not None else 175.0
-        except (TypeError, ValueError):
-            z_max = 175.0
+        # 55.2 第 5 条：每一颗回读、置 27.2 的真锁存（只有正常停机走完才许不断电再使能）、
+        # 过门槛；金属臂的上限 = 名义接住高度 + 允差（按配置算，不写死 175）；dq1 ≤ 1.5°。
+        # 47.4 第一次停机量出实测以后 PC 再定。
+        self._require_gate("就地失能")
+        z_max = self.park_drop_z_max()
         z = park_z_of_q2(self.robot, float(q[1]))
         if z > z_max:
             raise MotionError(
-                f"按实测角算出的 J4 轴高 {z:.1f} mm > {z_max:.0f} mm：太高，落到搁架上会撞，拒绝"
-                + ("" if self.park_cfg.get("park_drop_max_j4_z_mm") is not None
-                   else "（配置里没有 park_drop_max_j4_z_mm，按旧臂的 175 算）"))
+                f"按实测角算出的 J4 轴高 {z:.1f} mm > {z_max:.1f} mm：太高，落到搁架上会撞，拒绝"
+                + f"（上限 = {self.park_drop_z_max_text()}）")
         gap = float(self.park_cfg.get("disable_gap_s") or 0.5)
         disabled: list[str] = []
         order = list(self.park_cfg.get("disable_order") or
                      ["J6", "J5", "J4", "J3", "J2", "J1"])
+        not_off = ""
         for name in order:
+            ok = False
             try:
-                # 这是 18.3 的受控停机：不算真锁存，允许之后重新启动（不用断电）
-                self.bus.disable_one(name, park_stop=True)
+                # 55.2 第 5 条：park_stop=False → 置真锁存（就地失能不是正常停机走完）
+                ok = bool(self.bus.disable_one(name, park_stop=False))
             except Exception as exc:  # noqa: BLE001
-                raise MotionError(f"失能 {name} 失败：{exc}") from exc
+                raise MotionError(f"失能 {name} 失败：{exc}；请拉空开断电，别用手掰") from exc
+            try:
+                pw = self.bus.motors[name].power(timeout=0.1, retries=1)
+            except Exception:  # noqa: BLE001
+                pw = None
             disabled.append(name)
+            if not ok or pw != 0:
+                not_off = (f"{name} 没失能（电源状态 "
+                           f"{'读不到' if pw is None else pw}）：请拉空开断电，别用手掰")
+                break
             time.sleep(gap)
         self.bus.startup_done = False
         try:
@@ -3933,17 +4050,23 @@ class Executor:
         except Exception:  # noqa: BLE001
             pass
         self.park_step.update({"phase": "dropped_onto_shelf",
+                              "park_result": "dropped_onto_shelf",
                               "disabled": list(disabled), "z": round(z, 1),
                               "q": [round(float(v), 2) for v in q]})
+        if not_off:
+            self.msg = ("就地失能没做完：" + not_off + f"（已发失能 {','.join(disabled)}）")
+            return {"ok": False, "disabled": disabled, "q1_diff_deg": round(dq1, 2),
+                    "z": round(z, 1), "z_max": round(z_max, 1),
+                    "msg": self.msg}
         self.msg = ("已按 J6→J1 就地失能（q1 差 "
-                    f"{dq1:.1f}°、J4 轴高 {z:.1f} mm），臂自己落到搁架上。"
+                    f"{dq1:.1f}°、J4 轴高 {z:.1f} mm，上限 {z_max:.1f}），臂自己落到搁架上。"
                     "这次上电不再使能：请拉空开断电。")
         if self.recorder:
             try:
                 self.recorder.command(
                     "park_drop",
-                    f"就地失能落到搁架上：q1 差 {dq1:.2f}°、J4 轴高 {z:.1f} mm、"
-                    f"失能顺序 {','.join(disabled)}")
+                    f"就地失能落到搁架上：q1 差 {dq1:.2f}°、J4 轴高 {z:.1f} mm"
+                    f"（上限 {z_max:.1f}）、失能顺序 {','.join(disabled)}")
             except Exception:  # noqa: BLE001
                 pass
         return {"ok": True, "disabled": disabled, "q1_diff_deg": round(dq1, 2),
@@ -4310,6 +4433,7 @@ class Executor:
                 un = (res or {}).get("unconfirmed") or []
                 self.park_step.update({"phase": "aborted", "reason": str(exc),
                                        "disabled": list(disabled)})
+                self.clear_force_tokens(f"新中止：停机中止（{exc}）")   # 55.2 第 3 条
                 if disabled:
                     self.bus.startup_done = False
                 self.msg = f"停机中止：{exc}（臂保持使能，没有失能）"
@@ -4326,6 +4450,7 @@ class Executor:
                                          "reason": str(exc)})
                 self.park_step.update({"phase": "error", "reason": str(exc),
                                        "disabled": list(disabled)})
+                self.clear_force_tokens(f"新中止：停机失败（{exc}）")   # 55.2 第 3 条
                 if disabled:
                     self.bus.startup_done = False
                 self.msg = f"停机失败：{exc}"
@@ -4383,6 +4508,8 @@ class Executor:
         if preview:
             return {"ok": True, "preview": self.preview,
                     "segments": brief_segments(segs), "started": False}
+        # 55.2 第 1 条：离开搁架以后 park_result 不再是 parked（空闲动作不再拿它当拦的理由）
+        self.park_step["park_result"] = "unparked"
         self._start_exec(segs, False, "离开搁架", motion=self.motion)
         return {"ok": True, "started": True,
                 "msg": "已离开搁架：J2 先单独抬到 30°，再收到收拢点；搁架留在原处"}
@@ -4398,10 +4525,11 @@ class Executor:
         self.msg = f"全局速度倍率 {v * 100:.0f}%（之后规划生效）"
         return {"ok": True, "speed_scale": v, "msg": self.msg}
 
-    def check_alarm_latch(self, names=None) -> dict:
+    def check_alarm_latch(self, names=None, clear: bool = True) -> dict:
         """A6：逐颗读报警码；不是 0 先清、再读；还不是 0 就拒绝运动并点名。
 
         每次真机开始、每次“恢复”之前都要走一遍。
+        55.2 第 2 条：clear=False 时只读、不清（空闲检查用）。
         """
         if not self.bus:
             raise MotionError("还没连接")
@@ -4425,7 +4553,7 @@ class Executor:
                 continue
             before = e
             cleared = False
-            if e != 0:
+            if e != 0 and clear:
                 try:
                     cleared = bool(m.clear_error())
                 except Exception:  # noqa: BLE001
@@ -4438,7 +4566,7 @@ class Executor:
             rows.append({"name": name, "before": f"0x{before:04X}",
                          "after": None if e is None else f"0x{e:04X}",
                          "cleared": cleared, "error": ""})
-            if e not in (0, None):
+            if e not in (0, None) or (not clear and before != 0):
                 bad.append(f"{name}(0x{e:04X})")
             elif e is None:
                 bad.append(f"{name}(清后读不到)")
@@ -4845,8 +4973,13 @@ class Executor:
             c2 = self.bus.cfg["J2"]
             want = c2.required_current_limit_a
             if want is not None:
+                # 55.2 第 6 条：回读不到也拒（原来 None 放行）
                 now2 = self.bus.current_limit_readback.get("J2")
-                if now2 is not None and abs(now2 - float(want)) > 0.05:
+                if now2 is None:
+                    raise MotionError(
+                        f"J2 限流回读不到，判不了是不是要改成 {float(want):g} A：拒绝。"
+                        "重新连接一次再试")
+                if abs(now2 - float(want)) > 0.05:
                     raise MotionError(
                         f"J2 限流要改成 {float(want):g} A：先问用户；用户说“换”再勾上那一项重做")
         rows = []
@@ -4881,6 +5014,8 @@ class Executor:
                 except Exception:  # noqa: BLE001
                     pass
                 if not m.enable():
+                    # 55.2 第 6 条：enable() 返回 False，这一颗可能其实已经使能——先失能再抛
+                    _disable_checked(m, name)
                     raise MotionError(f"{name} 使能无应答")
                 m.set_mode(MODE_CURRENT)
                 m.set_current_a(0.0)
@@ -4903,7 +5038,7 @@ class Executor:
             if name == "J2" and not j2_6a and c.required_current_limit_a is not None:
                 # 兜底：万一上面那一步被绕过，这里再问一次（不再往下写）
                 lim_now = m.current_limit_a()
-                if lim_now is not None and abs(lim_now - float(c.required_current_limit_a)) > 0.05:
+                if lim_now is None or abs(lim_now - float(c.required_current_limit_a)) > 0.05:
                     if not was_on:
                         try:
                             m.disable()
@@ -5950,7 +6085,10 @@ class Handler(BaseHTTPRequestHandler):
                 rep = EXEC.bus.enable_all(
                     bool(body.get("confirmed_supported")),
                     bool(body.get("power_cycle_confirmed")),
-                    allow_restart=bool((EXEC.bus.latch_status() or {}).get("park_stop")))
+                    # 55.2 第 4 条：只有正常停机走完（park_result == "parked"）才可以不断电再使能；
+                # 停机中途中止、disable_failed、失能那一段按了停、就地失能都要断电。
+                allow_restart=bool((EXEC.bus.latch_status() or {}).get("park_stop")
+                                   and (EXEC.park_step or {}).get("park_result") == "parked"))
                 # 35.2 第 4 条：启动前只读到的 0x1C/0x1D/0x1E 记进会话
                 try:
                     pb = (rep or {}).get("profile_before") or {}
@@ -5988,7 +6126,12 @@ class Handler(BaseHTTPRequestHandler):
                         EXEC.msg = ("臂在停机姿态（搁架上）。先点“抬回预停机点”离开搁架，"
                                     "再回零或做别的。")
                 except Exception as exc:  # noqa: BLE001
-                    EXEC.msg = f"已使能，但读姿态失败：{exc}"
+                    # 55.2 第 10 条：读不到姿态 = 启动比对做不了 = 拦（原来只写一句话）
+                    EXEC.park_block = {"max_diff_deg": None, "diffs": None,
+                                       "reason": f"读不到当前姿态，启动比对做不了（{exc}）",
+                                       "ts": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                    EXEC.msg = (str(EXEC.park_block["reason"])
+                                + "。已拒绝一切运动；看过实物后点“已确认”解除。")
                 return self._json(200, {"ok": True, "report": rep, "msg": EXEC.msg,
                                         "park_check": check})
             if p == "/api/ik_all":

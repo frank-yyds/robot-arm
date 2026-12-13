@@ -1100,7 +1100,11 @@ function updateUI(s) {
   // 重走启动序列；紧急全部失能 / 扶持停机 / 通信中断失能 / 停机中途中止都置了真锁存，
   // 要拉空开断电 ≥10 s、重新上电、勾“已经断电重上电”才能启动。
   const latS = s.disabled_latch || {};
-  const parkStopOnly = !!latS.park_stop && !latS.disabled_latch;
+  // 55.2 第 4 条：只在 park_result == "parked"（正常停机走完）时才说“不用断电”；
+  // 停机中途中止、disable_failed、失能那一段按了停、就地失能都要断电。
+  const parkedOnly = !!latS.park_stop && !latS.disabled_latch && s.park_result === 'parked';
+  const parkStopOnly = parkedOnly;
+  const stopNotParked = !!latS.park_stop && !latS.disabled_latch && s.park_result !== 'parked';
   $('btn-enable').disabled = !s.connected || !owner || s.startup_done || busy || dragActive || stale;
   const psNote = document.getElementById('parkstop-note');
   if (psNote) {
@@ -1108,6 +1112,10 @@ function updateUI(s) {
       psNote.style.display = 'block';
       psNote.textContent = '刚才是正常停机（六颗按停机流程失能、回读都是失能）：'
         + '可以直接点“使能”重新走一遍启动序列（不用断电），或者点“离开搁架”后继续。';
+    } else if (stopNotParked && !s.startup_done) {
+      psNote.style.display = 'block';
+      psNote.textContent = '上一次停机没有正常走完（中途中止 / 失能时出错 / 就地失能）：'
+        + '扶住臂 → 点“全部失能” → 拉空开断电 ≥10 s → 上电 → 再启动。';
     } else {
       psNote.style.display = 'none';
     }
@@ -1161,7 +1169,7 @@ function updateUI(s) {
     dropBtn.disabled = !s.connected || !owner || busy || dragActive || lat ||
       !s.startup_done || dropPhases.indexOf(ph) < 0;
     dropBtn.title = lat ? '已经失能过：请拉空开断电'
-      : '只有在停机流程第 3–6 步停住/中止、q1 差 ≤2°、J4 轴高 ≤175 mm 时才可用';
+      : '只有在停机流程第 3–6 步停住/中止、q1 差 ≤1.5°、J4 轴高不高于上限（金属臂 = 名义接住高度 + 允差）时才可用；就地失能以后要拉空开断电';
   }
   // 紧急失能故意不检查 unsafe；只要连接/控制权/不在运动/不在拖动
   $('btn-disable-all').disabled = !s.connected || !owner || busy || dragActive;
@@ -1436,7 +1444,10 @@ function updateIdleBanner(s) {
     if (btn) btn.style.display = 'none';
     return;
   }
-  txt.textContent = `空闲 ${Math.max(1, Math.round(idle.remaining_s))} 秒后自动停机（50%→25%）`;
+  // 55.2 第 10 条：金属臂空闲到点是“回零位保持”，不是“自动停机”，横幅照实写
+  txt.textContent = idle.action === 'home'
+    ? `空闲 ${Math.max(1, Math.round(idle.remaining_s))} 秒后回零位保持（25% 速度；金属臂，G2 之前不回搁架）`
+    : `空闲 ${Math.max(1, Math.round(idle.remaining_s))} 秒后自动停机（50%→25%）`;
   if (btn) btn.style.display = '';
   if (!idle._warned) {
     idle._warned = true;
