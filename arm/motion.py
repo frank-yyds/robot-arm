@@ -1184,9 +1184,10 @@ class Motion:
                               "q0": float(q_from[i])}
         # 计划 T 只按匀速估，实际还有加速段/摩擦/轮询；给足余量
         timeout = max(5.0, seg["T"] * 1.5 + 3.0)
-        # 52.5 第 4 条：计时从“第一次真读到位置”起——t0 之前可能已经有一段
-        # 读不到位置（上一段的后半），原来的写法会让第一拍就判“0.5 s 没应答”
-        last_ok = {n: None for n in self.order}
+        # 54.2 第 5 条：`last_ok` 初值 = 这一段开始的时刻（一律是“现在”）。
+        # 52.5 第 4 条把它写成 None，结果“一颗从这一段一开始就不应答”只能等段超时（≥5 s），
+        # 0.5 s 判据不起作用。初值给 t0 不会“第一拍就判”：第一拍离段开始只有几十毫秒。
+        last_ok = {n: t0 for n in self.order}
         consec = 0
         lag_ref_t = {n: None for n in self.order}
         err0 = {n: None for n in self.order}
@@ -1265,7 +1266,7 @@ class Motion:
                 if st.out_deg is None:
                     q.append(None)
                     errs[n] = None
-                    if last_ok[n] is not None and now - last_ok[n] > POS_LOST_ABORT_S:
+                    if now - last_ok[n] > POS_LOST_ABORT_S:
                         self._abort(f"{n} 位置读数 {POS_LOST_ABORT_S:g} s 没应答"
                                     "（通信丢包，不是关节故障）")
                     continue
@@ -1549,7 +1550,7 @@ class Motion:
         TARGET_DT = 0.02
         t_start = time.monotonic()
         timeout = max(10.0, T * 0.8 + 8.0)   # 只用于“目标流结束后等真正到位”
-        last_ok = {n: t_start for n in self.order}
+        last_ok = {n: t_start for n in self.order}   # 54.2 第 5 条：初值 = 段开始
         err_ref = {n: None for n in self.order}
         err_ref_t = {n: t_start for n in self.order}
         last_poll = 0.0
@@ -1571,7 +1572,7 @@ class Motion:
                 if st.out_deg is None:
                     q.append(None)
                     errs[n] = None
-                    if last_ok[n] is not None and now - last_ok[n] > POS_LOST_ABORT_S:
+                    if now - last_ok[n] > POS_LOST_ABORT_S:
                         self._abort(f"{n} 位置读数 {POS_LOST_ABORT_S:g} s 没应答"
                                     "（通信丢包，不是关节故障）")
                     continue

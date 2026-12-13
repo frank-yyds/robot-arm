@@ -1423,6 +1423,9 @@ class Executor:
                             "扶住这一段，再决定是否单颗失能或拉空开。"),
                 }
                 self.msg = self.hold_failure["msg"]
+                # 54.2 第 6 条：新的 hold_failure 出现就清掉全部强制继续令牌
+                # （没用的令牌不能留在 30 s 里放行别的新拦截）
+                self.clear_force_tokens(f"新 hold_failure：{name}")
                 if self.recorder:
                     try:
                         self.recorder.command("hold_failure",
@@ -2281,6 +2284,10 @@ class Executor:
         return self.force_tokens.snapshot()
 
     def _ready_for_motion(self, allow_hold: bool = False):
+        # 54.2 第 6 条：**先过门槛，再用令牌、清 hold_failure**。原来顺序反了：没标定完时
+        # 一个强制继续的令牌会先把 hold_failure 清掉，然后才被门槛拒——用户以为"放掉的那条
+        # 已经没了"，其实还在。
+        self._require_gate("运动命令")
         if self.hold_failure:
             if self._force("hold_failure"):
                 self.hold_failure = None
@@ -2331,8 +2338,7 @@ class Executor:
             else:
                 raise MotionError("臂在中止保持状态：先点“恢复”，或走“停机 / 扶持停机”；"
                                   "确认过环境安全可以点“强制继续”")
-        # 52.1 第 1 条：金属臂没标定完，一切运动都拒（旧臂恒过）
-        self._require_gate("运动命令")
+        # 门槛已经在本函数开头过过了（54.2 第 6 条）；这里只保留"最后一道"的意思不重复。
 
     def _reject_if_parking(self):
         if self.park_active or (self._park_thread and self._park_thread.is_alive()):
@@ -3619,6 +3625,16 @@ class Executor:
                 q6 = float(park_pose[5])
         return [q1, q2, 90.0 - q2, float(q4), float(q5), float(q6)]
 
+    def j2_descent_blocked(self) -> str:
+        """54.2 第 7 条：47.3 写下的“J2 下限要重算”标记（停机要读它）。"""
+        try:
+            cal = (cfgmod.load_joints() or {}).get("calibration") or {}
+            if cal.get("j2_descent_limit_blocked"):
+                return str(cal.get("j2_descent_note") or "j2_descent_limit_blocked")
+        except Exception:  # noqa: BLE001
+            return ""
+        return ""
+
     def park_z_start(self) -> float:
         """52.3 第 2 条：预停机点 J4 轴高度（金属臂 189.6、旧臂 168.0 都从 park.json 取）。"""
         pk = self.park_config()
@@ -3637,6 +3653,14 @@ class Executor:
         cons = self.park_config().get("park_consistency") or {"ok": True, "problems": []}
         if not cons.get("ok"):
             raise MotionError("停机点配置对不上，拒绝停机：" + "；".join(cons["problems"]))
+        # 54.2 第 7 条：J2 的运动中限位 < 88° 时，停机分步下降的下限（151.9 / J2 87.1°）
+        # 超了安全限位；47.3 第 4 条要"停机一直拒绝、告诉 PC 重算下限"。这个标记以前只写
+        # 不读，现在真读——真机、mock 都拒。
+        j2block = self.j2_descent_blocked()
+        if j2block:
+            raise MotionError(
+                "J2 的运动中限位 < 88°，停机分步下降的下限 151.9（J2 87.1°）超了："
+                "等 PC 重算下降下限再停机（47.3 第 4 条）。" + (f"（记录：{j2block}）" if j2block else ""))
         m = self.planning_motion()
         if m.status.get("busy"):
             raise MotionError("正在运动，先按停")
@@ -3793,10 +3817,23 @@ class Executor:
             raise MotionError(
                 f"q1={q[0]:.2f}° 和教的 q1={q1p:.2f}° 差 {dq1:.1f}° > 2°："
                 "不在搁架正上方，就地失能会摔倒，拒绝")
-        z = park_z_of_q2(self.robot, float(q[1]))
-        if z > 175.0:
+        # 54.2 第 8 条：175 mm 是旧臂的数，按配置取（`park_drop_max_j4_z_mm`，
+        # 没有就退回 175 并说明）；`contact_mismatch` 时不许用（臂可能正压在导入斜面上）。
+        if phase == "contact_mismatch":
             raise MotionError(
-                f"按实测角算出的 J4 轴高 {z:.1f} mm > 175 mm：太高，落到搁架上会撞，拒绝")
+                "现在是 contact_mismatch（接住高度和记录差太多，臂可能压在导入斜面上）："
+                "不许用“就地失能”，请扶持停机或者人工处理")
+        z_max = self.park_cfg.get("park_drop_max_j4_z_mm")
+        try:
+            z_max = float(z_max) if z_max is not None else 175.0
+        except (TypeError, ValueError):
+            z_max = 175.0
+        z = park_z_of_q2(self.robot, float(q[1]))
+        if z > z_max:
+            raise MotionError(
+                f"按实测角算出的 J4 轴高 {z:.1f} mm > {z_max:.0f} mm：太高，落到搁架上会撞，拒绝"
+                + ("" if self.park_cfg.get("park_drop_max_j4_z_mm") is not None
+                   else "（配置里没有 park_drop_max_j4_z_mm，按旧臂的 175 算）"))
         gap = float(self.park_cfg.get("disable_gap_s") or 0.5)
         disabled: list[str] = []
         order = list(self.park_cfg.get("disable_order") or
@@ -3990,6 +4027,7 @@ class Executor:
                 cur_q = m.read_q()
                 lowest = None
                 contact = False
+                pending_contact = None      # 54.2 第 8 条：第一次接住的 z，失能成功以后再写
                 while z > z_min + 1e-6:
                     check_stop()
                     nz = max(z_min, round(z - step_mm, 3))
@@ -4028,23 +4066,10 @@ class Executor:
                                 f"{x.get('name')}({x.get('reason')})" for x in un)
                         return
                     if verdict == "first":
-                        try:
-                            # 52.3 第 1 条 / 52.6 第 1 条：配置在临时目录里（自检）或
-                            # mock 连着真实配置时就只在内存里记，不写真实 config/park.json
-                            in_mem = (bool(getattr(self, "config_is_isolated", False))
-                                      or bool(getattr(self.bus, "is_mock", False)))
-                            pk2 = json.loads(json.dumps(self.park_cfg))
-                            old_cz = (self.park_cfg or {}).get("contact_j4_z")
-                            pk2["contact_j4_z"] = round(float(z), 2)
-                            pk2["contact_j4_z_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-                            if not in_mem:
-                                cfgmod.save_park(pk2)
-                                self._log_cfg_write("park.json", "contact_j4_z",
-                                                    old_cz, pk2["contact_j4_z"],
-                                                    "接触高度记录")
-                            self.park_cfg = pk2
-                        except Exception as exc:  # noqa: BLE001
-                            self.msg = f"接触高度记录失败（不影响停机）：{exc}"
+                        # 54.2 第 8 条：第一次接住的 contact_j4_z **先不写**——要等六颗失能、
+                        # 回读都是失能以后再写（原来在失能序列之前就写了，万一失能失败，
+                        # 记录已经当"接住了"）。这里只记下值，下面失能成功以后再落盘。
+                        pending_contact = {"z": round(float(z), 2)}
                         if self.recorder:
                             try:
                                 self.recorder.command(
@@ -4102,10 +4127,28 @@ class Executor:
                         if disabled:
                             self.bus.startup_done = False
                         return
-                    self.bus.disable_one(name, park_stop=True)   # 受控停机，不置真锁存
-                    disabled.append(name)
+                    # 54.2 第 8 条：disable_one 的返回值要**看**、还要回读——有一颗没失能
+                    # 就不能报 parked（原来不看返回值，有一颗没失能也会报"停机完成"）。
+                    ok_one = self.bus.disable_one(name, park_stop=True)
                     time.sleep(gap)
                     check_stop()
+                    off_now = False
+                    try:
+                        mm = self.bus.motors.get(name)
+                        off_now = (mm is not None and mm.power(timeout=0.1, retries=1) == 0)
+                    except Exception:  # noqa: BLE001
+                        off_now = False
+                    if not ok_one or not off_now:
+                        self.park_step.update({"phase": "disable_failed",
+                                               "reason": f"{name} 没失能",
+                                               "disabled": list(disabled)})
+                        self.park_step["park_result"] = "disable_failed"
+                        self.msg = (f"停机失能失败：{name} 没失能完（回读 "
+                                    f"{'读不到' if not off_now else '电源仍为 1'}）。"
+                                    "其余照现状保持，**不要断电**；请看一眼实物再处理。")
+                        self.bus.startup_done = False
+                        return
+                    disabled.append(name)
                     raw_after = self.bus.read_positions_turns()
                     moved = {}
                     for k, v in raw_before.items():
@@ -4127,9 +4170,53 @@ class Executor:
                         return
                     self.park_step["phase"] = f"disabled_{name}"
                     self.park_step["disabled"] = list(disabled)
+                # 54.2 第 8 条：六颗回读都是失能，才算 parked；这时才写 contact_j4_z
+                still = []
+                for name in order:
+                    try:
+                        mm = self.bus.motors.get(name)
+                        if mm is not None and mm.power(timeout=0.1, retries=1) != 0:
+                            still.append(name)
+                    except Exception:  # noqa: BLE001
+                        still.append(name)
+                if still:
+                    self.park_step.update({"phase": "disable_failed",
+                                           "reason": "这些回读还是使能：" + "、".join(still),
+                                           "disabled": list(disabled)})
+                    self.park_step["park_result"] = "disable_failed"
+                    self.msg = ("停机失能失败：六颗里 " + "、".join(still)
+                                + " 回读还是使能着的。臂还在保持，**不要断电**；请看一眼实物。")
+                    return
+                if pending_contact:
+                    try:
+                        # 52.3 第 1 条 / 52.6 第 1 条：配置在临时目录里（自检）或 mock 连着
+                        # 真实配置时就只在内存里记，不写真实 config/park.json
+                        in_mem = (bool(getattr(self, "config_is_isolated", False))
+                                  or bool(getattr(self.bus, "is_mock", False)))
+                        pk2 = json.loads(json.dumps(self.park_cfg))
+                        old_cz = (self.park_cfg or {}).get("contact_j4_z")
+                        pk2["contact_j4_z"] = float(pending_contact["z"])
+                        pk2["contact_j4_z_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                        if not in_mem:
+                            cfgmod.save_park(pk2)
+                            self._log_cfg_write("park.json", "contact_j4_z",
+                                                old_cz, pk2["contact_j4_z"],
+                                                "接触高度记录（六颗失能回读通过以后）")
+                        self.park_cfg = pk2
+                        if self.recorder:
+                            try:
+                                self.recorder.command(
+                                    "contact_record",
+                                    f"第一次成功停机：接住 J4 轴高度 z={pending_contact['z']:.2f} mm "
+                                    "已记进 park.json（六颗失能回读通过以后）")
+                            except Exception:  # noqa: BLE001
+                                pass
+                    except Exception as exc:  # noqa: BLE001
+                        self.msg = f"接触高度记录失败（不影响停机）：{exc}"
                 self.park_step.update({"phase": "parked", "disabled": list(disabled)})
+                self.park_step["park_result"] = "parked"
                 self.bus.startup_done = False
-                self.msg = "已停机（搁架接住，六颗按 J6→J1 失能），可以关电源"
+                self.msg = "已停机（搁架接住，六颗按 J6→J1 失能、回读都是失能），可以关电源"
             except _ParkStop:
                 hold_after_stop("用户按停")
             except MotionError as exc:
