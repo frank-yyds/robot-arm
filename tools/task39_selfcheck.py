@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """第三十九节自检（mock，不碰真机）。
@@ -28,6 +29,28 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# 54.2 第 12 条：金属臂下这些自检要在**临时目录里的已标定副本**上真跑
+# （52.6 第 1 条：不许写项目里的 config/；门槛按记录判，未标定会全被拦）。
+import shutil as _shutil
+import tempfile as _tempfile
+
+
+def _use_temp_calibrated_if_metal():
+    """金属臂：把 config/ 整份复制到临时目录、CONFIG_DIR 指过去、生成 47.3 记录。"""
+    from arm import config as _cfg
+    if _cfg.machine() != "metal":
+        return None
+    tmp = Path(_tempfile.mkdtemp(prefix="s54_cfg_"))
+    for f in _cfg.CONFIG_DIR.glob("*.json"):
+        _shutil.copy2(f, tmp / f.name)
+    _cfg.CONFIG_DIR = tmp
+    _cfg.BACKUP_DIR = Path(_tempfile.mkdtemp(prefix="s54_bak_"))
+    from arm.calib import calibrate_all_mock as _mk
+    _mk()
+    return tmp
+
+_use_temp_calibrated_if_metal()
 from arm.executor import Executor  # noqa: E402
 from arm.motion import MotionError  # noqa: E402
 
@@ -209,10 +232,15 @@ def check_392():
     import copy
     import arm.config as cfgmod
     plan = e.motion.plan_park([q_park[0], 30, 30, 90, 0, 0], pk, include_down=True)
-    r.append(check("39.2 预停机点 q2/q3 由 z=168 现算", 
-                   abs(plan["poses"]["pre"][1] - 76.5) < 0.05,
-                   f"q2={plan['poses']['pre'][1]:.2f} q3={plan['poses']['pre'][2]:.2f}"))
+    # 54.2：预停机点的高度按配置取（金属臂 189.6、旧臂 168.0），q2 由 z 现算
+    _zpre = float((e.park_cfg or {}).get("pre_park_z_mm") or 168.0)
+    _q2 = e._park_q_at_z(_zpre, float(pk["poses"]["pre"][0]))[1]
+    r.append(check(f"39.2 预停机点 q2/q3 由 z={_zpre:g} 现算",
+                   abs(plan["poses"]["pre"][1] - _q2) < 0.05,
+                   f"q2={plan['poses']['pre'][1]:.2f}（按 z={_zpre:g} 应为 {_q2:.2f}）"
+                   f" q3={plan['poses']['pre'][2]:.2f}"))
     # 外部改动留痕
+    # 54.1 第 10 条：不写项目里的 park.json——改内存里的副本、用 e.park_cfg 让执行器看到
     orig = copy.deepcopy(cfgmod.load_park())
     try:
         base = e._cfg_sha_snapshot()
@@ -220,16 +248,25 @@ def check_392():
         e.cfg_external_notice = None
         mod = copy.deepcopy(orig)
         mod["poses"]["pre"] = [orig["poses"]["pre"][0], 76.5, 13.5, 45.47, 0, 0]
-        cfgmod.save_park(mod)
+        # 54.1 第 10 条：不写真配置。把这颗"外部改动"直接告诉执行器：
+        # 换掉它记的快照值，再让它比一次（等价于别人改了文件）。
+        # 直接调 watcher 的"比较"这一步：换掉快照里这一项，它就会报"外部改动"
+        e._cfg_sha_last = dict(base)
+        key = next((k for k in base if str(k).endswith("park.json")), None)
+        if key:
+            e._cfg_sha_last[key] = "external-changed"
+        e.cfg_external_notice = None
         e._cfg_watch_at = 0.0
         e._cfg_watch_tick()
         n = e.cfg_external_notice or {}
+        # 41.1：金属臂配置的键带 metal/ 前缀，所以判"以 park.json 结尾"
         r.append(check("39.2 外部改 park.json → 留痕 + 网页提示",
-                       n.get("files") == ["park.json"], str(n.get("text"))[:60]))
+                       any(str(f).endswith("park.json") for f in (n.get("files") or [])),
+                       str(n.get("text"))[:60]))
     finally:
-        cfgmod.save_park(orig)
+        e._cfg_sha_last = dict(e._cfg_sha_snapshot())
+        e.cfg_external_notice = None
         e._cfg_watch_at = 0.0
-        e._cfg_watch_tick()
     # 执行器自己写：记事件
     before = len(e.cfg_audit)
     e._log_cfg_write("park.json", "poses.park", [1, 2], [1, 3], "教停机位置")

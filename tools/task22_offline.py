@@ -1,4 +1,5 @@
 
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """第二十二节 22.2 / 22.3 / 22.4 的 mock 自检（不连 ECB、不写真 config）。
@@ -18,6 +19,28 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# 54.2 第 12 条：金属臂下这些自检要在**临时目录里的已标定副本**上真跑
+# （52.6 第 1 条：不许写项目里的 config/；门槛按记录判，未标定会全被拦）。
+import shutil as _shutil
+import tempfile as _tempfile
+
+
+def _use_temp_calibrated_if_metal():
+    """金属臂：把 config/ 整份复制到临时目录、CONFIG_DIR 指过去、生成 47.3 记录。"""
+    from arm import config as _cfg
+    if _cfg.machine() != "metal":
+        return None
+    tmp = Path(_tempfile.mkdtemp(prefix="s54_cfg_"))
+    for f in _cfg.CONFIG_DIR.glob("*.json"):
+        _shutil.copy2(f, tmp / f.name)
+    _cfg.CONFIG_DIR = tmp
+    _cfg.BACKUP_DIR = Path(_tempfile.mkdtemp(prefix="s54_bak_"))
+    from arm.calib import calibrate_all_mock as _mk
+    _mk()
+    return tmp
+
+_use_temp_calibrated_if_metal()
 
 
 def _reset_still_for_check(bus, allow_restart: bool = True):

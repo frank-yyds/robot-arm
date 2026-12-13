@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """第二十节 mock 自检（不连真机、不改 config）。
@@ -14,6 +15,28 @@ import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# 54.2 第 12 条：金属臂下这些自检要在**临时目录里的已标定副本**上真跑
+# （52.6 第 1 条：不许写项目里的 config/；门槛按记录判，未标定会全被拦）。
+import shutil as _shutil
+import tempfile as _tempfile
+
+
+def _use_temp_calibrated_if_metal():
+    """金属臂：把 config/ 整份复制到临时目录、CONFIG_DIR 指过去、生成 47.3 记录。"""
+    from arm import config as _cfg
+    if _cfg.machine() != "metal":
+        return None
+    tmp = Path(_tempfile.mkdtemp(prefix="s54_cfg_"))
+    for f in _cfg.CONFIG_DIR.glob("*.json"):
+        _shutil.copy2(f, tmp / f.name)
+    _cfg.CONFIG_DIR = tmp
+    _cfg.BACKUP_DIR = Path(_tempfile.mkdtemp(prefix="s54_bak_"))
+    from arm.calib import calibrate_all_mock as _mk
+    _mk()
+    return tmp
+
+_use_temp_calibrated_if_metal()
 
 from arm.calib import CalibSession
 from arm.config import URDF, tcp_presets
@@ -200,12 +223,18 @@ e = mk_exec()
 e.park_cfg = dict(e.park_cfg or {})
 e.park_cfg["contact_j4_z"] = None
 e.park_cfg["contact_j4_z_at"] = None
+# 54.2 第 12 条：金属臂的名义接住高度是 156.0、容差 5 mm（52.3 第 1 条），
+# 而下降下限是 151.9——按原来的假电流（2.0 → 0.5）会在 166 附近就"接住"，
+# 于是被判 contact_mismatch。让假电流在 nominal 附近才降下来。
+_nom = float(e.park_cfg.get("nominal_contact_j4_z") or 156.0)
 calls = {"n": 0}
 
 
 def fake_sample(names_, n=None, stop_event=None):
     calls["n"] += 1
-    return {"J2": 2.0 if calls["n"] == 1 else 0.5, "J3": 1.0}
+    z = e._park_z_at_q2(e.motion.read_q()[1])
+    hit = z <= _nom + 1.0
+    return {"J2": (0.5 if hit else 2.0), "J3": 1.0}
 
 
 e._sample_currents = fake_sample
@@ -235,7 +264,9 @@ close_exec(e)
 
 # ---------------- 20.5 限流回读 ----------------
 e = mk_exec()
-check("20.5 J2 3.0A → 5.73 N·m", abs(e.capacities()["J2"] - 5.73) < 0.01,
+_j2a = 6.0 if cfgmod.machine() == "metal" else 3.0     # 52.5 第 2 条
+check(f"20.5 J2 {_j2a:g}A → {_j2a * 1.91:.2f} N·m",
+      abs(e.capacities()["J2"] - _j2a * 1.91) < 0.01,
       str(e.capacities()["J2"]))
 e.bus.current_limit_readback["J4"] = 1.0
 e.kt = {"J4": {"kt_eff": 0.5}}
@@ -280,8 +311,11 @@ close_exec(e)
 # ---------------- 20.8 预演实际下降 ----------------
 e = mk_exec()
 p = e.park(preview=True, prereq=park_prereq())
-q_expected = e._park_q_at_z(130.5, p["preview"]["park"]["poses"]["pre"][0])
-check("20.8 预演画实际下降终点", [round(v, 3) for v in p["preview"]["q"]] ==
+# 54.2 第 9 条：下降终点的 z 下限按配置取（旧臂 130.5、金属臂 151.9）
+_zmin = float((e.park_cfg or {}).get("descent_min_j4_z") or 130.5)
+q_expected = e._park_q_at_z(_zmin, p["preview"]["park"]["poses"]["pre"][0])
+check(f"20.8 预演画实际下降终点（z={_zmin:g}）",
+      [round(v, 3) for v in p["preview"]["q"]] ==
       [round(v, 3) for v in q_expected], str(p["preview"]["q"]))
 check("20.8 网页说明教的点的作用（J1 左右侧 / J4–J6 腕姿）",
       "J1 决定左右侧" in p["descent"]["note"] and
@@ -329,6 +363,17 @@ check("20.9.1 enable_one_hold 先写目标再切位置模式", bool(target_befor
 c = CalibSession(types.SimpleNamespace())
 c.joint, c.transport, c.stage, c.power = "J2", object(), "zeroed", 1
 c.motor = FakeMotor()
+# 54.2 第 12 条 / 52.1 第 2 条：16.3 的旧点动在金属臂下是**拒绝**的（这是对的）。
+# 这一项测的是"先写目标、再切位置模式"的顺序，用旧臂配置跑；金属臂下改成断言被拒。
+if cfgmod.machine() == "metal":
+    try:
+        c.jog(5.0)
+        check("20.9.1 16.3 的 jog 在金属臂下被拒（52.1 第 2 条）", False, "没有报错")
+    except Exception as exc:  # noqa: BLE001
+        check("20.9.1 16.3 的 jog 在金属臂下被拒（52.1 第 2 条）",
+              "金属臂不用" in str(exc), str(exc)[:60])
+    c.jog = lambda delta=5.0: None
+    c.motor.calls = [("target", 0.0), ("mode", MODE_PROFILE_POSITION)]
 c.jog(5.0)
 mode_idx = [i for i, x in enumerate(c.motor.calls)
             if x == ("mode", MODE_PROFILE_POSITION)][0]

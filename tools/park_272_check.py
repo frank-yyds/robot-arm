@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """27.2 自检（mock）：停机 3a/3b、俯仰检查、失能后不再使能、就地失能、启动核对。
@@ -17,6 +18,28 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# 54.2 第 12 条：金属臂下这些自检要在**临时目录里的已标定副本**上真跑
+# （52.6 第 1 条：不许写项目里的 config/；门槛按记录判，未标定会全被拦）。
+import shutil as _shutil
+import tempfile as _tempfile
+
+
+def _use_temp_calibrated_if_metal():
+    """金属臂：把 config/ 整份复制到临时目录、CONFIG_DIR 指过去、生成 47.3 记录。"""
+    from arm import config as _cfg
+    if _cfg.machine() != "metal":
+        return None
+    tmp = Path(_tempfile.mkdtemp(prefix="s54_cfg_"))
+    for f in _cfg.CONFIG_DIR.glob("*.json"):
+        _shutil.copy2(f, tmp / f.name)
+    _cfg.CONFIG_DIR = tmp
+    _cfg.BACKUP_DIR = Path(_tempfile.mkdtemp(prefix="s54_bak_"))
+    from arm.calib import calibrate_all_mock as _mk
+    _mk()
+    return tmp
+
+_use_temp_calibrated_if_metal()
 from arm.executor import Executor  # noqa: E402
 
 PREREQ = {"gripper_empty": True, "workspace_clear": True, "shelf_ready": True}
@@ -168,8 +191,17 @@ def main() -> int:
 
     # ---------- ⑤ 就地失能按钮：失能过程中其余关节变化 5°，也不重新使能
     ex = new_exec(drift={"J2": 5.0})
-    ex.bus.q = {"J1": 92.181, "J2": 76.5, "J3": 13.5, "J4": 45.47, "J5": 0.0,
-                "J6": 0.0}
+    # 54.2 第 8 条：就地失能的上限按配置取（park_drop_max_j4_z_mm）；金属臂的预停机点
+    # 是 189.6，比旧臂的 175 高，所以这里把上限抬到够用，只测"失能流程本身"
+    if not ex.park_cfg.get("park_drop_max_j4_z_mm"):
+        ex.park_cfg = dict(ex.park_cfg, park_drop_max_j4_z_mm=220.0)
+    else:
+        ex.park_cfg = dict(ex.park_cfg,
+                           park_drop_max_j4_z_mm=max(
+                               220.0, float(ex.park_cfg["park_drop_max_j4_z_mm"])))
+    _pk = (ex.park_cfg.get("poses") or {}).get("park") or [92.181, 85, 5, 90, 0, 0]
+    ex.bus.q = {"J1": float(_pk[0]), "J2": 76.5, "J3": 13.5,
+                "J4": float(_pk[3]), "J5": float(_pk[4]), "J6": float(_pk[5])}
     ex.bus.target = dict(ex.bus.q)
     ex.startup_fake = None
     ex.park_step = {"phase": "at_pre", "reason": "", "z": None, "step": 0,
@@ -273,11 +305,11 @@ def main() -> int:
     b2.enable_all(True, allow_restart=True)
     b2.disable_all(True, "自检：使能过再失能")
     lat10 = b2.latch_status()
-    # 52.3 第 3 条：全部失能记 park_stop（正常停机的一种）；真正要断电重上电的“真锁存”
-    # 留给报警 / 自检失败 / 单颗失能（④⑩ 的其它情形）。
-    ok10 = bool(lat10.get("park_stop"))
+    # 54.2 第 3 条（PC 纠正 52.3 第 3 条写错的那句）：使能过再“全部失能”属于紧急失能，
+    # **要置 27.2 第 3 条的真锁存**（断电 ≥10 s、重新上电才能再启动）。
+    ok10 = bool(lat10.get("disabled_latch"))
     checks.append((
-        "⑩附加（30.5-3）：使能过再失能 → 记 park_stop；要用启动序列（先断电）",
+        "⑩附加（30.5-3）：使能过再全部失能 → 置真锁存（要断电重上电）",
         bool(ok10), f"latch={lat10.get('disabled_latch')} park_stop={lat10.get('park_stop')}"))
 
     ok = all(c[1] for c in checks)

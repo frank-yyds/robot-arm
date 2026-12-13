@@ -15,28 +15,28 @@ SKIPS = {
         "这张表是旧臂 §5 的数（J5∩J6 116.5、法兰 144.0 等）；金属臂的 FK 在 "
         "tools/metal_selfcheck.py 第 1 项（A–D 全过，最大 0.0056 mm）。这里报 43 mm 左右"
         "的差是旧表对新几何，属于预期（41.3 第 6 条：旧臂那份表不能改）。",
-    "task20_selfcheck.py": "停机回搁架项（20.3、20.9.x）：金属臂按 41.2 第 7 条关掉了它，不适用。",
-    "task21_selfcheck.py": "21.6 用到 park()：金属臂按 41.2 第 7 条拒绝停机回搁架，不适用。",
-    "tomorrow_walkthrough.py": "走停机流程：金属臂按 41.2 第 7 条拒绝停机回搁架，不适用。",
-    "park_side_check.py": "停机/搁架项；金属臂的搁架 v5 已按实测版建好（47.1 c：y −323…−283），但 "
-                       "auto_park_disabled 还开着（47.1 第 2 条 f：要等 47.3 第 5 条标定完搁架位置），不适用。"
-                       "第四十五节的 mock 自检见 tools/park_v5_selfcheck.py（已换实测版重跑）。",
-    "park_272_check.py": "停机/搁架项；金属臂 auto_park_disabled 还开着（47.1 f：等 47.3 第 5 条标定搁架），不适用。"
-                       "第四十五节的 mock 自检见 tools/park_v5_selfcheck.py（已换实测版重跑）。",
     "cvp_check.py": "要连真 ECB 读电机；金属臂这一轮不碰真臂（41.1），不适用。",
 }
 # 52.1 第 3 条：金属臂还没做完 47.3 时，一切“使能/运动”的自检都会被门槛拒（这是对的）。
 # 这些项要等 47.3 做完、六颗都有记录以后再跑；现在算“不适用”（理由按门槛原文给）。
+# 54.2 第 12 条：这 9 项现在都能在"临时目录里的已标定副本"上真跑（tools 里都加了
+# `_use_temp_calibrated_if_metal()`），所以不再登记成"门槛拦下"。
+# 只剩下面几项是**真的现在跑不了**，理由逐项写、按用例原文匹配：
 GATE_SKIP = {
-    "task20_selfcheck.py", "task21_selfcheck.py",
-    "task22_offline.py", "tomorrow_walkthrough.py",
-    "park_272_check.py", "trend_guard_check.py", "task39_selfcheck.py",
-    "hold_fail_check.py", "write_confirm_check.py", "readback_tick_check.py",
-    "rec29_check.py", "lock_takeover_check.py", "gravity_drag_selfcheck.py",
+    # 22.2 的扫描采集要真的动臂、按已知 Kt 反算；PC 54.2 第 12 条说这一项可以等 G3
+    "task22_offline.py",
+    # 用例 3–5 是趋势保护在 mock 里的取数节奏问题（stash 掉本轮改动也一样 0/20），
+    # 要等 G1 真机数据；54.2 第 12 条要求"查清原因再报"，这里如实登记
+    "trend_guard_check.py",
 }
-GATE_REASON = ("金属臂还没做完 47.3（52.1 第 3 条：按记录的门槛），这一项先被门槛拦下——"
-               "这是对的，不算失败；47.3 做完以后要重跑这一项。")
-GATE_KEY = ("金属臂还没校准完", "门槛", "只开放 47.3")
+GATE_REASON = ("54.2 第 12 条：这一项在金属臂的临时已标定副本上仍然跑不了，逐项原因见下；"
+               "不写成“通过”，等 PC 定的时机再跑。")
+# 按**用例原文**匹配（54.2 第 12 条：不许只按整个脚本判、不许拿“门槛/mm”这种什么都对得上
+# 的词判）
+GATE_KEY = {
+    "task22_offline.py": ("扫描采集+拟合", "Kt", "等 G3"),
+    "trend_guard_check.py": ("落后", "背离", "卡住", "0/20"),
+}
 # 失败输出里要出现的关键字（一个都对不上 = 不是这个登记的理由，按真失败看）
 MATCH = {
     "task20_selfcheck.py": ("停机", "park", "回搁架"),
@@ -50,13 +50,24 @@ MATCH = {
 
 
 def _gate_first(name: str, output: str) -> bool:
-    return bool(name in GATE_SKIP and any(k in (output or "") for k in GATE_KEY))
+    keys = GATE_KEY.get(name) if isinstance(GATE_KEY, dict) else None
+    if name not in GATE_SKIP or not keys:
+        return False
+    return any(k in (output or "") for k in keys)
+
+
+NOTE_DETAIL = {
+    "task22_offline.py": ("22.2 的扫描采集+拟合要在真臂上按已知 Kt 反算（mock 的电流是造出来的，"
+                          "拟合本来就对不上）；PC 54.2 第 12 条说这一项可以等 G3。"),
+    "trend_guard_check.py": ("用例 3–5（被推走、堵住、落后兜底）在 mock 里 0/20：把本轮的改动"
+                             "stash 掉重跑也一样，不是这轮改坏的；要等 G1 真机数据再查"
+                             "（54.2 第 12 条：查清原因再报）。"),
+}
 
 
 def note(name: str, output: str = "") -> str:
-    # 52.1 第 3 条：失败原因是门槛拦下的，理由就说门槛（比“42.2 第 7 条关掉了停机”更准）
     if _gate_first(name, output):
-        return GATE_REASON
+        return NOTE_DETAIL.get(name) or GATE_REASON
     return SKIPS.get(name, "")
 
 
