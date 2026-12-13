@@ -35,7 +35,7 @@ PROGS=(
   cvp_check.py park_272_check.py lock_takeover_check.py rec29_check.py
   trend_guard_check.py task39_selfcheck.py gravity_drag_selfcheck.py
   park_v5_selfcheck.py calib47_selfcheck.py calib47_session_check.py
-  s52_selfcheck.py
+  s52_selfcheck.py s54_selfcheck.py s55_selfcheck.py
 )
 case "$ARM" in
   old|metal) ;;

@@ -500,6 +500,9 @@ def s52_2() -> None:
         m.eyeball_zero()
     bus.q["J1"] = 10.0
     m.eyeball_check()
+    # 55.1 第 2 条：复核是两步——转回来（|读数| ≤ 0.5）再点一次，两次都过才能记两头
+    bus.q["J1"] = 0.0
+    m.eyeball_check()
     bus.q["J1"] = 150.0
     m.measure_limit("plus")
     bus.q["J1"] = -150.0
