@@ -104,6 +104,7 @@ class Session:
         self._writer_exited: bool = False
         self._last_event_wall: float = 0.0
         self._last_state_wall: float = 0.0
+        self.quiescent: bool = False
         self._stop = threading.Event()
         self._drop = 0
         self._round = 0
@@ -267,6 +268,15 @@ class Session:
                 (time.monotonic() - self._incident_post["t0"]) >= INCIDENT_POST_S:
             self._finalize_incident()
 
+    def note_activity(self, at: float | None = None) -> None:
+        """52.5 第 8 条：有“操作/运动”时调一次（执行器在 _mark_operation 里调）。"""
+        self._last_activity_wall = float(at if at is not None else time.time())
+
+    def _events_expected(self, now: float) -> bool:
+        """最近 120 s 里有没有该写事件的事（操作、运动）。"""
+        t = getattr(self, "_last_activity_wall", 0.0) or 0.0
+        return bool(t and now - t <= 120.0)
+
     def health(self) -> dict:
         """39.4 第 4 条：记录是不是还在写。执行器每次刷新状态时看它。"""
         now = time.time()
@@ -279,11 +289,18 @@ class Session:
         if th is not None and not th.is_alive() and not self._stop.is_set():
             problems.append("记录线程不在了")
         ev_age = (now - self._last_event_wall) if self._last_event_wall else None
-        if ev_age is not None and ev_age > 120.0:
+        # 52.5 第 8 条：手放没动（保持状态）时 120 s 没有新事件是正常的，不算“记录停了”。
+        # 只有旁边有活动（状态行最近还在写、而且有运动/操作）时，事件 120 s 没新的才报。
+        st_age = (now - self._last_state_wall) if self._last_state_wall else None
+        quiescent = (ev_age is not None and ev_age > 120.0 and st_age is not None
+                     and st_age <= 120.0 and not self._events_expected(now))
+        self.quiescent = bool(quiescent and ev_age is not None and ev_age > 120.0)
+        if ev_age is not None and ev_age > 120.0 and not quiescent:
             problems.append(f"事件 {ev_age:.0f} s 没写新的")
         return {"ok": not problems, "stalled": bool(problems),
                 "problems": problems,
                 "events_stalled": bool(self.events_stalled),
+                "quiescent": bool(getattr(self, "quiescent", False)),
                 "state_stalled": bool(self.state_stalled),
                 "write_error": self.write_error,
                 "write_error_at": self.write_error_at,

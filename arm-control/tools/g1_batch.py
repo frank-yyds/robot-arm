@@ -41,8 +41,11 @@ from __future__ import annotations
 import argparse
 import os
 import json
+import shutil
 import sys
+import tempfile
 import time
+import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -50,14 +53,29 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from arm import config as cfgmod   # noqa: E402
+
 ZERO = [0.0] * 6
 POSE_C = [0.0, 60.0, 30.0, 0.0, -90.0, 0.0]
 ZERO_TOL_DEG = 0.5          # 第 1 批要求“从零位出发”：六颗都得在这个范围里
 VERIFY_LAG_DEG = 3.0        # 落后 >3° 不算停止条件（38.2），只在报告里标红
 STOP_BACKLASH_DEG = 1.0     # 按停回拉 >1° 不算停止条件，只记下来
 TEMP_LIMIT_C = 60.0         # 38.2 温度：任何一颗电机到 60 ℃ 停这一批
+# 52.5 第 7 条：真机上也读逆变器温度（0x60，PC 规定 50 ℃ 停）。mock 没有这个寄存器，
+# 读不到时只按电机 60 ℃ 判，报告里写“mock 读不到”。
+TEMP_INV_LIMIT_C = 50.0
 SETTLE_S = 0.5              # 到位后再读一次位置再发下一段（每段之间至少隔 1 s，见下）
 SEG_GAP_S = 1.0             # 38.1 第 3 条：每段之间至少隔 1 s
+# 52.4 第 5 条：每批开头打印这一批要做什么，等用户输入“开始”
+BATCH_PLAN = {
+    "0 摆位到零位": "从搁架启动以后，先（必要时）离开搁架，再摆到零位。",
+    "1 单关节 ±30° 各 3 遍": "J1…J6 一颗一颗：+30° → 0 → −30° → 0，各 3 遍。全程手在任何时候都能按停。",
+    "2 同步到姿态 C": "六颗一起到姿态 C，再回零位。",
+    "3 零位↔收拢点 30 趟": "3 组 × 10 趟（去/回）；每组第 5 趟去程由脚本/网页按停一次。"
+                       "第 3 组走完请说一下六个关节是不是连续转、有没有异响。",
+    "4 点动": "六颗逐颗 +5° / −5°（网页同一个点动接口）。",
+    "收尾 停机回搁架": "前提三项在网页上勾好，然后停机回搁架（等六颗按 J6→J1 失能）。",
+}
 
 
 # ---------------------------------------------------------------- 公用小工具
@@ -179,9 +197,19 @@ class Batcher:
         if self.token:
             return {"ok": True, "token": self.token}
         s = self.state()
-        # 39.3：网页开着也能跑——脚本自己强制接管控制权（网页下次心跳失败自动转“只看”）
-        try:
-            if s.get("control") and s["control"].get("owner"):
+        # 52.4 第 2 条：拿控制权**不代用户确认**。网页那边有人在控制时先停下问用户，
+        # 用户说可以（终端输入“接管”）才强制接管；原来是脚本直接发 confirmed: true。
+        if s.get("control") and s["control"].get("owner"):
+            owner = s["control"].get("owner")
+            print(f"\n>>> 控制权在 {owner} 手里（通常是开着的网页）。")
+            try:
+                ans = input("    先在那个网页上点“只查看”/关掉标签；或者在这里输入“接管”强制夺取：").strip()
+            except EOFError:
+                ans = ""
+            if ans not in ("接管", "强制接管", "takeover"):
+                raise RuntimeError(
+                    f"控制权在 {owner} 手里，脚本没有去抢（52.4 第 2 条）：先在网页上处理")
+            try:
                 j = self._post("/api/takeover", {"client_id": self.client_id,
                                                  "config_version": str(s.get("config_version") or ""),
                                                  "confirmed": True})
@@ -189,10 +217,10 @@ class Batcher:
                 self.token = str(j.get("token") or "")
                 self._save_token(self.token)
                 self._hb_at = now_s()
-                self.notes.append(f"控制权：强制接管（原 {j.get('old_owner')}）")
+                self.notes.append(f"控制权：用户同意以后强制接管（原 {j.get('old_owner')}）")
                 return j
-        except Exception as exc:  # noqa: BLE001
-            self.notes.append(f"强制接管失败，改用 acquire：{exc}")
+            except Exception as exc:  # noqa: BLE001
+                self.notes.append(f"强制接管失败，改用 acquire：{exc}")
         version = str(s.get("config_version") or "")
         self.config_version = version
         # 上次的 token（执行器重启过就作废，acquire 会报错 → 清掉重来）
@@ -515,10 +543,26 @@ class Batcher:
         s = self.state()
         motor = {j.get("name"): j.get("temp_c") for j in (s.get("joints") or [])}
         inv = {}
+        if self.e is None:
+            # 52.4 第 7 条：HTTP 模式也读逆变器温度（执行器每拍读一次放进 /api/state）
+            got = s.get("inverter_temp") or {}
+            return {"motor": motor,
+                    "inverter": {n: got.get(n) for n in
+                                 ("J1", "J2", "J3", "J4", "J5", "J6")}}
         if self.e is not None and getattr(self.e, "bus", None) is not None:
+            bus = self.e.bus
+            got = {}
+            if hasattr(bus, "read_inverter_temps"):
+                try:
+                    got = dict(bus.read_inverter_temps() or {})
+                except Exception:  # noqa: BLE001
+                    got = {}
             from arm.sca import R_TEMP_INV  # noqa: E402
             for n in ("J1", "J2", "J3", "J4", "J5", "J6"):
-                m = getattr(self.e.bus, "motors", {}).get(n)
+                if n in got:
+                    inv[n] = got[n]
+                    continue
+                m = getattr(bus, "motors", {}).get(n)
                 try:
                     d = m._r(R_TEMP_INV, 2) if m is not None else None
                     inv[n] = None if not d else round(
@@ -545,23 +589,44 @@ class Batcher:
             self._post("/api/speed_scale", {"scale": v})
 
     def clear_abort(self) -> None:
-        """上一段留下的“中止保持”会让下一段被拒（_ready_for_motion）。
+        """52.4 第 2 条：脚本**不再**自己放拦截（原来调 /api/force_continue 把
+        aborted_hold、park_block 一次性放掉）。被拦下就停，打出拦截原文，等用户在
+        网页上处理完、在终端输入“继续”再往下走（见 await_user_go）。"""
+        return None
 
-        G1 脚本自己就是控制方，每段开始前都确认过位置/报警，这里等价于用户点
-        “强制继续（我确认过环境安全）”：一次性放掉 aborted_hold（顺带 park_block），
-        真锁存/没使能那些照样拦。
-        """
-        if self.e is not None:
-            return
+    def blocking(self) -> str:
+        """现在有没有拦截（返回原文；没有返回空串）。"""
         try:
             st = self.state()
-            ph = ((st.get("motion") or {}).get("phase") or "")
-            if ph in ("aborted", "error") or st.get("park", {}).get("block"):
-                self._post("/api/force_continue",
-                           {"keys": ["aborted_hold", "park_block"],
-                            "note": "G1 脚本：上一段中止，位置和报警已确认后继续"})
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            return f"读状态失败：{exc}"
+        ph = str((st.get("motion") or {}).get("phase") or "")
+        if ph in ("aborted", "error"):
+            return f"运动在中止保持（{ph}）：{(st.get('motion') or {}).get('reason') or ''}"
+        pb = (st.get("park") or {}).get("block")
+        if pb:
+            return f"启停比对拦截：{pb}"
+        if st.get("hold_failure"):
+            return f"保持失效：{st.get('hold_failure')}"
+        return ""
+
+    def await_user_go(self, why: str, where: str) -> None:
+        """被拦下：打出拦截原文，等用户在网页上处理完、在终端输入“继续”。"""
+        detail = self.blocking() or why
+        print(f"\n>>> 被拦下（{where}）：{detail}", flush=True)
+        if self.e is not None:
+            raise StopByRule("被拦下", where, detail)
+        while True:
+            try:
+                ans = input("    在网页上处理完以后，输入“继续”再往下走（其它键 = 停）：").strip()
+            except EOFError:
+                ans = ""
+            if ans in ("继续", "继续。", "go", "c", "y", "yes", "Y"):
+                if not self.blocking():
+                    return
+                print("    还有拦截：" + self.blocking(), flush=True)
+                continue
+            raise StopByRule("用户没有说继续", where, detail)
 
     def plan(self, q_target) -> tuple[list[dict], float]:
         """只规划：返回分段和这一段的写入速度（=|位移|/T，最大的那颗）。"""
@@ -624,22 +689,29 @@ class Batcher:
     def stop_backlash_from_events(self) -> dict:
         """执行器在每次按停后 1.5 s 会记一条 stop_backlash 事件（38.2 定义的回拉 +
         刹车距离，六颗都有）。这里把它取回来放进报告。mock 直连时直接读执行器对象。"""
+        last = self.track().get("stop_backlash") or {}
         if self.e is not None:
             # mock 里 _backlash_last 是执行器后台线程过 1.5 s 才写的：等它
             t0 = now_s()
             while now_s() - t0 < 3.0:
-                last = getattr(self.e, "_backlash_last", None) or {}
+                last = getattr(self.e, "_backlash_last", None) or last
                 if last:
-                    return {"backlash": {k: v.get("backlash_deg") for k, v in last.items()},
-                            "event": None}
+                    break
                 time.sleep(0.2)
-            return {}
+        # 52.4 第 4 条：从执行器的结构化字段取，不从中文事件文字里切
+        if isinstance(last, dict) and last:
+            out = {k: (v.get("backlash_deg") if isinstance(v, dict) else None)
+                   for k, v in last.items()}
+            return {"backlash": out, "event": {"source": "state.track.stop_backlash"}}
         ev = self._recent_event("按停回拉（38.2")
         out: dict = {}
         if not ev:
             return out
         txt = str(ev.get("text") or "")
-        body = txt.split("：", 1)[-1]
+        # 52.4 第 4 条：原来在第一个“：”切开，那个冒号在“38.2：”里，J1 的数被丢掉；
+        # 现在只在“按停回拉（38.2：沿原方向最远点 − 保持位置）”（括号里的说明）之后切
+        body = txt.split("保持位置）", 1)[-1]
+        body = body.split("：", 1)[-1] if "：" in body else body
         for part in body.replace("；", ";").split(";"):
             part = part.strip()
             if "=" not in part:
@@ -668,15 +740,16 @@ class Batcher:
             return self.e.stop_all("用户按停", source=source)
         return self._post("/api/stop", {"source": source})
 
-    def unpark(self, confirmed: bool = True) -> dict:
+    def unpark(self, confirmed: bool = False) -> dict:
         """39.1：离开搁架（J2 单独抬到 30° → J3 和腕到收拢点）。
 
-        confirmed=True 就是网页“确认抬回”：启动比对差 >2° 或上次不是正常停机时，
-        脚本这边已经确认实物在搁架上（G2 每轮刚停机完）。
+        52.4 第 2 条：**不再**默认 confirmed=True（脚本不代用户确认“确认抬回”）；
+        被拦下就返回原文，由调用方停下、等用户。
         """
         if self.e is not None:
-            return self.e.unpark(preview=False, confirmed=confirmed)
-        return self._post("/api/park/unpark", {"preview": False, "confirmed": confirmed})
+            return self.e.unpark(preview=False, confirmed=bool(confirmed))
+        return self._post("/api/park/unpark", {"preview": False,
+                                               "confirmed": bool(confirmed)})
 
     def recover(self) -> dict:
         if self.e is not None:
@@ -725,15 +798,36 @@ class Batcher:
             return self.e.test_poll_hold(on)
         return self._post("/api/test/poll_hold", {"on": on})
 
-    def park(self) -> None:
+    def park(self, prereq=None) -> None:
+        """52.4 第 5 条：停机前提三项由用户在网页上勾，不由脚本代勾。
+
+        prereq 不给 → 不传（执行器会以“前提没勾选”拒绝，脚本照实停下）。
+        """
+        body = {"preview": False}
+        if prereq:
+            body["prereq"] = dict(prereq)
         if self.e is not None:
-            self.e.park(False, prereq={"gripper_empty": True, "workspace_clear": True,
-                                       "shelf_ready": True})
+            self.e.park(False, prereq=prereq)
         else:
-            self._post("/api/park", {"preview": False,
-                                     "prereq": {"gripper_empty": True,
-                                                "workspace_clear": True,
-                                                "shelf_ready": True}})
+            self._post("/api/park", body)
+
+    def park_result(self) -> dict:
+        """52.3 第 6 条：停机最后到了哪一步（park_step.park_result）+ 关键数。"""
+        st = self.state()
+        pk = (st.get("park") or {})
+        step = pk.get("step") or {}
+        return {"phase": step.get("phase"), "park_result": step.get("park_result"),
+                "contact_z": step.get("contact_z"), "I0": step.get("I0"),
+                "I1": step.get("I1"), "z": step.get("z"), "step": step.get("step"),
+                "disabled": step.get("disabled"), "reason": step.get("reason"),
+                "state": st}
+
+    def track(self) -> dict:
+        """52.4 第 4 条：执行器自己算的跟踪落后 / 按停回拉（结构化字段）。"""
+        try:
+            return self.state().get("track") or {}
+        except Exception:  # noqa: BLE001
+            return {}
 
     def park_step(self) -> dict:
         return (self.state().get("park") or {}).get("step") or {}
@@ -816,13 +910,29 @@ class G1Runner:
         t = self.b.temps()
         self.temp_log.append({"at": where, "time": time.strftime("%H:%M:%S"),
                               "motor": t["motor"], "inverter": t["inverter"]})
+        # 52.4 第 7 条：读不到（None）算“读不到”，停下（原来 None 直接放过 60 ℃ 判据）
+        unread = {n: v for n, v in t["motor"].items() if v is None}
+        unread_inv = {n: v for n, v in (t.get("inverter") or {}).items() if v is None}
+        if unread or unread_inv:
+            raise StopByRule("温度读不到", where,
+                             f"电机温度 {list(unread)}、逆变器温度 {list(unread_inv)} 读不到")
         hot = {n: v for n, v in t["motor"].items()
                if v is not None and float(v) >= TEMP_LIMIT_C}
-        hot_inv = {n: v for n, v in t["inverter"].items()
-                   if v is not None and float(v) >= TEMP_LIMIT_C}
+        inv = t.get("inverter") or {}
+        hot_inv = {n: v for n, v in inv.items()
+                   if v is not None and float(v) >= TEMP_INV_LIMIT_C}
         if hot or hot_inv:
-            raise StopByRule("电机温度到 60 ℃", where,
-                             f"电机 {hot} 逆变器 {hot_inv}")
+            raise StopByRule("电机 / 逆变器温度到限", where,
+                             f"电机≥{TEMP_LIMIT_C:g}℃ {hot} 逆变器≥{TEMP_INV_LIMIT_C:g}℃ {hot_inv}")
+
+    def _plan_preview(self, q_to):
+        """52.5 第 5 条：先要执行器的预览（它会给插段后的点列表）。"""
+        try:
+            if self.b.e is not None:
+                return self.b.e.move_joints([float(v) for v in q_to], preview=True)
+            return self.b._post("/api/move_joints", {"q": list(q_to), "preview": True})
+        except Exception:  # noqa: BLE001
+            return None
 
     # ---- 一段 ----
     def do_seg(self, batch: str, joint: str, q_target, where: str) -> LegResult | None:
@@ -835,6 +945,16 @@ class G1Runner:
         q_to = [float(v) for v in q_target]
         t_seg = time.time()
         try:
+            # 52.5 第 5 条：先要执行器的预览——臂在搁架上方、这条命令要动 J1 时，
+            # 执行器会插“先抬 J2 到 30°”并从新起点重规划；按它给出的点列表（最后一段的目标）走
+            prev = self._plan_preview(q_to)
+            guard = (prev or {}).get("shelf_guard") or {}
+            if guard.get("inserted"):
+                segs_pv = (prev.get("preview") or {}).get("segments") or []
+                if segs_pv:
+                    q_to = [float(v) for v in segs_pv[-1]["q_target"]]
+                    self.notes.append(f"{where}：执行器插了“先抬 J2 到 30°”并从新起点重规划，"
+                                      f"目标改成插段后的终点 {fmt_q(q_to)}")
             segs, vel = self.b.plan(q_to)
         except Exception as exc:  # noqa: BLE001
             raise StopByRule("预演被拒（围栏/力矩/限位）", where, str(exc)) from None
@@ -914,6 +1034,23 @@ class G1Runner:
                                                (now_s() - tr_t0) + 0.3)
             else:
                 leg.notes = "trace 没起来：起步反向/落后没量"
+            # 52.4 第 4 条：最大落后用执行器自己的跟踪落后（期望轨迹 − 实际），
+            # 不用“离终点最近时还差多少”——到了终点它就是 0。
+            tr = self.b.track() or {}
+            ml = (tr.get("max_lag_deg") or {})
+            moved = [f"J{i+1}" for i in range(6)
+                     if abs(float(q_to[i]) - float(leg.q_from[i])) > 0.05]
+            # 起步反向仍从 trace 里算（执行器只给落后）；最大落后换成执行器的数
+            back_part = str(leg.notes or "")
+            back_part = "；".join(x for x in back_part.split("；")
+                                  if "反向" in x and "落后" not in x)
+            if ml:
+                cur = {n: ml.get(n) for n in moved if ml.get(n) is not None}
+                if cur:
+                    nmax = max(cur, key=lambda k: cur[k])
+                    leg.notes = ((back_part + "；") if back_part else "") + \
+                        "执行器落后 " + " ".join(f"{n} {cur[n]:.2f}°" for n in moved) + \
+                        f"；最大落后 {nmax}：{cur[nmax]:.2f}°"
         except Exception as exc:  # noqa: BLE001
             leg.notes = f"trace 分析失败：{exc}"
         if abort:
@@ -991,17 +1128,67 @@ class G1Runner:
 
     # ---- 批次 ----
     def begin_batch(self, name: str):
+        """52.4 第 5 条：每批开头打印这一批要做什么，等用户输入“开始”才动。"""
+        plan = BATCH_PLAN.get(name, "")
+        print(f"\n=== 第 {name} 批开始：{plan}", flush=True)
+        if not getattr(self.args, "auto_go", False) and self.b.e is None:
+            try:
+                ans = input("    说“开始”再动（其它输入 = 停）：").strip()
+            except EOFError:
+                ans = ""
+            if ans not in ("开始", "go", "y", "yes", "Y"):
+                raise StopByRule("用户没说开始", f"第 {name} 批前", ans or "（没有输入）")
         self.batch_name = name
         self.batch_t0 = now_s()
         self.batch_stat = {"legs": 0, "max_back": 0.0, "max_back_at": "",
                            "max_lag": 0.0, "max_lag_at": "", "resend": 0,
                            "alarms": 0, "aborted": 0}
 
+    def j5j6_peak(self) -> dict:
+        """52.4 第 8 条：J5、J6 自己的目标不变时，位置的峰峰值（帧率按推送 20 Hz 估）。
+
+        执行器没给原始序列，这里退一步用 trace 文件（scripts 里开着 200 Hz 的 trace）；
+        读不到就返回 None，报告里写“没量”。用户看到抖动时按“标记”记一笔。
+        """
+        out = {}
+        try:
+            tr = ((self.b.state().get("trace") or {}).get("path"))
+        except Exception:  # noqa: BLE001
+            tr = None
+        if not tr:
+            return {"J5": None, "J6": None, "note": "没有 trace 文件，峰峰值没量"}
+        try:
+            import csv as _csv
+
+            vals = {"J5": [], "J6": []}
+            with open(tr, "r", encoding="utf-8", errors="replace") as fh:
+                for row in _csv.reader(fh):
+                    if len(row) < 5 or row[3] not in vals:
+                        continue
+                    try:
+                        vals[row[3]].append(float(row[4]))
+                    except Exception:  # noqa: BLE001
+                        pass
+            for n, vs in vals.items():
+                out[n] = None if not vs else round(max(vs) - min(vs), 3)
+            out["note"] = f"trace = {tr}"
+        except Exception as exc:  # noqa: BLE001
+            return {"J5": None, "J6": None, "note": f"读 trace 失败：{exc}"}
+        return out
+
     def end_batch(self, temp_note: str = ""):
         t = self.b.temps()
+        extra = {"temp_note": temp_note}
+        if self.batch_name.startswith("3"):
+            # 52.4 第 8 条：第 3 批加“J5、J6 自己的目标不变时位置的峰峰值”一列
+            extra["j5j6_peak"] = self.j5j6_peak()
+        if self.batch_stat:
+            extra["batch_stat"] = dict(self.batch_stat)
         self.batches.append({"batch": self.batch_name,
                              "wall_s": round(now_s() - self.batch_t0, 2),
-                             **self.batch_stat, "temp": t, "temp_note": temp_note})
+                             **self.batch_stat, "temp": t, **extra})
+        if temp_note:
+            self.notes.append(f"{self.batch_name}：{temp_note}")
         self.temp_log.append({"at": f"{self.batch_name} 结束",
                               "time": time.strftime("%H:%M:%S"),
                               "motor": t["motor"], "inverter": t["inverter"]})
@@ -1192,19 +1379,36 @@ class G1Runner:
             time.sleep(0.2)
         if press_no == "agent":
             press_no = "agent_script"
+        # 52.4 第 3 条：中止原因必须是**这一次的按停**（来源 web / agent）才算“按停生效”；
+        # 别的原因（起步反向、目标不变却被带着走、保持失效、心跳中止……）停下整批、报原文。
+        reason_txt = str(self.b.phase_reason() or "")
+        stop_src_ok = bool(pressed) and reason_txt.startswith(("按停", "脚本按停"))
         self.stop_events.append({
             "where": where, "source": press_no, "pressed": pressed,
+            "stop_source_ok": stop_src_ok, "reason": reason_txt,
             "q_at_press": q_press, "q_hold": q_hold, "kept": kept,
             "back_deg_J1": back,
             "within_1deg": (back is not None and back <= STOP_BACKLASH_DEG),
             "backlash_38_2": ev_back.get("backlash") or {},
             "brake_deg": ev_back.get("brake") or {},
         })
+        if pressed and not stop_src_ok:
+            raise StopByRule("按停生效但中止原因不是这一次的按停", where, reason_txt or "（没记原因）")
         if not pressed:
             raise StopByRule("按停没发生（等 60 s 没进入中止保持）", where,
                              f"段落总时长 {total_T:.1f} s、按停定在 {stop_after:.1f} s")
         self.wait_idle(30.0)
         if self.b.phase() in ("aborted", "error", "stopping"):
+            # 52.4 第 3 条：recover 之前先把 hold_failure 原文记进报告（recover 会把它清掉）
+            hf = None
+            try:
+                hf = self.b.hold_failure()
+            except Exception:  # noqa: BLE001
+                hf = None
+            if hf:
+                self.report.setdefault("hold_failure_before_recover", []).append(
+                    {"where": where, "hold_failure": hf})
+                raise StopByRule("保持失效（恢复之前先记下来）", where, str(hf))
             try:
                 self.b.recover()
             except Exception as exc:  # noqa: BLE001
@@ -1294,34 +1498,89 @@ class G1Runner:
 
     # ---- 第 4 批：点动 ----
     def batch4(self):
+        """第 4 批：点动。
+
+        52.4 第 4 条：`/api/jog` 是**相对当前位置**的——从 q0+5 点 −5° 到的是 q0
+        （原来按 q0−5 算，每行都差 5°）。所以每一步的期望值都按“上一步的实际位置 + d”算，
+        不按固定的 q0。
+        --jog-manual：这一批真的跳过（按提示用户自己在网页点），不再“一下转 10°”。
+        """
         self.begin_batch("4 点动")
         q0 = self.b.q_actual()
         if q0 is None:
             raise StopByRule("读数异常", "第4批", "读不到位置")
+        if not self.args.jog_api:
+            print("\n>>> 第 4 批（--jog-manual）：请用户在网页上逐颗点动 +5° / −5°，"
+                  "点完在终端输入“继续”", flush=True)
+            try:
+                input("    点完输入“继续”：")
+            except EOFError:
+                pass
+            self.notes.append("第4批 --jog-manual：脚本跳过点动，由用户在网页上做")
+            self.end_batch()
+            return
+        q_cur = list(q0)
         for i in range(6):
             for d in (+5.0, -5.0):
-                q = list(q0)
+                q = list(q_cur)
                 q[i] += d
-                if self.args.jog_api:
-                    self.jog_seg(f"J{i+1}", d, f"第4批 J{i+1}{d:+.0f}°", q)
-                else:
-                    self.do_seg("4 点动", f"J{i+1}", q, f"第4批 J{i+1}{d:+.0f}°")
+                self.jog_seg(f"J{i+1}", d, f"第4批 J{i+1}{d:+.0f}°", q)
+                q_cur = list(self.b.q_actual() or q)
         print("\n>>> 第 4 批点动走完：请用户看表现是否和以前一样（24 节 B3 第 4 条）")
         self.end_batch()
 
     # ---- 收尾：停机回搁架 ----
+    PARK_END = ("parked", "catch_failed", "contact_mismatch", "aborted",
+                "disable_aborted", "error", "support_parked")
+
     def finish_park(self):
+        """收尾：停机回搁架。
+
+        52.4 第 1 条：`catch_failed` 也是结束（原来不在结束集合里，会等满 600 s）；
+        停机结果不是 `parked` 时照实记下来，**不提示断电、不掉链**（断电由用户按
+        18.5 / 47.4 的规定做，脚本这一轮就停在这里）。
+        """
         self.begin_batch("收尾 停机回搁架")
-        self.b.park()
+        if self.b.e is None:
+            print("\n>>> 收尾停机：前提三项请**在网页上勾**（脚本不再代勾）；"
+                  "勾好、看过搁架以后在终端输入“继续”", flush=True)
+            try:
+                input("    勾好输入“继续”：")
+            except EOFError:
+                pass
+        try:
+            # 52.4 第 5 条：真机脚本不代勾前提（park 不带 prereq）；
+            # mock 的“网页”就是脚本自己：这里按下这三项（等于用户在网页上勾了），
+            # 报告里写明是 mock 代勾，真机不能省。
+            if self.b.e is not None:
+                self.notes.append("收尾停机前提：mock 由脚本按下三项（真机要在网页上勾）")
+                self.b.park(prereq={"gripper_empty": True, "workspace_clear": True,
+                                    "shelf_ready": True})
+            else:
+                self.b.park()
+        except Exception as exc:  # noqa: BLE001
+            self.notes.append(f"收尾停机被拒：{exc}")
+            self.end_batch()
+            raise StopByRule("收尾停机被拒", "收尾", str(exc)) from None
         t0 = now_s()
+        phase = None
         while now_s() - t0 < 600.0:
             ps = self.b.park_step()
-            if ps.get("phase") in ("parked", "aborted", "error", "contact_mismatch",
-                                    "disable_aborted", "support_parked"):
+            phase = ps.get("phase")
+            if phase in self.PARK_END:
                 break
             time.sleep(0.2)
-        self.notes.append(f"停机 phase={self.b.park_step().get('phase')}")
+        res = {}
+        try:
+            res = self.b.park_result()
+        except Exception:  # noqa: BLE001
+            pass
+        self.notes.append(f"停机 phase={phase}；park_result={res.get('park_result')}；"
+                          f"接住高度 {res.get('contact_z')}")
         self.end_batch()
+        if phase != "parked":
+            raise StopByRule("收尾停机没成功（臂的状态请按原文处理）", "收尾",
+                             f"{phase}：{res.get('reason') or self.b.phase_reason()}")
 
     # ---- 汇总 ----
     def run(self):
@@ -1363,6 +1622,14 @@ class G1Runner:
                                    "detail": rule.detail}
             print(f"\n!!! 停止规则触发：{rule}")
             self.notes.append(f"停止规则：{rule}")
+        except Exception as exc:  # noqa: BLE001
+            # 52.4 第 6 条：任何异常（规划失败、执行失败、停机被拒、读状态失败）都先把
+            # 已经做完的段、按停、温度记录写盘，再退出（print 同步写文件，见 run_main）
+            self.report["result"] = "异常退出"
+            self.report["error"] = str(exc)
+            self.report["traceback"] = traceback.format_exc()
+            print(f"\n!!! 异常退出：{exc}")
+            self.notes.append(f"异常：{exc}")
         finally:
             self.b.stop_heartbeat_thread()
             try:
@@ -1440,26 +1707,37 @@ def run_mock(args) -> dict:
     runs_dir = Path(args.runs_dir) if args.runs_dir else Path(
         ROOT / "runs" / f"{time.strftime('%Y%m%d_%H%M%S')}_g1mock")
     runs_dir.mkdir(parents=True, exist_ok=True)
+    # 52.6 第 1 条：mock 要在“已标定”的配置上跑。配置整份复制到临时目录（副本里按
+    # 47.3 工具自己的写盘函数生成六颗的记录），执行器指向副本——不碰真实配置。
+    if cfgmod.machine() == "metal":
+        from arm import config as _cfg
+        from arm import calibration as _cal
+        from arm.calib import calibrate_all_mock as _mkcal
+        _tmp = Path(tempfile.mkdtemp(prefix="g1mock_cfg_"))
+        for f in _cfg.CONFIG_DIR.glob("*.json"):
+            shutil.copy2(f, _tmp / f.name)
+        _cfg.CONFIG_DIR = _tmp
+        _mkcal()
+        st = _cal.status()
+        print(f"[g1] mock 配置：{_tmp}（47.3 记录 {len(st.get('missing') or {})} 颗缺）",
+              flush=True)
     cfg = {"bind_host": "127.0.0.1", "bind_port": 0, "ecb_ip": "",
            "idle_park_s": 3600, "push_hz": 50, "state_push_hz": 50,
            "runs_dir": str(runs_dir)}
     e = Executor(cfg)
     e.connect("mock")
-    # mock 掉电重启后没有“失能锁存”，直接从搁架摆位开始；真实上机时这些由用户做
-    start = {"J1": 92.181, "J2": 78.52, "J3": 11.32, "J4": 53.642,
-             "J5": 0.0, "J6": 0.0}
+    # 52.4 第 10 条：mock 里的搁架位按当前配置的 poses.park 取（原来写死旧臂的 J1 = +92.181，
+    # 金属臂是 −90，G2 靠 confirmed=True 盖住了这 182°，“mock 全过”说明不了流程）。
+    pk = e.park_config()
+    q_park = [float(v) for v in ((pk.get("poses") or {}).get("park") or [0.0] * 6)]
+    start = {f"J{i + 1}": q_park[i] for i in range(6)}
     e.bus.q.update(start)
     e.bus.target.update(start)
     e.bus._targets.update(start)
     e.bus.startup_done = True
     e._on_shelf = True
-    # 47.1 第 3 条：mock 的限流回读固定 3.0 A（旧设计），J2 容量只有 5.73 N·m，
-    # 摆位/同步到 C 这几段会被力矩预检拦（41.3 第 4 条登记的“不适用”）。
-    # 真机回读 6 A 时容量 11.46，所以 mock 预演按真机口径给 6 A，只看流程和用时。
-    if str(os.environ.get("G1_MOCK_LIMIT_6A", "1")) == "1":
-        for n in e.bus.order:
-            e.bus.current_limit_readback[n] = 6.0
-        e.motion.limit_a = {k: v for k, v in e.current_limits().items() if v is not None}
+    # 52.5 第 2 条：mock 的限流回读改成按配置了（金属臂 J2 6 A、J3 8 A），这里不再
+    # 手工盖成 6 A（G1_MOCK_LIMIT_6A 开关去掉）。
     if args.scale:
         e.set_speed_scale(float(args.scale))
     b = Batcher(execu=e)
@@ -1508,6 +1786,8 @@ def main(argv=None) -> int:
                     help="full=全部；from3=只跑第 3、4 批和收尾（臂要已在收拢点/零位）")
     ap.add_argument("--press-sim", action="store_true",
                     help="mock 用：第 1 组第 5 趟的“用户按停”由脚本代发（不改报告里标 web）")
+    ap.add_argument("--auto-go", action="store_true",
+                    help="mock/自检用：每批不等用户输入“开始”（真机不要用）")
     args = ap.parse_args(argv)
 
     if args.mode == "mock":
@@ -1543,6 +1823,8 @@ def repo_md(rep: dict) -> str:
     st = rep.get("stop")
     if st:
         L.append(f"- 停止：{st.get('rule')} @ {st.get('where')}：{st.get('detail')}")
+    if rep.get("error"):
+        L.append(f"- 异常：{rep.get('error')}")
     L.append("")
     L.append("## 每批汇总（38.3）")
     L.append("")
@@ -1557,8 +1839,8 @@ def repo_md(rep: dict) -> str:
         L.append("## 按停")
         L.append("")
         L.append("| 位置 | 来源 | 按停位置(°) | 保持位置(°) | 刹车距离(°) | "
-                 "回拉 38.2(°) | ≤1° | kept |")
-        L.append("|---|---|---|---|---|---|---|---|")
+                 "回拉 38.2(°) | ≤1° | 中止原因 | kept |")
+        L.append("|---|---|---|---|---|---|---|---|---|")
         for x in se:
             qa = x.get("q_at_press") or []
             qh = x.get("q_hold") or []
@@ -1568,7 +1850,14 @@ def repo_md(rep: dict) -> str:
             bl = (x.get("backlash_38_2") or {}).get("backlash") or {}
             bls = "；".join(f"{k} {v}" for k, v in bl.items()) if bl else "—"
             L.append(f"| {x['where']} | {x['source']} | {a0} | {h0} | {brake} | "
-                     f"{bls} | {x['within_1deg']} | {x['kept']} |")
+                     f"{bls} | {x['within_1deg']} | {x.get('reason') or ''} | {x['kept']} |")
+        L.append("")
+    for bt in rep.get("batches") or []:
+        if bt.get("j5j6_peak"):
+            pk = bt["j5j6_peak"]
+            L.append(f"- {bt['batch']}：J5 峰峰 {pk.get('J5')}°、J6 峰峰 {pk.get('J6')}°"
+                     f"（{pk.get('note')}）")
+    if any(bt.get("j5j6_peak") for bt in rep.get("batches") or []):
         L.append("")
     tl = rep.get("temp_log") or []
     if any(all((t.get("motor") or {}).get(n) is None for n in (f"J{i}" for i in range(1, 7)))

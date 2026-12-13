@@ -28,6 +28,12 @@ def main():
     ex.connect("hw")
     time.sleep(0.3)
     try:
+        # 52.3 第 3 条：六颗读回都是失能才能走启动序列；先全部失能（真机上臂在搁架上）
+        if hasattr(ex.bus, "disable_all"):
+            try:
+                ex.bus.disable_all(True, "read_bench 起跑前全部失能")
+            except Exception:  # noqa: BLE001
+                pass
         ex.bus.enable_all(True, allow_restart=True)
     except Exception as exc:  # noqa: BLE001
         print("enable failed", exc)

@@ -12,6 +12,11 @@
 from __future__ import annotations
 
 import copy
+import json
+import shutil
+import tempfile
+import time
+from pathlib import Path
 import sys
 from pathlib import Path
 
@@ -19,8 +24,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from arm.executor import Executor  # noqa: E402
 
 
+def _pretend_calibrated_if_metal():
+    """52.6 第 1 条：把配置整份复制到临时目录，在副本里按 47.3 的格式写六颗的记录。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    from arm import config as cfgmod
+    if cfgmod.machine() != "metal":
+        return None
+    tmp = Path(tempfile.mkdtemp(prefix="park_side_cfg_"))
+    for f in cfgmod.CONFIG_DIR.glob("*.json"):
+        shutil.copy2(f, tmp / f.name)
+    cfgmod.CONFIG_DIR = tmp
+    from arm.calib import calibrate_all_mock
+    calibrate_all_mock()
+    return tmp
+
+
+
 def main():
     ex = Executor()
+    # 52.6 第 1 条：金属臂配置没标定完，门槛会先拒绝停机——这里用一份“已标定”的
+    # 临时副本跑（照 47.3 工具自己的写盘函数生成；用完还原）
+    _tmp = _pretend_calibrated_if_metal()
     ex.connect("mock")
     base = copy.deepcopy(ex.park_cfg)
     # 确保是“教过、+y 侧”

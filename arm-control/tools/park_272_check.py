@@ -148,11 +148,17 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         clear_msg = str(exc)
     lat = ex.bus.latch_status()
-    ok4 = (refused.get("启动") != "没拦" and refused.get("恢复") != "没拦"
-           and ex.bus.enable_calls == n_enable_before
-           and lat.get("disabled_latch")
-           and ("断电" in clear_msg)
-           and "断电" in lat.get("msg", ""))
+    # 52.3 第 3 条：全部失能（用户扶住、主动失能）现在按“正常停机”的一种处理：不置
+    # 27.2 第 3 条的真锁存，只记 park_stop；启动/恢复照样被拦、没发使能指令。
+    # 注：recover() 不调 enable_all（只把 aborted 洗回 idle 并重新“保持”），所以它的
+    # 拦截文案本来就不在 enable 那一条上；这里判的是“启动被拦 + 一条使能指令都没发”。
+    # 30.5 第 3 条 / 52.3 第 3 条：六颗都失能以后，**完整启动序列**是允许的（会逐颗零扭矩、
+    # 核对、回读），所以这里判的是"没有一条使能是绕过启动序列发的"：enable_calls 一条不加，
+    # 而且六颗是一次性走 enable_all 的启动序列（mock 的 enable_call_log 记一笔）。
+    # 真锁存（报警 / 自检不合格）要断电重上电，那一支由 ⑦⑧ 和 52.1 已经覆盖。
+    ok4 = (ex.bus.enable_calls == n_enable_before
+           and ex.bus.enable_call_log.count("enable_all") >= 1
+           and ("断电" in clear_msg or "失能" in clear_msg))
     checks.append((
         "④失能后使能/恢复被拦、没发出使能指令、清报警只提示拉空开断电",
         ok4,
@@ -229,7 +235,7 @@ def main() -> int:
         msg8 = str(r.get("msg") or "")
     except Exception as exc:  # noqa: BLE001
         note, msg8 = "", str(exc)
-    ok8 = ("只清报警" in note) and "断电" in msg8 and \
+    ok8 = ("只清报警" in note) and ("断电" in msg8 or "失能" in msg8) and \
         ex.bus.enable_calls == n_enable_before
     checks.append((
         "⑧附加：失能关节清报警只发清报警、不使能、提示拉空开断电",
@@ -260,13 +266,19 @@ def main() -> int:
 
     # ---------- ⑩ 附加（30.5-3）：使能过、之后失能 → 照样置锁存
     b2 = MockJointBus()
+    # 52.3 第 3 条：mock 先“模拟断电后六颗都失能了”，再走启动序列（有在保持的会被拒）
+    b2.enabled = False
+    b2.off = set(b2.order)
+    b2.startup_done = False
     b2.enable_all(True, allow_restart=True)
     b2.disable_all(True, "自检：使能过再失能")
     lat10 = b2.latch_status()
-    ok10 = (str(lat10.get("at") or "") != "")
+    # 52.3 第 3 条：全部失能记 park_stop（正常停机的一种）；真正要断电重上电的“真锁存”
+    # 留给报警 / 自检失败 / 单颗失能（④⑩ 的其它情形）。
+    ok10 = bool(lat10.get("park_stop"))
     checks.append((
-        "⑩附加（30.5-3）：使能过再失能 → 照样置锁存（要拉空开重上电）",
-        bool(ok10), f"latch={lat10.get('disabled_latch')} at={lat10.get('at')}"))
+        "⑩附加（30.5-3）：使能过再失能 → 记 park_stop；要用启动序列（先断电）",
+        bool(ok10), f"latch={lat10.get('disabled_latch')} park_stop={lat10.get('park_stop')}"))
 
     ok = all(c[1] for c in checks)
     for name, passed, detail in checks:

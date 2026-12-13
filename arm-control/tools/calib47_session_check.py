@@ -223,10 +223,20 @@ def _run() -> int:
           r["remeasure"]["ok"] and abs(r["remeasure"]["travel_new_deg"] - 292.0) < 0.2,
           f"offset={r['remeasure']['offset_deg']} 行程={r['remeasure']['travel_new_deg']} "
           f"重复性={r['remeasure']['repeat_diff_deg']}")
+    # 52.2 第 2 条：复测读数由程序读（复测那一组另存），传进来的数只作对照
+    m.raw = 147.5
+    m47.measure_limit("plus", "remeasure")
+    m.raw = -146.0
+    m47.measure_limit("minus", "remeasure")
     r_bad = m47.remeasure(147.5, -146.0)
     check("S11 复测不过（offset 0.75° > 0.5）→ 不算 OK", not r_bad["remeasure"]["ok"],
           str(r_bad["remeasure"]["problems"]))
+    m.raw = 146.1
+    m47.measure_limit("plus", "remeasure")
+    m.raw = -145.9
+    m47.measure_limit("minus", "remeasure")
     m47.remeasure(146.1, -145.9)
+    m.raw = 0.0                        # 写限位前把关节放回零点（52.2 第 6 条：写前写后位置一致）
 
     # 47.3 第 4 条：写三层限位
     r = m47.write_limits()
@@ -243,10 +253,10 @@ def _run() -> int:
     check("S14 配置里三层限位都写进去了",
           cfg["eeprom_limits_deg"] == [-140.0, 140.0]
           and cfg["soft_limits_deg"] == [-135.0, 135.0]
-          and cfg["safe_limits_deg"] == [-133.0, 133.0]
-          and cfg["raw_q_plus_deg"] == 146.1,
+          and cfg["safe_limits_deg"] == [-133.0, 133.0],
+          # 52.2 第 2 条：raw_q_plus_deg 是手填年代的字段，现在读数只记进 47.3 的记录
           f"eeprom={cfg['eeprom_limits_deg']} soft={cfg['soft_limits_deg']} "
-          f"safe={cfg['safe_limits_deg']}")
+          f"safe={cfg['safe_limits_deg']} raw_q_plus={cfg.get('raw_q_plus_deg')}")
 
     # J2 限流 6 A 要用户点头：不点头就不写
     s2 = FakeSession("J2")
@@ -258,11 +268,19 @@ def _run() -> int:
     m2_.sign_votes, m2_.sign_chosen = [0.0, 12.0], 1
     m2_.q_plus, m2_.q_minus = 100.0, -100.0
     m2_.remeasure(100.0, -100.0)
+    # 52.2 第 6 条：写限位要乘 sign（sign 是空的就拒绝）——这里把配置里 J2 的 sign
+    # 临时填上（自检最后会把 joints.json 恢复原样）
+    from arm.calib import patch_joint as _pj
+    _pj("J2", sign=1, sign_checked=True)
     m2_.limits = C.limits_from_measure("J2", 200.0)
     s2.j2_6a_confirmed = False
-    m2_.write_limits()
-    check("S15 J2 用户没说“换 6 A” → 限流不动（回读还是 3.0 A）", abs(m2.cur - 3.0) < 1e-9,
-          f"cur={m2.cur}")
+    try:
+        m2_.write_limits()
+        j2_blocked = False
+    except C.CalibError as exc:
+        j2_blocked = "J2 限流" in str(exc)
+    check("S15 J2 用户没说“换 6 A” → 写限位被拒、限流不动（回读还是 3.0 A）",
+          j2_blocked and abs(m2.cur - 3.0) < 1e-9, f"被拒={j2_blocked} cur={m2.cur}")
     s2.j2_6a_confirmed = True
     m2_.write_limits()
     check("S16 J2 用户说“换” → 限流写成 6 A", abs(m2.cur - 6.0) < 1e-9, f"cur={m2.cur}")

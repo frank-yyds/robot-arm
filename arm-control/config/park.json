@@ -83,6 +83,8 @@
     "j4_axis_z": 168.0,
     "j4_axis_y": -370.9
   },
+  "pre_park_z_mm": 168.0,
+  "pre_park_z_mm_source": "52.3 第 2 条：旧臂照旧 168.0（原来的 motion.PRE_PARK_Z_MM 常数搬进配置）；金属臂 189.6 在自己的 park.json 里。",
   "descent_step_mm": 1.0,
   "descent_min_j4_z": 130.5,
   "descent_note": "18.3 第 4/5 步：从预停机点按 1 mm/步下降（q2+q3=90，J4 轴按 z 公式）；腕部 J4/J5/J6 默认用教的 park 点 (poses.park[3:6]，现在 J4≈45.5°, J5≈0°) 复现教的斜腕，也可用 descent_q4_deg/descent_j5_deg/descent_j6_deg 覆盖；J2 电流 ≤0.5·I₀ 算接住；最低 z=130.5（J2≈87.3°，安全限位 ±88°）。",

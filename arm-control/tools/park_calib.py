@@ -38,6 +38,8 @@ A2_A3 = 206.6          # J2 → J3
 S1_BASE = 36.5         # 前臂管长 100 的中心到 J3 那侧端面的距离
 S2_BASE = 136.5        # J3 轴 → 管另一端面（36.5 + 100）
 HALF_WIDTH = 45.0
+SHELF_WIDTH = 90.0     # 横向（B 系 x 向）外形，搁架 v5：x −45…45
+SHELF_DEPTH = 40.0     # 沿管方向外形，搁架 v5：y −323…−283
 FLOOR_DROP = 17.5      # 接住高度 → 平底（EVA 面）
 TOP_RISE = 12.5        # 接住高度 → 搁架顶面
 # 判据（47.3 第 5 条 d）
@@ -53,8 +55,18 @@ SUM_NOMINAL, SUM_TOL = 60.0, 2.0
 PARK_SIDE = -1
 
 
+def _rot(q1_deg: float) -> float:
+    """搁架在世界（B 系）里绕 z 转的角度。
+
+    52.2 第 7 条：原来 x 中心恒为 0、rotate_deg 恒 0，q1 = −93° 时差约 16 mm。
+    现在中线方向 = (cos q1, sin q1)，即整块搁架绕中心转 q1 + 90°（q1 = −90 时转角 0，
+    沿 −y 摆，和搁架 v5 实际贴的位置一致）。
+    """
+    return float(q1_deg) + 90.0
+
+
 def compute_park(q, h3_mm: float, h4_mm: float) -> dict:
-    """按 47.3 第 5 条 c 算接住高度和搁架外形，并按 d 判。"""
+    """按 47.3 第 5 条 c 算接住高度和搁架外形（含转角），并按 d 判。"""
     q = [float(x) for x in q]
     q1, q2, q3 = q[0], q[1], q[2]
     # 实测版：前臂水平时 J4 轴 = J3 轴 = 管轴，所以接住高度就是 J3 轴高
@@ -64,19 +76,32 @@ def compute_park(q, h3_mm: float, h4_mm: float) -> dict:
     r3 = A2_A3 * math.sin(math.radians(q2))
     s1 = S1_BASE + float(h3_mm)
     s2 = S2_BASE - float(h4_mm)
-    near = r3 + s1
-    far = r3 + s2
-    # 中线方向 = q1（沿 (cos q1, sin q1)）。q1 = −90 时中线朝 −y，B 系 y = −r。
-    # 普通情形下用投影到 y 轴来定号，两头再排序。
-    sy = math.sin(math.radians(q1))
-    if abs(sy) > 0.7:
-        y_near = near * sy
-        y_far = far * sy
+    along_near = r3 + s1
+    along_far = r3 + s2
+    # 中线方向 = q1：沿 (cos q1, sin q1)。中线上 r3 + (s1+s2)/2 处就是搁架中心。
+    c, sn = math.cos(math.radians(q1)), math.sin(math.radians(q1))
+    r_c = r3 + (s1 + s2) / 2.0
+    center = [r_c * c, r_c * sn]
+    rotate = _rot(q1)
+    th = math.radians(rotate)
+    closed = [math.cos(th), -math.sin(th)]      # 旧臂 v3 那种闭式：转角 = rotate_deg
+    dirv = [math.cos(th), math.sin(th)]         # 方向：中线一角
+    end_faces = {}
+    for lab, r in (("近端", along_near), ("远端", along_far)):
+        p = [r * c, r * sn]
+        end_faces[lab] = {
+            "r_mm": round(r, 3),
+            "y_closed_form_mm": round(p[1] * closed[0] - p[0] * closed[1], 3),
+            "y_direction_mm": round(p[0] * dirv[1] - p[1] * dirv[0], 3),
+        }
+    y_near_cf = end_faces["近端"]["y_closed_form_mm"]
+    y_far_cf = end_faces["远端"]["y_closed_form_mm"]
+    if abs(math.sin(math.radians(rotate))) < 0.7:
+        # 转角接近 0 / 180：闭式里 y 就是中心 ± 半宽（v5、v4 这种情况）
+        y_range = tuple(sorted((center[1] - SHELF_DEPTH / 2.0,
+                                center[1] + SHELF_DEPTH / 2.0)))
     else:
-        # J1 不在 −y 附近（判据 a 会拦下），照 park_side 取号，只为把表打出来
-        y_near = PARK_SIDE * near
-        y_far = PARK_SIDE * far
-    end_faces = tuple(sorted((y_near, y_far)))
+        y_range = tuple(sorted((y_near_cf, y_far_cf)))
     lines = []
     ok = True
 
@@ -109,9 +134,13 @@ def compute_park(q, h3_mm: float, h4_mm: float) -> dict:
         "top_z": top,
         "r3_mm": r3,
         "s1_mm": s1, "s2_mm": s2,
-        "end_faces_mm": list(end_faces),
-        "y_range_mm": [end_faces[0], end_faces[1]],
-        "center": [0.0, (end_faces[0] + end_faces[1]) / 2.0],
+        "along_mm": [along_near, along_far],
+        "rotate_deg": rotate,
+        "center_direction": [round(v * SHELF_WIDTH / 2.0, 1) for v in (-sn, c)],
+        "center": [round(center[0], 3), round(center[1], 3)],
+        "end_faces_detail": end_faces,
+        "end_faces_mm": sorted((y_near_cf, y_far_cf)),
+        "y_range_mm": [round(y_range[0], 3), round(y_range[1], 3)],
         "verdict": {"ok": ok, "lines": lines},
     }
 

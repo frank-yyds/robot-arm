@@ -36,8 +36,8 @@ class EcbLockBusy(RuntimeError):
 
     # 用户点“强制接管”时置真（一次性的；由执行器在 /api/ecb/takeover 里打开）
     allow_stale: bool = False
-    # 用户明确知道要抢占（有别的执行器连着）时置真：跳过锁校验（危险，只给显式确认用）
-    allow_force: bool = False
+    # 52.1 第 6 条：allow_force 不再是类变量（原来被这个进程里下一次不管是谁的
+    # acquire() 用掉）。现在是 EcbLock(allow_force=True) 的**这一次加锁**的参数。
 
     def __init__(self, holder: dict | None):
         self.holder = holder or {}
@@ -98,11 +98,13 @@ class EcbLock:
     """一把独占锁。acquire() 成功以后要一直拿着 fd，直到 release()。"""
 
     def __init__(self, target: str = "192.168.1.30:2000",
-                 path: Path | None = None):
+                 path: Path | None = None, allow_force: bool = False):
         self.target = str(target or "")
         self.path = Path(path or LOCK_PATH)
         self._fd: int | None = None
         self.info: dict = {}
+        # 用户明确点了“强制接管 ECB”（有别的执行器连着）：只对这一次 acquire 生效
+        self.allow_force = bool(allow_force)
 
     # ---------------- 拿锁 ----------------
     def acquire(self, timeout_s: float = 0.0) -> dict:
@@ -119,10 +121,10 @@ class EcbLock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
             deadline = time.monotonic() + max(0.0, float(timeout_s))
-            if EcbLockBusy.allow_force:
+            if self.allow_force:
                 # 用户明确点了“强制接管”：拿锁文件本身但不做 flock 校验（有另一个
                 # 进程连着 ECB 时这是唯一的出路；危险，只有网页二次确认才打开）
-                EcbLockBusy.allow_force = False
+                self.allow_force = False
                 self._fd = fd
                 self.info = {
                     "pid": pid,

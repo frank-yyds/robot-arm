@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -43,6 +45,30 @@ SETTLE_S = 30.0          # 全部失能后静置多少秒，看前臂翘不翘�
 POWER_OFF_WAIT_S = 1800.0   # 断电/上电这两步等用户操作，最多等 30 分钟
 POWER_ON_WAIT_S = 1800.0
 POSE_C = [0.0, 60.0, 30.0, 0.0, -90.0, 0.0]
+# 52.4 第 1 条：停机结束的几种结果（parked 以外一律停下、不提示断电）
+PARK_END = ("parked", "catch_failed", "contact_mismatch", "aborted",
+            "disable_aborted", "error", "support_parked")
+# 52.4 第 9 条：ECB 连续多久没应答才算断电
+ECB_OFF_CONFIRM_S = 10.0
+
+
+class ParkNotDone(RuntimeError):
+    """停机没成功：臂还在保持，不能断电。"""
+
+    def __init__(self, phase: str, detail: str):
+        super().__init__(f"停机没成功（{phase}）：{detail}")
+        self.phase = phase
+        self.detail = detail
+
+
+def _parked_q_model(b) -> dict:
+    """mock 里“臂停在搁架上”的读数：按当前配置的 poses.park（52.4 第 10 条）。"""
+    try:
+        pk = b.e.park_config()
+        q = (pk.get("poses") or {}).get("park") or [0.0] * 6
+    except Exception:  # noqa: BLE001
+        q = [0.0] * 6
+    return {f"J{i + 1}": float(q[i]) for i in range(6)}
 
 
 def now_s() -> float:
@@ -62,6 +88,15 @@ class Cycle:
         if self.args.mode == "mock":
             from arm.executor import Executor
             import tempfile
+            # 52.6 第 1 条：mock 要在“已标定”的配置上跑——配置整份复制到临时目录
+            # （副本里按 47.3 工具自己的写盘函数生成六颗的记录），执行器指向副本。
+            from arm import config as _cfg
+            from arm.calib import calibrate_all_mock as _mkcal
+            _tmp = Path(tempfile.mkdtemp(prefix="g2mock_cfg_"))
+            for f in _cfg.CONFIG_DIR.glob("*.json"):
+                shutil.copy2(f, _tmp / f.name)
+            _cfg.CONFIG_DIR = _tmp
+            _mkcal()
             e = Executor({"bind_host": "127.0.0.1", "bind_port": 0, "ecb_ip": "",
                           "idle_park_s": 3600, "push_hz": 50, "state_push_hz": 50,
                           "runs_dir": tempfile.mkdtemp(prefix="g2_")})
@@ -127,11 +162,32 @@ class Cycle:
         return {"moved": True, "q": q2, "err_deg": round(err, 3)}
 
     def step_park(self, b) -> dict:
-        """18.3 停机，全程等人看。"""
+        """18.3 停机，全程等人看。
+
+        52.4 第 5 条：停机前提三项由**用户在网页上勾**，脚本不代勾（原来直接传 True）。
+        前提没勾，执行器会拒绝，脚本照实停下等用户。
+        """
         self.log("执行 18.3 停机（J6→J1 依次失能落到搁架）……")
+        print("\n>>> 停机前提三项（夹爪里没有东西 / 工作区已清空 / 搁架已放好）"
+              "请在网页上勾好，再在终端输入“继续”", flush=True)
+        if self.args.mode != "mock":
+            try:
+                input("    勾好输入“继续”：")
+            except EOFError:
+                pass
         rec: dict = {"phases": []}
+        # 姿态 C 那一段还没完全落定（state 里 busy 还在）时停机会被“正在运动，先按停”拒掉；
+        # 先等它静下来（最多 20 s）
+        try:
+            b.wait_idle(20.0)
+        except Exception:  # noqa: BLE001
+            pass
+        # 52.4 第 5 条：真机脚本不代勾前提（park 不带 prereq）；mock 的“网页”就是脚本自己，
+        # 这里按下三项并在备注里写明（真机不能省）。
         if self.args.mode == "mock":
-            b.park()
+            self.out["notes"].append("停机前提：mock 由脚本按下三项（真机要在网页上勾）")
+            b.park(prereq={"gripper_empty": True, "workspace_clear": True,
+                           "shelf_ready": True})
         else:
             b.park()
         t0 = now_s()
@@ -147,12 +203,13 @@ class Cycle:
                                       "I1": ps.get("I1")})
                 self.log(f"  停机步骤：{ph}" + (f"（z={ps.get('z')}）"
                                                if ps.get("z") is not None else ""))
-            if ph in ("parked", "aborted", "error", "contact_mismatch",
-                      "disable_aborted", "support_parked"):
+            # 52.4 第 1 条：catch_failed 也是结束（原来不在结束集合里，会等满 600 s）
+            if ph in PARK_END:
                 break
             time.sleep(0.2)
-        rec.update({"final_phase": last_phase, "park_step": b.park_step(),
-                    "q_before_disable": q_before})
+        ps_final = b.park_step()
+        rec.update({"final_phase": last_phase, "park_result": ps_final.get("park_result"),
+                    "park_step": ps_final, "q_before_disable": q_before})
         if self.args.mode == "mock":
             q_after = [0.0] * 6
         else:
@@ -183,6 +240,16 @@ class Cycle:
         q_a = None
         if self.args.mode != "mock":
             q_a = b.q_actual()
+        # 52.4 第 9 条：等用户确认“已上电”（真机）；mock / --auto 不等
+        if self.args.mode != "mock" and not self.args.auto:
+            try:
+                ans = input("    上电以后确认 16.4 第 1 条的启动顺序（臂在搁架上、人看着），"
+                            "输入“已上电”：").strip()
+            except EOFError:
+                ans = ""
+            if ans not in ("已上电", "上电", "y", "yes", "Y"):
+                raise RuntimeError("用户没有确认“已上电”：停在通电前（执行器还没重连）")
+            self.log("用户确认已上电")
         time.sleep(SETTLE_S if not self.args.auto else 1.0)
         rec["settle_s"] = SETTLE_S
         if self.args.mode != "mock" and q_a is not None:
@@ -190,14 +257,63 @@ class Cycle:
             if q_b is not None:
                 rec["settle_drift_deg"] = [round(float(y) - float(x), 3)
                                            for x, y in zip(q_a, q_b)]
-        self.log(f"停机完成；请看一眼：前臂落在 V 槽里、没有翘头？"
+        # 52.4 第 1 条：只有 `parked` 并且下面几项判过（I₁ ≤ 0.5·I₀、失能时其余关节
+        # 变化 < 1°、parked_q 写了），才允许进断电那一步。别的结果一律停下：
+        # 执行器保持连接，屏幕写“停机没成功（__），臂还在保持，不要断电”，等用户。
+        verdict, why = self._park_ok(b, rec)
+        rec["ok"] = verdict
+        rec["verdict"] = why
+        if not verdict:
+            raise ParkNotDone(last_phase or "（空）", why)
+        self.log(f"停机完成；请看一眼：前臂落在搁架里、没有翘头？"
                  f"（脚本不停下来等，这一步由用户事后核对，写进报告）")
         return rec
 
+    def _park_ok(self, b, rec: dict) -> tuple[bool, str]:
+        phase = rec.get("park_result") or rec.get("final_phase")
+        if phase != "parked":
+            return False, f"停机最后一步是 {phase}（不是 parked）"
+        ratios = rec.get("I1_over_I0") or {}
+        bad = {k: v for k, v in ratios.items() if v is not None and v > 0.5}
+        if bad:
+            return False, f"I₁/I₀ 超 0.5：{bad}"
+        # mock 没有“失能以后臂会掉一点”的物理，q_after_disable 是 [0]*6，这一项只能在真机判
+        if (not self.args.mode == "mock") and rec.get("q_after_disable") \
+                and isinstance(rec.get("q_before_disable"), list):
+            drift = [abs(float(a) - float(c)) for a, c in
+                     zip(rec["q_before_disable"], rec["q_after_disable"])]
+            if max(drift) >= 1.0:
+                return False, f"失能时有的关节变了 {round(max(drift), 2)}°（要 <1°）"
+        try:
+            # 52.3 第 6 条：/api/state 的 park.parked_q 是执行器 18.3 第 7 步写下的读数
+            st = b.state()
+            if not (st.get("park") or {}).get("parked_q"):
+                return False, "parked_q 没写（18.3 第 7 步）"
+        except Exception:  # noqa: BLE001
+            pass
+        return True, ""
+
     def step_power_off(self, b) -> dict:
-        """等用户拉空开；用轻量握手确认 ECB 没了。"""
+        """等用户拉空开；用轻量握手确认 ECB 没了。
+
+        52.4 第 9 条（P39）：**ECB 连续 10 s 没应答才算断电**，然后等用户在终端输入“已断电”。
+        原来一次没应答（两帧、0.8 s）就算断电，3 s 后复查有应答又当“快速断电重上电”照样
+        删锁存——等于没确认。
+        """
         # 断电检测期间执行器必须松手：它连着 ECB 时，别的进程发的请求收不到回包
         # （15:28 那次就是这么误判"一直没断电"的）。
+        # 52.4 第 10 条：脚本不删锁存文件；要删也只删当前配置目录下的——没设 ARM_CONFIG 就拒绝运行
+        if not os.environ.get("ARM_CONFIG"):
+            raise RuntimeError("没设 ARM_CONFIG（不知道是哪套配置）：断电/锁存这一步不做，"
+                               "请用 ARM_CONFIG=metal 或 ARM_CONFIG=old 启动脚本")
+        if self.args.mode == "mock":
+            self.log("mock：模拟断电（不走 ECB 断电检测）")
+            lat = cfgmod.load_disabled_latch() or {}
+            try:
+                b.e.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            return {"power_off_s": 0.0, "latch_before": lat, "mock": True}
         try:
             b.disconnect_executor()
         except Exception:  # noqa: BLE001
@@ -213,58 +329,50 @@ class Cycle:
             raise
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(f"确认执行器断开失败：{exc}") from None
-        if self.args.mode == "mock":
-            self.log("mock：模拟断电")
-            lat = cfgmod.load_disabled_latch() or {}
-            cfgmod.save_disabled_latch({})
-            # 断电 = 执行器丢掉连接（臂停在原地，电机没了保持）
-            try:
-                b.e.disconnect()
-            except Exception:  # noqa: BLE001
-                pass
+        # 52.4 第 9 条：脚本**不删锁存文件**；断电重上电后照 16.4 第 1 条启动，
+        # 启动比对照常做、不自动填 confirmed_supported。
             return {"power_off_s": 0.0, "latch_before": lat, "mock": True}
-        self.log("请现在拉直流空开断电（脚本在等 ECB 掉线）")
+        self.log("请现在拉直流空开断电（脚本在等 ECB 连续 10 s 没应答）")
         t0 = now_s()
         ok = False
         nxt = t0 + 30.0
+        dead_since = None
         while now_s() - t0 < POWER_OFF_WAIT_S:
-            if not b.ecb_alive():
-                ok = True
-                break
+            alive = b.ecb_alive()
+            if alive:
+                dead_since = None          # 有应答：从头算
+            else:
+                if dead_since is None:
+                    dead_since = now_s()
+                elif now_s() - dead_since >= ECB_OFF_CONFIRM_S:
+                    # 52.4 第 9 条：ECB **连续 10 s** 没应答才算断电（原来一次没应答、
+                    # 两帧 0.8 s 就算，3 s 后复查有应答就当“快速断电重上电”）
+                    ok = True
+                    break
             if now_s() >= nxt:
                 nxt = now_s() + 30.0
                 self.log("仍在等断电（脚本每 0.5 s 探一次 ECB）")
             time.sleep(0.5)
-        if ok:
-            self.log("检测到断电")
         if not ok:
-            raise RuntimeError(f"{POWER_OFF_WAIT_S:.0f} s 内没检测到断电")
-        self.log("检测到断电（下面等 3 s 再核一次；用户动作快的话可能已经合闸，就按上电处理）")
-        # 再等 3 s 确认真的没了（而不是一帧丢包）；如果这时已经回来了，说明用户
-        # 断电/合闸做得很快，直接进“等上电”那一步，不算失败（16:07 那次）。
-        time.sleep(3.0)
-        if b.ecb_alive():
-            self.log("断电(3 s 内恢复)：已合闸，直接进入上电确认")
-            lat = cfgmod.load_disabled_latch() or {}
-            try:
-                cfgmod.save_disabled_latch({})
-            except Exception:  # noqa: BLE001
-                pass
-            return {"power_off_s": round(now_s() - t0, 1),
-                    "latch_before": lat, "fast_cycle": True}
+            raise RuntimeError(f"{POWER_OFF_WAIT_S:.0f} s 内没确认断电")
+        self.log(f"确认断电（ECB 连续 {ECB_OFF_CONFIRM_S:.0f} s 没应答）")
         try:
             b.disconnect_executor()
         except Exception:  # noqa: BLE001
             pass
         lat = cfgmod.load_disabled_latch() or {}
-        self.log(f"断电确认；清理锁存文件（原来 {lat.get('disabled_latch')} / "
-                 f"park_stop={lat.get('park_stop')}）")
-        try:
-            cfgmod.save_disabled_latch({})
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f"清锁存文件失败：{exc}") from None
-        return {"power_off_s": round(now_s() - t0, 1),
-                "latch_before": lat}
+        self.log(f"断电前的锁存：disabled_latch={lat.get('disabled_latch')} / "
+                 f"park_stop={lat.get('park_stop')}（脚本不删锁存文件）")
+        # 52.4 第 9 条：ECB 连续 10 s 没应答以后，等用户确认“已断电”再往下（正对实物断电的人是他）
+        if self.args.mode != "mock" and not self.args.auto:
+            try:
+                ans = input("    ECB 连续 10 s 没应答；拉下直流空开以后输入“已断电”：").strip()
+            except EOFError:
+                ans = ""
+            if ans not in ("已断电", "断电", "y", "yes", "Y"):
+                raise RuntimeError("用户没有确认“已断电”：停在断电这一步（臂已经停了，人看着）")
+            self.log("用户确认已断电")
+        return {"power_off_s": round(now_s() - t0, 1), "latch_before": lat}
 
     def step_power_on(self, b) -> dict:
         """等合闸：ECB 应答回来 = 上电了。"""
@@ -273,8 +381,7 @@ class Cycle:
             try:
                 b.e.disconnect()
                 b.e.connect("mock")
-                pk = {"J1": 92.181, "J2": 78.521, "J3": 11.322,
-                      "J4": 53.643, "J5": 0.006, "J6": -0.002}
+                pk = _parked_q_model(b)
                 b.e.bus.q.update(pk)
                 b.e.bus.target.update(b.e.bus.q)
                 b.e.bus._targets.update(b.e.bus.q)
@@ -282,6 +389,11 @@ class Cycle:
             except Exception as exc:  # noqa: BLE001
                 raise RuntimeError(f"mock 重连失败：{exc}") from None
             return {"power_on_s": 0.0, "mock": True}
+        # 52.4 第 9 条：断电 ≥10 s 以后，等用户输入“已上电”，再连 ECB
+        try:
+            input("    断电 ≥10 s、合闸上电以后，在终端输入“已上电”：")
+        except EOFError:
+            pass
         self.log("请合闸上电（脚本在等 ECB 回来）")
         t0 = now_s()
         nxt = t0 + 30.0
@@ -299,13 +411,18 @@ class Cycle:
         """从搁架启动：重连 → 使能 → 启动比对 → 离开搁架。"""
         self.log("从搁架启动：重新连接……")
         if self.args.mode == "mock":
-            # mock 里断电已经断开了，直接重连 mock 并放回搁架姿态
+            # mock 里断电已经断开了，直接重连 mock 并放回搁架姿态（52.4 第 10 条：
+            # 按当前配置的 poses.park 取，不写死旧臂的数）
             b.e.connect("mock")
-            pk = {"J1": 92.181, "J2": 78.521, "J3": 11.322,
-                  "J4": 53.643, "J5": 0.006, "J6": -0.002}
+            pk = _parked_q_model(b)
             b.e.bus.q.update(pk)
             b.e.bus.target.update(b.e.bus.q)
             b.e.bus._targets.update(b.e.bus.q)
+            # 52.3 第 3 条：模拟“断电以后六颗都失能了”（真机断电就是这个样子）；
+            # 不断电的话 mock 里六颗还“使能着”，启动序列会按“还有在保持”拒绝
+            b.e.bus.enabled = False
+            b.e.bus.off = set(b.e.bus.order)
+            b.e.bus.startup_done = False
         else:
             b.reconnect_after_power()
         st = b.state()
@@ -322,7 +439,12 @@ class Cycle:
         self.log("离开搁架（J2 单独抬到 30° → 收拢点）")
         q0 = b.q_actual()
         rec["q_before_unpark"] = q0
-        b.unpark(confirmed=True)     # 确认抬回：脚本已经确认实物在搁架上
+        # 52.4 第 2 条：不代用户确认“确认抬回”（原来 confirmed=True）
+        try:
+            b.unpark(confirmed=False)
+        except Exception as exc:  # noqa: BLE001
+            b.await_user_go(f"离开搁架被拒：{exc}", "离开搁架")
+            b.unpark(confirmed=False)
         b.wait_idle(180.0)
         q1 = b.q_actual()
         rec["q_after_unpark"] = q1
@@ -340,6 +462,20 @@ class Cycle:
             rec["steps"]["power_on"] = self.step_power_on(b)
             rec["steps"]["unpark"] = self.step_unpark(b)
             rec["ok"] = True
+        except ParkNotDone as exc:
+            # 52.4 第 1 条：停机没成功 → **不许叫用户断电**。执行器保持连接，
+            # 屏幕写“停机没成功（__），臂还在保持，不要断电”，等用户。
+            rec["error"] = str(exc)
+            rec["no_power_off"] = True
+            msg = (f"停机没成功（{exc.phase}）：{exc.detail}。臂还在保持，"
+                   "**不要断电**；请用户看一眼实物，再决定重新停机 / 扶持停机")
+            print(f"\n>>> {msg}", flush=True)
+            self.log(msg)
+            rec["error"] = msg
+            try:
+                b._post("/api/msg", {"msg": msg})
+            except Exception:  # noqa: BLE001
+                pass
         except Exception as exc:  # noqa: BLE001
             rec["error"] = str(exc)
             self.log(f"第 {i} 轮失败：{exc}")

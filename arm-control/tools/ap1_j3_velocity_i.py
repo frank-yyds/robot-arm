@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """26.1 AP-1：J3 速度环 I 对照试验（只写内存，不存储）。
@@ -18,8 +19,22 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from arm.executor import Executor  # noqa: E402
 
+
+def _reset_still_for_check(bus, allow_restart: bool = True):
+    """52.3 第 3 条：自检里“模拟断电后六颗都失能了”，再走启动序列。
+
+    enable_all 现在要求六颗读回都是失能（有在保持的会拒绝，安全修正）；自检在
+    memory 里造的 mock 是“直接使能着”的，所以先在 mock 上失能，再调 enable_all。
+    """
+    try:
+        bus.enabled = False
+        bus.off = set(getattr(bus, "order", []) or [])
+        bus.startup_done = False
+    except Exception:  # noqa: BLE001
+        pass
+    return allow_restart
+from arm.executor import Executor  # noqa: E402
 
 def wait_motion(ex, timeout=60.0):
     t0 = time.monotonic()
@@ -104,7 +119,8 @@ def run_static(ex, label):
 def main():
     ex = Executor()
     ex.connect("hw")
-    print("enable", ex.bus.enable_all(True, allow_restart=True).get("ok"))
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    print("enable", ex.bus.enable_all(True, allow_restart=_reset_still_for_check(ex.bus)).get("ok"))
     ex.motion.speed_scale = 0.5
     ex.park_block = None
     time.sleep(0.5)

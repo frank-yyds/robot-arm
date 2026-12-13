@@ -3,7 +3,7 @@ import { OrbitControls } from './vendor/OrbitControls.js';
 import { TransformControls } from './vendor/TransformControls.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
-const WEB_VERSION = '2026-12-06.45';
+const WEB_VERSION = '2026-12-13.48';
 const webverEl = document.getElementById('pill-webver');
 if (webverEl) webverEl.textContent = `网页 v${WEB_VERSION}`;
 
@@ -692,27 +692,49 @@ async function getJSON(url) {
 // 只对会动臂/要等的命令打暂停；心跳和状态轮询不打。
 const HB_PAUSE_SKIP = new Set(['/api/heartbeat', '/api/acquire', '/api/release',
   '/api/stop', '/api/hb_pause', '/api/touch', '/api/mark']);
-function hbPause(path, on) {
-  const body = JSON.stringify({ on: !!on });
-  // keepalive：即使页面正在忙也要发出去；失败就算了，不阻塞主命令
-  fetch('/api/hb_pause', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true })
-    .catch(() => {});
+function hbPauseId() {
+  return 'hb-' + Math.random().toString(16).slice(2, 10) + '-' + Date.now().toString(36);
 }
+function hbPause(path, on, id) {
+  // 52.1 第 6 条：按 id 开始/结束（执行器不再计数）；keepalive：即使页面正在忙也要发出去。
+  // 没 token 时执行器会拒（409），但挂起的命令会自己带 token 补一次“开始”（ensurePauseToken）。
+  const body = JSON.stringify({ on: !!on, id: id || '', url: path || '',
+                                token: TOKEN || '' });
+  fetch('/api/hb_pause', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true })
+    .catch(() => {});
+  return id;
+}
+
+// 52.1 第 6 条：/api/hb_pause 要控制方的 token。首次暂停时补发一次带 token 的“开始”
+// （同一个 id，重复开始无害：执行器按 id 记，到时自动结束）。
+function ensurePauseToken(id) {
+  if (!TOKEN || PAUSE_TOKEN_SENT.has(id)) return;
+  PAUSE_TOKEN_SENT.add(id);
+  fetch('/api/hb_pause', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ on: true, id, token: TOKEN, url: 'token-retry' }),
+    keepalive: true,
+  }).catch(() => {});
+}
+const PAUSE_TOKEN_SENT = new Set();
 
 async function postRaw(url, body) {
   const paused = !HB_PAUSE_SKIP.has(url);
-  if (paused) hbPause(url, true);
+  const pid = paused ? hbPauseId() : '';
+  if (paused) hbPause(url, true, pid);
   try {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body || {}),
     });
+    if (paused) ensurePauseToken(pid);      // 52.1 第 6 条：有 token 了再补一次“开始”
     const j = await res.json().catch(() => ({}));
     if (!res.ok || j.ok === false) throw new Error(j.error || `HTTP ${res.status}`);
     return j;
   } finally {
-    if (paused) hbPause(url, false);
+    if (paused) hbPause(url, false, pid);
   }
 }
 
@@ -972,6 +994,40 @@ function log(text, cls = '') {
   div.appendChild(s);
   logEl.prepend(div);
   while (logEl.childElementCount > 90) logEl.lastElementChild.remove();
+}
+
+// 52.2 第 10 条：不阻塞的确认框——页面上弹一条提示，等用户点“确定 / 取消”，
+// 期间心跳照常发（用 confirm() 会让页面心跳停住，校准/长命令会被看门狗中止）。
+// 用法：nonBlockingConfirm('文字', (ok) => { ... })
+function nonBlockingConfirm(text, cb) {
+  let box = document.getElementById('nb-confirm');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'nb-confirm';
+    box.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:9999;max-width:420px;'
+      + 'background:#0f1a24;border:1px solid #4da3ff;border-radius:8px;padding:10px 12px;'
+      + 'color:#cfe0f0;font-size:13px;box-shadow:0 4px 18px rgba(0,0,0,.45);white-space:pre-wrap';
+    document.body.appendChild(box);
+  }
+  box.innerHTML = '';
+  const msg = document.createElement('div');
+  msg.textContent = text;
+  const row = document.createElement('div');
+  row.style.cssText = 'margin-top:8px;display:flex;gap:8px;justify-content:flex-end';
+  const done = (ok) => { box.remove(); cb(ok); };
+  const ok = document.createElement('button');
+  ok.textContent = '确定';
+  ok.className = 'btn primary';
+  ok.addEventListener('click', () => done(true));
+  const no = document.createElement('button');
+  no.textContent = '取消';
+  no.className = 'btn';
+  no.addEventListener('click', () => done(false));
+  row.appendChild(no);
+  row.appendChild(ok);
+  box.appendChild(msg);
+  box.appendChild(row);
+  return true;
 }
 
 function kv(lines) {
@@ -1511,7 +1567,7 @@ $('btn-sweep-plan')?.addEventListener('click', async () => {
 
 $('btn-sweep-start')?.addEventListener('click', async () => {
   const joint = document.getElementById('sweep-joint').value;
-  if (!confirm(`开始 22.2 ${joint} 扫描？其余关节会先摆到规定姿态，再以 3°/s 往返。`)) return;
+  if (!await nonBlockingConfirm(`开始 22.2 ${joint} 扫描？其余关节会先摆到规定姿态，再以 3°/s 往返。`)) return;
   try {
     await apiPost('/api/sweep/start', { joint, speed_deg_s: 3.0, save: true });
     log(`22.2 ${joint} 扫描开始`, 'g');
@@ -1570,7 +1626,7 @@ $('btn-takeover').addEventListener('click', async () => {
   const st = STATE || {};
   const c = st.control || {};
   const other = c.owner || '（没有）';
-  if (!confirm(`强制夺取控制权？\n\n现在控制权在：${other}\n`
+  if (!await nonBlockingConfirm(`强制夺取控制权？\n\n现在控制权在：${other}\n`
     + '点了以后这个页面立刻拿到控制权，原来那个页面会变成“只读”。\n'
     + '臂正在运动/停机/校准时会拒绝（先按停）。')) return;
   try {
@@ -1590,42 +1646,65 @@ $('btn-takeover').addEventListener('click', async () => {
 
 // 强制继续：我看过环境、确认安全 → 一次性放掉这些“只能下电重来”的拦
 $('btn-force').addEventListener('click', async () => {
+  // 52.1 第 5 条：不接受 "all"——逐项勾选要放掉哪一条，说明文字必填，
+  // 令牌 30 s 内、只对下一条动作有效；断开/重连/新中止都会清掉。
   const opts = (STATE && STATE.force_continue_options) || {
     park_check: '启停比对（和上次停机位置差太多）',
     park_block: '启停比对拦截',
     aborted_hold: '中止保持状态',
     hold_failure: '保持失效',
   };
-  const lines = Object.entries(opts).map(([k, v]) => `  ${v}`).join('\n');
-  const note = prompt('强制继续：这一次要放掉哪些拦？\n（全部 / ' + Object.keys(opts).join(' / ')
-    + '）\n\n会放掉：\n' + lines + '\n\n为什么可以继续（一句话，会记进事件）：', '看过实物，环境安全');
-  if (note === null) return;
-  const pick = (note.match(/^(all|全部|[a-z_, ]+)$/i) ? note.trim().toLowerCase() : 'all');
-  const keys = (pick === 'all' || pick === '全部') ? 'all'
-    : pick.split(/[,\s]+/).filter((k) => opts[k]);
-  if (!confirm(`确认强制继续？\n\n放掉：${keys === 'all' ? '全部' : keys.join('、')}\n`
-    + '只对下一条动作有效（用完自动恢复拦截）。\n'
-    + '物理上做不到的事照样拦：已经失能、报警没清、没使能、没设零。')) return;
-  try {
-    const r = await apiPost('/api/force_continue', { keys, note });
-    log(r.msg || '已强制继续', 'w');
-  } catch (e) { log('强制继续失败：' + e.message, 'b'); alert('强制继续失败：' + e.message); }
+  openForceContinue(opts);
 });
+
+async function openForceContinue(opts) {
+  const box = document.createElement('div');
+  box.id = 'force-continue';
+  box.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:9999;max-width:460px;'
+    + 'background:#0f1a24;border:1px solid #ffb347;border-radius:8px;padding:10px 12px;'
+    + 'color:#cfe0f0;font-size:13px;box-shadow:0 4px 18px rgba(0,0,0,.45)';
+  const rows = Object.entries(opts).map(([k, v]) =>
+    `<label style="display:block;margin:3px 0"><input type="checkbox" data-k="${k}"> ${v}</label>`).join('');
+  box.innerHTML = `<div><b>强制继续</b>：勾选这一次要放掉哪一条（只对下一条动作有效，30 s 内过期）。<br>
+    <span class="muted">物理上做不到的事照样拦：已失能、报警没清、没使能、没标定完。</span></div>
+    <div style="margin-top:6px">${rows}</div>
+    <div style="margin-top:6px"><input id="force-note" size="40" placeholder="为什么可以继续（必填，会记进事件）"></div>
+    <div style="margin-top:8px;display:flex;gap:8px;justify-content:flex-end">
+      <button class="btn" id="force-cancel">取消</button>
+      <button class="btn primary" id="force-ok">确认强制继续</button>
+    </div>`;
+  document.body.appendChild(box);
+  box.querySelector('#force-cancel').addEventListener('click', () => box.remove());
+  box.querySelector('#force-ok').addEventListener('click', async () => {
+    const keys = Array.from(box.querySelectorAll('input[type=checkbox]'))
+      .filter((x) => x.checked).map((x) => x.dataset.k);
+    const note = (box.querySelector('#force-note').value || '').trim();
+    if (!keys.length) { alert('至少勾一条'); return; }
+    if (!note) { alert('说明文字必填（会记进事件）'); return; }
+    box.remove();
+    try {
+      const r = await apiPost('/api/force_continue', { keys, note });
+      log(r.msg || '已强制继续', 'w');
+    } catch (e) { log('强制继续失败：' + e.message, 'b'); }
+  });
+}
 
 // 接管 ECB 锁：死进程留下的残留锁直接清；活着的执行器占着要二次确认强制
 $('btn-ecb-takeover').addEventListener('click', async () => {
+  if (!TOKEN) { log('接管 ECB 要控制权 token：先点“取得控制权”再试', 'w'); return; }
   const c = (STATE && STATE.ecb_lock) || {};
   const h = c.holder || {};
   const held = !!c.held;
   let force = false;
   if (held) {
-    if (!confirm(`ECB 锁被 PID ${h.pid}（${h.started || '?'}，${h.script || '?'}）占着。\n\n`
+    if (!await nonBlockingConfirm(`ECB 锁被 PID ${h.pid}（${h.started || '?'}，${h.script || '?'}）占着。\n\n`
       + '如果那是一个还活着的执行器，强制接管会让两个进程同时连 ECB，可能打架。\n'
       + '确认那个进程已经停掉了再继续？')) return;
     force = true;
   }
   try {
-    const r = await postRaw('/api/ecb/takeover', { confirmed: true, force });
+    // 52.1 第 6 条：/api/ecb/takeover 也要控制方的 token
+    const r = await apiPost('/api/ecb/takeover', { confirmed: true, force });
     log(r.msg || '已接管 ECB 锁', 'g');
   } catch (e) { log('接管 ECB 失败：' + e.message, 'b'); alert('接管 ECB 失败：' + e.message); }
 });
@@ -1650,7 +1729,7 @@ $('btn-connect').addEventListener('click', async () => {
 });
 
 $('btn-clear-errors').addEventListener('click', async () => {
-  if (!confirm('先确认六颗机械都没有被顶住/卡住、臂已支撑。\n会逐颗短暂零扭矩使能来读/清报警锁存，不出力、不运动。继续？')) return;
+  if (!await nonBlockingConfirm('先确认六颗机械都没有被顶住/卡住、臂已支撑。\n会逐颗短暂零扭矩使能来读/清报警锁存，不出力、不运动。继续？')) return;
   try {
     const r = await apiPost('/api/clear_errors', {});
     (r.rows || []).forEach((x) => log(
@@ -1663,13 +1742,17 @@ $('btn-clear-errors').addEventListener('click', async () => {
 });
 
 async function enableArm() {
-  if (!confirm('臂已支撑好、人站在直流空开旁？\n将 J6→J1 逐个零扭矩使能（电流模式 0 A），回读限流/限位/母线电压，做成链检查，然后切 S 曲线保持。')) return;
+  if (!await nonBlockingConfirm('臂已支撑好、人站在直流空开旁？\n将 J6→J1 逐个零扭矩使能（电流模式 0 A），回读限流/限位/母线电压，做成链检查，然后切 S 曲线保持。')) return;
   try {
+    // 先问“断电重上电了吗”，再发使能（原来在对象字面量里 await，容易先发出去）
+    const lat = (LAST_STATE && LAST_STATE.disabled_latch) || {};
+    const powerCycle = lat.disabled_latch
+      ? await nonBlockingConfirm('已经拉空开断电、重新上电了吗？\n\n只有真的断电重上电过才能启动（27.2 第 3 条）。')
+      : false;
     log('使能中（J6→J1）...');
     const r = await apiPost('/api/enable', {
       confirmed_supported: true,
-      power_cycle_confirmed: !!((LAST_STATE && LAST_STATE.disabled_latch && LAST_STATE.disabled_latch.disabled_latch)
-        ? confirm('已经拉空开断电、重新上电了吗？\n\n只有真的断电重上电过才能启动（27.2 第 3 条）。') : false),
+      power_cycle_confirmed: !!powerCycle,
     });
     (r.report.zero_torque || []).forEach((z) => log(
       `零扭矩使能 ${z.name}: 模式 ${z.mode}，电流 ${z.current_a} A`, 'g'));
@@ -1706,7 +1789,7 @@ $('btn-home-plan').addEventListener('click', async () => {
 
 $('btn-exec').addEventListener('click', async () => {
   const preview = EXEC_MODE === 'preview';
-  if (!preview && !confirm('执行当前预演计划？\n确认刚预演过、工作区清空、臂已支撑、手在直流空开旁？')) return;
+  if (!preview && !await nonBlockingConfirm('执行当前预演计划？\n确认刚预演过、工作区清空、臂已支撑、手在直流空开旁？')) return;
   try {
     log(preview ? '执行按钮：预演（不发写命令）' : '执行！', preview ? '' : 'w');
     await apiPost('/api/execute', { preview });
@@ -1772,7 +1855,7 @@ $('btn-home').addEventListener('click', async () => {
         log('已生成回零预演：先检查轨迹/围栏；60 秒内再点一次“回零位”才会执行。', 'w');
         return;
       }
-      if (!confirm('确认这是刚预演过的回零轨迹？\n工作区清空、J3 没有顶住限位、臂已支撑、手在直流空开旁？')) return;
+      if (!await nonBlockingConfirm('确认这是刚预演过的回零轨迹？\n工作区清空、J3 没有顶住限位、臂已支撑、手在直流空开旁？')) return;
     }
     if (preview) {
       log('回零位（预演）：只画轨迹，电机不动。要执行请切“直接执行”，再点两次回零位。', 'w');
@@ -1789,7 +1872,7 @@ $('btn-home').addEventListener('click', async () => {
 $('btn-ee').addEventListener('click', async () => {
   const ee = $('ee').value;
   const payload = Number($('payload').value) || 0;
-  if (ee === 'gripper' && !confirm('确认夹爪 v2 已经装回、线走好、开合核对过？\n带爪之前 J2 必须已经是 6 A（16.3 第 2 条）。')) return;
+  if (ee === 'gripper' && !await nonBlockingConfirm('确认夹爪 v2 已经装回、线走好、开合核对过？\n带爪之前 J2 必须已经是 6 A（16.3 第 2 条）。')) return;
   try {
     const r = await apiPost('/api/end_effector', { end_effector: ee, payload_kg: payload });
     log(`末端 → ${ee}，载荷 ${payload} kg；容量 ${JSON.stringify(r.capacities)}`, 'g');
@@ -1824,7 +1907,7 @@ $('btn-park').addEventListener('click', async () => {
       log('停机预演完成，未动电机。要执行：先切“直接执行”，再点一次“停机（18.3）”。', 'g');
       return;
     }
-    if (!confirm('停机预演已生成（见日志）。执行停机？\n\n抬高 → 收拢+折腕+转 J1 → 预停机点（读 I₀）\n→ 下降到 P（读 I₁）→ 搁架接住判定 → 按 J6→J1 失能。\n\n全程人不碰臂。')) return;
+    if (!await nonBlockingConfirm('停机预演已生成（见日志）。执行停机？\n\n抬高 → 收拢+折腕+转 J1 → 预停机点（读 I₀）\n→ 下降到 P（读 I₁）→ 搁架接住判定 → 按 J6→J1 失能。\n\n全程人不碰臂。')) return;
     await apiPost('/api/park', { preview: false, prereq });
     log('停机流程已启动', 'w');
   } catch (e) {
@@ -1834,20 +1917,33 @@ $('btn-park').addEventListener('click', async () => {
 });
 
 $('btn-unpark').addEventListener('click', async () => {
-  if (!confirm('离开搁架：先只把 J2 抬到 30°（J1、J3、腕都不动），再收 J3 和腕到收拢点。\n'
-    + '搁架留在原处；确认人可以扶住。\n\n'
-    + '如果提示“和上次停机位置差太多/上次不是正常停机”，说明停机后臂可能被挪过——\n'
-    + '你看过实物确认是安全的，这里点确定就算“已确认”。')) return;
+  // 52.5 第 8 条：不固定发 confirmed: true。启停比对不过时执行器会拒绝，原文里
+  // 要“看过实物、点确定”；用户看过实物、在这里确认了，才带 confirmed 重发一次。
+  const go = async (confirmed) => {
+    await apiPost('/api/park/unpark', { preview: false, confirmed });
+    log(confirmed ? '离开搁架已开始（已确认）：J2 先单独抬到 30°，再到收拢点'
+                  : '离开搁架已开始：J2 先单独抬到 30°，再到收拢点', 'w');
+  };
   try {
-    await apiPost('/api/park/unpark', { preview: false, confirmed: true });
-    log('离开搁架已开始：J2 先单独抬到 30°，再到收拢点', 'w');
+    await go(false);
+    return;
   } catch (e) {
-    log('离开搁架被拒：' + e.message, 'b');
+    const txt = String(e.message || '');
+    if (!/差|停机|挪过|确认|比对/.test(txt)) {
+      log('离开搁架被拒：' + txt, 'b');
+      return;
+    }
+    // 52.2 第 10 条：不阻塞的提示（确认框不卡心跳）
+    nonBlockingConfirm('离开搁架：' + txt + '\n看过实物、确认臂确实在搁架上？'
+      + '（确定 = 已确认；取消 = 不动）', (ok) => {
+      if (!ok) { log('离开搁架：没有确认，没动', 'w'); return; }
+      go(true).catch((err) => log('离开搁架被拒：' + err.message, 'b'));
+    });
   }
 });
 
 $('btn-park-ack').addEventListener('click', async () => {
-  if (!confirm('已经看过实物：停机后臂确实被动过/姿态不对，确认没问题、解除运动拦截？')) return;
+  if (!await nonBlockingConfirm('已经看过实物：停机后臂确实被动过/姿态不对，确认没问题、解除运动拦截？')) return;
   try {
     const r = await apiPost('/api/park/ack', {});
     log(r.msg || '已解除启停比对拦截', 'g');
@@ -1865,7 +1961,7 @@ $('btn-park-teach').addEventListener('click', async () => {
     return;
   }
   const txt = q.map((v, i) => `J${i + 1} ${Number(v).toFixed(2)}°`).join('  ');
-  if (!confirm(`把当前六关节位置记录为搁架停机位置？\n\n${txt}\n\n只记录，不运动；会覆盖 config/park.json 的 poses.park。`)) return;
+  if (!await nonBlockingConfirm(`把当前六关节位置记录为搁架停机位置？\n\n${txt}\n\n只记录，不运动；会覆盖 config/park.json 的 poses.park。`)) return;
   try {
     const r = await apiPost('/api/park/teach', { confirmed: true });
     log('停机位置已记录：' + (r.q || []).map((v) => v.toFixed(1)).join(' / ') +
@@ -1881,8 +1977,8 @@ $('btn-recover').addEventListener('click', async () => {
 });
 
 $('btn-disable-all').addEventListener('click', async () => {
-  if (!confirm('紧急全部失能：六颗立即断使能，臂没有刹车，会掉下来。\n确认臂已支撑/扶住，人站在空开旁？')) return;
-  if (!confirm('再次确认：现在立即全部失能？\n能用“停机”或“扶持停机”时不要用这个。')) return;
+  if (!await nonBlockingConfirm('紧急全部失能：六颗立即断使能，臂没有刹车，会掉下来。\n确认臂已支撑/扶住，人站在空开旁？')) return;
+  if (!await nonBlockingConfirm('再次确认：现在立即全部失能？\n能用“停机”或“扶持停机”时不要用这个。')) return;
   try {
     await apiPost('/api/disable_all', { confirmed: true, reason: 'web emergency' });
     log('紧急全部失能：已断使能（臂可能已掉下；必要时拉空开）', 'b');
@@ -1890,7 +1986,7 @@ $('btn-disable-all').addEventListener('click', async () => {
 });
 
 $('btn-park-drop').addEventListener('click', async () => {
-  if (!confirm('就地失能、落到搁架上：六颗按 J6→J1 依次失能（间隔 0.5 s），'
+  if (!await nonBlockingConfirm('就地失能、落到搁架上：六颗按 J6→J1 依次失能（间隔 0.5 s），'
     + '臂会自己滑进 V 槽。只用在停机中途停在搁架上方的时候。\n\n'
     + '确认前请看一眼臂周围没有人/线。继续？')) return;
   try {
@@ -1900,8 +1996,8 @@ $('btn-park-drop').addEventListener('click', async () => {
 });
 
 $('btn-support-park').addEventListener('click', async () => {
-  if (!confirm('扶持停机（备用）：六颗一起失能。\n必须：臂已在零位、人已用手扶住前臂。继续？')) return;
-  if (!confirm('再确认一次：已扶住，现在全部失能？')) return;
+  if (!await nonBlockingConfirm('扶持停机（备用）：六颗一起失能。\n必须：臂已在零位、人已用手扶住前臂。继续？')) return;
+  if (!await nonBlockingConfirm('再确认一次：已扶住，现在全部失能？')) return;
   try {
     await apiPost('/api/park/support', { confirmed: true });
     log('扶持停机：已全部失能', 'w');
@@ -1933,7 +2029,7 @@ async function refreshKt() {
   }
 }
 
-function renderKtPoints(r) {
+async function renderKtPoints(r) {
   const rows = (r.points || []).map((p, i) =>
     `<tr><td>${p.group}</td><td>${p.label}</td><td>${p.q.map((v) => Number(v).toFixed(0)).join(', ')}</td>` +
     `<td>${p.load_kg}</td><td>${p.joints.join(',')}</td>` +
@@ -1945,11 +2041,11 @@ function renderKtPoints(r) {
   $('kt-points').querySelectorAll('.kt-goto').forEach((b) => {
     b.addEventListener('click', async () => {
       const p = r.points[Number(b.dataset.i)];
-      if (!confirm(`走到 ${p.label}：q = ${p.q.join(', ')}？\n先预演确认围栏/力矩预检。`)) return;
+      if (!await nonBlockingConfirm(`走到 ${p.label}：q = ${p.q.join(', ')}？\n先预演确认围栏/力矩预检。`)) return;
       try {
         const pv = await apiPost('/api/kt/goto', { q: p.q, preview: true });
         log(`Kt ${p.label} 预演：${(pv.preview.segments || []).length} 段`, 'g');
-        if (!confirm('预演完成。执行走到该姿态？')) return;
+        if (!await nonBlockingConfirm('预演完成。执行走到该姿态？')) return;
         await apiPost('/api/kt/goto', { q: p.q, preview: false });
         $('kt-load').value = p.load_kg;
         $('kt-joints').value = p.joints.join(',');
@@ -1973,7 +2069,7 @@ $('kt-reset').addEventListener('click', async () => {
 $('kt-sample').addEventListener('click', async () => {
   const joints = $('kt-joints').value.split(',').map((x) => x.trim().toUpperCase()).filter(Boolean);
   const load = Number($('kt-load').value) || 0;
-  if (!confirm(`对 ${joints.join(',')} 采样？挂重 ${load} kg，取 20 个样本。\n确认重物已挂稳、人不在 +x 方向。`)) return;
+  if (!await nonBlockingConfirm(`对 ${joints.join(',')} 采样？挂重 ${load} kg，取 20 个样本。\n确认重物已挂稳、人不在 +x 方向。`)) return;
   try {
     const r = await apiPost('/api/kt/sample', { joints, load_kg: load, label: `挂${load}kg` });
     log(`Kt 采样：${r.rows.map((x) => `${x.joint} ${x.current} A / τ ${x.tau}`).join('；')}`, 'g');
@@ -1994,7 +2090,7 @@ $('kt-fit').addEventListener('click', async () => {
 });
 
 $('btn-write-limits').addEventListener('click', async () => {
-  if (!confirm('按 config/joints.json 把六颗的限位/限流/限速写进 EEPROM（不动零位）？\n写的时候如果某颗原来失能会短暂零扭矩使能；请先扶住/支撑好。')) return;
+  if (!await nonBlockingConfirm('按 config/joints.json 把六颗的限位/限流/限速写进 EEPROM（不动零位）？\n写的时候如果某颗原来失能会短暂零扭矩使能；请先扶住/支撑好。')) return;
   try {
     const r = await apiPost('/api/limits/write', { confirmed: true });
     (r.rows || []).forEach((x) => log(
@@ -2009,7 +2105,7 @@ $('tcp-preset').addEventListener('change', async (e) => {
   if (next !== 'flange') {
     const label = { probe: '临时针（实测前只能预演）', gripper_tip: '夹爪 tip 161.65',
                     gripper_center: '夹爪中心 139.15' }[next] || next;
-    if (!confirm(`当前配置是空法兰（L=0）。\n确认已经实际装上 ${label}，并用卡尺核对过长度？\n没装就切过去，TCP 会差 90~181 mm。`)) {
+    if (!await nonBlockingConfirm(`当前配置是空法兰（L=0）。\n确认已经实际装上 ${label}，并用卡尺核对过长度？\n没装就切过去，TCP 会差 90~181 mm。`)) {
       e.target.value = (STATE && STATE.tcp_preset) || 'flange';
       return;
     }
@@ -2084,7 +2180,7 @@ $('mode-preview').addEventListener('click', async () => {
   catch (e) { log(e.message, 'b'); }
 });
 $('mode-direct').addEventListener('click', async () => {
-  if (!confirm('直接执行模式：点网格、拖 3D 松手、点“执行”或“回零位”都会立即动电机。\n确认已预演、工作区清空、臂已支撑、手在直流空开旁？')) return;
+  if (!await nonBlockingConfirm('直接执行模式：点网格、拖 3D 松手、点“执行”或“回零位”都会立即动电机。\n确认已预演、工作区清空、臂已支撑、手在直流空开旁？')) return;
   try { await apiPost('/api/exec_mode', { mode: 'direct' }); EXEC_MODE = 'direct'; updateModeUI(); }
   catch (e) { log(e.message, 'b'); }
 });
@@ -2103,7 +2199,7 @@ const jogEl = $('jog');
       // 直接执行模式下点动也直接动；预演模式下只有勾了“点动直接执行”才动
       const live = EXEC_MODE === 'direct' || document.getElementById('jog-live').checked;
       const preview = !live;
-      if (live && !confirm(
+      if (live && !await nonBlockingConfirm(
         `实际点动 ${j} ${d > 0 ? '+' : ''}${d}°？\n臂已支撑、工作区清空、人在直流空开旁？`)) return;
       try {
         await apiPost('/api/jog', { joint: j, delta: d, preview });
@@ -2223,6 +2319,12 @@ $('calib-body').addEventListener('click', (e) => {
   if (ac) { calibAct(ac.dataset.act, ac.dataset.sign); return; }
   const a4 = e.target.closest && e.target.closest('.m473-act');
   if (a4) { calib473Act(a4.dataset.act); return; }
+  const tid = e.target.closest && e.target.id;
+  if (tid === 'm47-park-read') { calib47Tools('read'); return; }
+  if (tid === 'm47-park-clear') { calib47Tools('clear'); return; }
+  if (tid === 'm47-park-apply') { calib47Tools('apply'); return; }
+  if (tid === 'm47-zero-check') { calib47Tools('zero'); return; }
+  if (tid === 'm47-reset') { calib47Tools('reset'); return; }
   if (e.target.closest && (e.target.closest('#calib-next') || e.target.closest('#calib-next2'))) {
     goNext();
   }
@@ -2286,7 +2388,10 @@ function renderCalib(c) {
     <button id="calib-start-pick" class="btn primary" ${READONLY ? 'disabled' : ''}>${pickDone ? '重做' : '开始'}选中的关节（零扭矩使能）</button>
   </div>`;
   let actions = '';
-  if (c.active) {
+  // 52.1 第 2 条：金属臂下 16.3 的旧流程整个关掉——不显示“设为零位 / 点动 +5° / 方向符合”，
+  // 一律走下面的 47.3 面板（零扭矩手拨，面板里没有会让电机出力的按钮）。
+  const isMetal = !!(STATE && STATE.calibration_gate && STATE.calibration_gate.metal);
+  if (c.active && !isMetal) {
     if (c.stage === 'ready') {
       actions = `<button class="btn primary calib-act" data-act="set_zero">已摆好参考姿态 → 设为零位</button>`;
     } else if (c.stage === 'zeroed') {
@@ -2301,6 +2406,8 @@ function renderCalib(c) {
     } else if (c.stage === 'error') {
       actions = `<button class="btn calib-act" data-act="abort">结束并失能</button>`;
     }
+  }
+  if (c.active) {
     actions += ` <button class="btn danger calib-act" data-act="abort">中止并失能</button>`;
   }
 
@@ -2311,7 +2418,9 @@ function renderCalib(c) {
       <b>臂必须已经支撑好</b>，人站在直流空开旁。设零流程：清 Homing → 设零 → 回读
       → 写限位/限流/限速 → 存 EEPROM → 全部回读比对。
     </div>
-    <div class="calib-note">
+    ${isMetal ? `<div class="calib-note">金属臂：16.3 的旧流程（设为零位 / 点动 / 方向符合）
+      整个关掉了（52.1 第 2 条）。只用下面 47.3 面板：零扭矩使能一颗、手拨记读数、设零、记两头、写限位。</div>` : ''}
+    <div class="calib-note" style="${isMetal ? 'display:none' : ''}">
       方向简化说法：轴沿 y 的 J2、J3、J4、J6，上面那一头往前走（远离人、往 +x）= 正；
       轴竖直的 J1、J5，从上往下看逆时针 = 正；夹爪张开（h 变大）= 正。<br>
       不要拿机械限位块设零：J1–J5 的零位都在机械行程正中间。J2 机械限位 ±100°，
@@ -2324,8 +2433,9 @@ function renderCalib(c) {
     ${pickHtml}
     <div class="calib-note" style="margin-top:12px">
       在顶部选择任意一颗后点按钮，就是校准会话的“零扭矩使能”：其余五颗先失能，
-      这颗切电流模式 0 A，之后才会出现“设为零位 / 点动 +5°”。已完成的关节会显示“重做”。臂必须先支撑好。
+      这颗切电流模式 0 A${isMetal ? '（金属臂：之后只用 47.3 面板）' : '，之后才会出现“设为零位 / 点动 +5°”'}。已完成的关节会显示“重做”。臂必须先支撑好。
     </div>
+    ${isMetal ? render47Tools(c) : ''}
     <div style="margin-top:10px">${rows}</div>
     ${READONLY ? '<div class="calib-note warn">当前是只读（没有控制权）。<button class="btn" id="calib-reacquire">重新拿控制权</button></div>' : ''}
     ${c.all_done ? '<div class="calib-note ok">六颗全部完成。关掉此面板，回到“连接”→ 连接真机 → 使能，开始 16.4 验收。</div>' : ''}
@@ -2341,6 +2451,7 @@ function render473(c) {
   const m = c.m47 || {};
   const info = m.info || {};
   const hasMech = info.has_mech;
+  const isEyeball = info.group === 'no_mech';
   const votes = m.sign_votes || [];
   const signChosen = m.sign_chosen;
   const both = (m.q_plus !== null && m.q_plus !== undefined
@@ -2349,79 +2460,230 @@ function render473(c) {
   const travel = both ? (Number(m.q_plus) - Number(m.q_minus)) : null;
   const re = m.remeasure || null;
   const lim = m.limits || null;
+  const zeroed = !!m.zero_ok || String(c.stage || '').startsWith('zeroed_m47');
+  const reBoth = !!(re && re.q_plus_new !== null && re.q_plus_new !== undefined
+                    && re.q_minus_new !== null && re.q_minus_new !== undefined);
   const L = [];
+  const rawNow = (m.raw_now_deg === null || m.raw_now_deg === undefined) ? '—' : Number(m.raw_now_deg).toFixed(2);
+  const signedNow = (m.signed_now_deg === null || m.signed_now_deg === undefined) ? '—' : Number(m.signed_now_deg).toFixed(2);
 
+  // 52.1 第 2 条：47.3 面板任何阶段都没有会让电机出力的按钮（不切位置模式、不给目标、不给非零电流）
   L.push(`<div class="calib-note" style="border-left-color:#4da3ff">
-    <b>47.3（${c.joint}）：从零完整校准</b>。电机全程零扭矩、只有手在动臂。
-    ${hasMech ? `机械限位：${info.pair}。` : '这颗没有机械限位。'}
+    <b>47.3（${c.joint}）：从零完整校准</b>。电机全程零扭矩、只有手在动臂；
+    这一块里<b>没有</b>会让电机出力的按钮（不切位置模式、不给目标、不给非零电流）。
+    ${hasMech ? `机械限位：${info.pair}。` : (isEyeball ? '这颗没有机械限位：先目测设零，再转到两头记线绷紧的角度。' : '')}
     <div style="margin-top:4px">正方向：${info.positive}</div>
     ${info.care ? `<div>注意：${info.care}</div>` : ''}
     ${info.eyeball ? `<div>目测零点：${info.eyeball}</div>` : ''}
+    <div style="margin-top:6px;font-size:13px">读数：<b>原始</b> <span id="m473-raw">${rawNow}</span>°
+      （电机原始方向，乘过 sign 以前）　<b>乘过 sign 的</b> <span id="m473-signed">${signedNow}</span>°
+      ${signChosen ? `（sign = ${signChosen > 0 ? '+1' : '−1'}）` : '（sign 还没定，暂时就是原始读数）'}</div>
     <div style="margin-top:4px">J4 有没有装挡块（47.2 第 3 条 f）：
       <select id="m47-j4stop" style="padding:3px 6px;border-radius:6px;background:#0b1219;color:#cfe0f0;border:1px solid #27384a">
         <option value="1"${m.j4_has_stop ? ' selected' : ''}>J4 装了打印挡块（按有机械限位做）</option>
         <option value="0"${!m.j4_has_stop ? ' selected' : ''}>J4 没装（按目测零点 + 线限位做）</option>
       </select>
     </div>
-  </div>`);
-
-  // a. 核方向（手拨两次）
-  const voteTxt = votes.length ? votes.map((v, i) => `${i === 0 ? '起点' : `第${i}次`} ${Number(v).toFixed(2)}°`).join(' → ') : '（还没有）';
-  L.push(`<div class="calib-note">
-    <b>a. 核方向</b>（47.3 第 3 条 a）：按正方向手拨 10–20°，点一次；再拨一次，点一次。两次一样才记。
-    <div>读数：${voteTxt}${signChosen ? `　→ sign = <b>${signChosen > 0 ? '+1' : '−1'}</b>` : ''}</div>
     <div class="calib-actions" style="margin-top:6px">
-      <button class="btn primary m473-act" data-act="m473_sign" ${READONLY ? 'disabled' : ''}>${votes.length ? '记下一次手拨读数' : '记起点读数'}</button>
+      <button class="btn m473-act" data-act="m473_end">结束这一颗并失能（零扭矩）</button>
     </div>
   </div>`);
 
-  // b. 量两头
+  // a. 核方向（手拨两次、方向一样才记）
+  const voteTxt = votes.length ? votes.map((v, i) => `${i === 0 ? '起点' : (i === 1 ? '第 1 次' : `第 ${i} 次`)} ${Number(v).toFixed(2)}°`).join(' → ') : '（还没有）';
+  const steps = m.sign_steps || [];
   L.push(`<div class="calib-note">
-    <b>b. 量两头机械限位</b>（47.3 第 3 条 b）：慢慢转到**正方向**机械限位，轻轻碰到就停，点“记 q+”；
-    再转到负方向，点“记 q−”。不要压。
-    <div>q+ = ${m.q_plus ?? '—'}°　q− = ${m.q_minus ?? '—'}°${both ? `　中点 m = ${mid.toFixed(2)}°　行程 ${travel.toFixed(2)}°${hasMech && info.design_deg ? `（设计 ${2 * info.design_deg}°，容差 ±${info.travel_tol}°）` : ''}` : ''}</div>
+    <b>a. 核方向</b>（47.3 第 3 条 a）：按正方向手拨 10–20°，点一次；再拨一次，点一次。<b>两次方向一样才记</b>；
+    两次相反就清掉这一颗、从头来。
+    <div>读数（原始）：${voteTxt}${steps.length ? `　两次方向：${steps.map((x) => (x > 0 ? '变大' : '变小')).join(' / ')}` : ''}
+      ${signChosen ? `　→ sign = <b>${signChosen > 0 ? '+1' : '−1'}</b>` : ''}</div>
     <div class="calib-actions" style="margin-top:6px">
-      <button class="btn primary m473-act" data-act="m473_plus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q+（正方向那头）</button>
-      <button class="btn primary m473-act" data-act="m473_minus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q−（负方向那头）</button>
+      <button class="btn primary m473-act" data-act="m473_sign" ${READONLY ? 'disabled' : ''}>${votes.length ? '记下一次手拨读数（拨完再点）' : '记起点读数'}</button>
     </div>
   </div>`);
 
-  // c. 以中点设零
+  if (isEyeball) {
+    // J1、J6：目测设零 → 往正方向转约 10° 复核 → 记两头线绷紧
+    L.push(`<div class="calib-note">
+      <b>b. 目测设零</b>（47.3 第 3 条 b，没有机械限位）：照上面“目测零点”摆好，扶住不动，点“目测设零”。
+      会清 Homing → 设零 → 回读 |q| &lt; 0.05° → **存 EEPROM → 回读比对**；全部成功才写配置。
+      <div class="calib-actions" style="margin-top:6px">
+        <button class="btn primary m473-act" data-act="m473_eyeball_zero" ${READONLY || !signChosen ? 'disabled' : ''}>目测设零</button>
+      </div>
+      ${(m.eyeball_checks || []).length ? `<div>复核：${(m.eyeball_checks || []).map((x) => `${x.signed_deg}°${x.ok ? '（对）' : '（不对）'}`).join('；')}</div>` : ''}
+    </div>`);
+    L.push(`<div class="calib-note">
+      <b>c. 复核</b>：往正方向转约 10°，屏幕上“乘过 sign 的”应当是 +10 左右；转回来再点“记复核”。
+      <div class="calib-actions" style="margin-top:6px">
+        <button class="btn m473-act" data-act="m473_eyeball_check" ${READONLY || !zeroed ? 'disabled' : ''}>记复核（这时应在 +10 附近）</button>
+      </div>
+    </div>`);
+    L.push(`<div class="calib-note">
+      <b>d. 记两头的线</b>：扶着臂慢慢转到两头（${c.joint === 'J6' ? 'J6 到 ±175°' : 'J1 到 ±150°'}），
+      线开始绷紧就停，点“记 q+ / q−”。之后“以中点设零”把零点收到两头的中间（offset 记进配置）。
+      <div>q+ = ${m.q_plus ?? '—'}°　q− = ${m.q_minus ?? '—'}°${both ? `　中点 m = ${mid.toFixed(2)}°　两头之和 ${travel.toFixed(2)}°` : ''}</div>
+      <div class="calib-actions" style="margin-top:6px">
+        <button class="btn primary m473-act" data-act="m473_plus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q+（正方向那头，线绷紧就停）</button>
+        <button class="btn primary m473-act" data-act="m473_minus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q−（负方向那头）</button>
+      </div>
+    </div>`);
+  } else {
+    // b. 量两头
+    L.push(`<div class="calib-note">
+      <b>b. 量两头机械限位</b>（47.3 第 3 条 b）：慢慢转到<b>正方向</b>机械限位，轻轻碰到就停，点“记 q+”；
+      再转到负方向，点“记 q−”。<b>不要压。</b>读数由程序直接读，不用手填。
+      <div>q+ = ${m.q_plus ?? '—'}°　q− = ${m.q_minus ?? '—'}°${both ? `　中点 m = ${mid.toFixed(2)}°　行程 ${travel.toFixed(2)}°${hasMech && info.design_deg ? `（设计 ${2 * info.design_deg}°，容差 ±${info.travel_tol}°）` : ''}` : ''}</div>
+      <div class="calib-actions" style="margin-top:6px">
+        <button class="btn primary m473-act" data-act="m473_plus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q+（正方向那头）</button>
+        <button class="btn primary m473-act" data-act="m473_minus" ${READONLY || !signChosen ? 'disabled' : ''}>记 q−（负方向那头）</button>
+      </div>
+    </div>`);
+  }
+
+  // c. 以中点设零（有机械限位的；J1、J6 的线两头也要再收一次零点）
   if (both) {
     L.push(`<div class="calib-note">
       <b>c. 以中点设零</b>（47.3 第 3 条 c）：把关节转到“读数 − m”在 ±0.5° 以内，扶住不动，再点。
+      会清 Homing → 设零 → 回读 |q| &lt; 0.05° → **存 EEPROM → 回读比对**；全部成功才写配置；
+      任何一步失败这一颗就失能、配置不写、停在这一颗。
       <div class="calib-actions" style="margin-top:6px">
         <button class="btn m473-act" data-act="m473_guide" ${READONLY ? 'disabled' : ''}>看现在离中点多少</button>
-        <button class="btn primary m473-act" data-act="m473_zero" ${READONLY ? 'disabled' : ''}>以中点设零（清 Homing → 设零 → 回读 → 存）</button>
+        <button class="btn primary m473-act" data-act="m473_zero" ${READONLY ? 'disabled' : ''}>以中点设零</button>
       </div>
       <div id="m473-guide" class="calib-note" style="margin-top:4px"></div>
     </div>`);
   }
 
-  // d. 复测两头
-  L.push(`<div class="calib-note">
-    <b>d. 复测两头</b>（47.3 第 3 条 d）：设完零再碰一次两头，把两次读数填进来。
-    <div class="calib-actions" style="margin-top:6px">
-      <span>新 q+ <input id="m473-qp" size="7" value="${re ? re.q_plus_new : ''}" style="padding:3px;background:#0b1219;color:#cfe0f0;border:1px solid #27384a;border-radius:6px"></span>
-      <span>新 q− <input id="m473-qm" size="7" value="${re ? re.q_minus_new : ''}" style="padding:3px;background:#0b1219;color:#cfe0f0;border:1px solid #27384a;border-radius:6px"></span>
-      <button class="btn primary m473-act" data-act="m473_remeasure" ${READONLY ? 'disabled' : ''}>算 offset 和重复性</button>
-    </div>
-    ${re ? `<div>offset = ${re.offset_deg}°　行程 ${re.travel_new_deg}°（第一次 ${re.travel_first_deg}°）　重复性 ${re.repeat_diff_deg}°
-      ${re.ok ? '— <b>过</b>' : '— <b>不过</b>：' + re.problems.join('；')}</div>` : ''}
-  </div>`);
+  // d. 复测两头（程序读、另存一组）
+  if (zeroed) {
+    L.push(`<div class="calib-note">
+      <b>d. 复测两头</b>（47.3 第 3 条 d）：设完零再碰一次两头，同样点“记 q+ / q−（复测）”。
+      复测另存一组，不覆盖第一次的。然后点“算 offset 和重复性”。
+      <div>复测：q+ = ${re && re.q_plus_new !== undefined ? (re.q_plus_new ?? '—') : '—'}°　q− = ${re && re.q_minus_new !== undefined ? (re.q_minus_new ?? '—') : '—'}°</div>
+      <div class="calib-actions" style="margin-top:6px">
+        <button class="btn m473-act" data-act="m473_re_plus" ${READONLY ? 'disabled' : ''}>记 q+（复测）</button>
+        <button class="btn m473-act" data-act="m473_re_minus" ${READONLY ? 'disabled' : ''}>记 q−（复测）</button>
+        <button class="btn primary m473-act" data-act="m473_remeasure" ${READONLY || !reBoth ? 'disabled' : ''}>算 offset 和重复性（写进配置）</button>
+      </div>
+      ${re && re.offset_deg !== undefined ? `<div>offset = ${re.offset_deg}°　行程 ${re.travel_new_deg}°（第一次 ${re.travel_first_deg}°）　重复性 ${re.repeat_diff_deg}°
+        ${re.ok ? '— <b>过</b>' : '— <b>不过</b>：' + (re.problems || []).join('；')}</div>` : ''}
+    </div>`);
+  }
 
   // 47.3 第 4 条：写三层限位
   L.push(`<div class="calib-note">
-    <b>47.3 第 4 条：三层限位</b>（EEPROM / 软件 / 运动中，和 §7 比取较窄的）
+    <b>47.3 第 4 条：三层限位</b>（EEPROM / 软件 / 运动中，和 §7 比取较窄的；J3 的 §7 上限是 ±132°）
     ${lim ? `<div>EEPROM ${lim.eeprom_deg[0]}…${lim.eeprom_deg[1]}°　软件 ${lim.soft_deg[0]}…${lim.soft_deg[1]}°　运动中 ${lim.safe_deg[0]}…${lim.safe_deg[1]}°<br>${(lim.notes || []).join('；')}</div>` : '<div class="muted">（复测完自动算）</div>'}
-    ${c.joint === 'J2' ? `<div>J2 限流：47.3 第 4 条要改成 6 A，要用户先点头
+    <div class="muted">写 EEPROM 换成电机坐标（乘 sign、减 offset）；写前写后各读一次位置，差 ≤0.05° 才过。</div>
+    ${c.joint === 'J2' ? `<div>J2 限流：47.3 第 4 条要改成 6 A，<b>要用户先说“换”</b>
       <label style="margin-left:6px"><input type="checkbox" id="m473-j2-6a"> 用户说“换”6 A</label></div>` : ''}
     <div class="calib-actions" style="margin-top:6px">
-      <button class="btn primary m473-act" data-act="m473_write" ${READONLY ? 'disabled' : ''}>写 EEPROM 限位并回读比对</button>
+      <button class="btn primary m473-act" data-act="m473_write" ${READONLY || !(re && re.ok) ? 'disabled' : ''}>写 EEPROM 限位并回读比对</button>
     </div>
   </div>`);
 
   return `<div style="margin-top:10px">${L.join('')}</div>`;
+}
+
+// 52.2 第 7、8、9 条：47.3 的三件工具（搁架标定、断电核零点、从零开始）
+function render47Tools(c) {
+  const m = (c && c.m47) || {};
+  const picks = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6'];
+  const rows = picks.map((n) => {
+    const r = (m.park_readings || {})[n];
+    return `<tr><td>${n}</td><td>${r === undefined || r === null ? '—' : Number(r).toFixed(3)}</td></tr>`;
+  }).join('');
+  const g = (STATE && STATE.calibration_gate) || {};
+  const miss = g.missing || {};
+  const missTxt = Object.entries(miss).map(([n, v]) => `${n}: ${(v || []).join('、')}`).join('；') || '（六颗记录都齐）';
+  return `<div style="margin-top:10px">
+    <div class="calib-note" style="border-left-color:#ffb347">
+      <b>47.3 第 5 条：搁架标定</b>（52.2 第 7 条）。把臂放到搁架上、松手躺稳，然后：
+      <div>① 逐颗读位置（每颗一次零扭矩读，读完就失能，不进位置模式）：</div>
+      <div class="calib-actions" style="margin-top:6px">
+        <button class="btn" id="m47-park-read" ${READONLY ? 'disabled' : ''}>读六个位置</button>
+        <button class="btn" id="m47-park-clear" ${READONLY ? 'disabled' : ''}>清空</button>
+      </div>
+      <table style="margin-top:6px;border-collapse:collapse;font-size:13px">${rows}</table>
+      <div style="margin-top:6px">H3 那头 <input id="m47-park-h3" size="6" placeholder="mm">
+        H4 那头 <input id="m47-park-h4" size="6" placeholder="mm">（两数之和应当约 60）</div>
+      <div class="calib-actions" style="margin-top:6px">
+        <button class="btn primary" id="m47-park-apply" ${READONLY ? 'disabled' : ''}>算并保存（判据不过什么都不存）</button>
+      </div>
+      <div id="m47-park-out" class="calib-note" style="margin-top:4px"></div>
+    </div>
+    <div class="calib-note">
+      <b>47.3 第 6 条：断电重上电核零点</b>（52.2 第 8 条）：六颗全部失能 → 拉空开断电 ≥10 s → 上电，
+      零扭矩读六个位置，和第 5 条存的“手放”读数逐颗比，≤0.5° 算过（写进会话）。
+      <div class="calib-actions" style="margin-top:6px">
+        <button class="btn" id="m47-zero-check" ${READONLY ? 'disabled' : ''}>读六个位置并比对</button>
+      </div>
+      <div id="m47-zero-out" class="calib-note" style="margin-top:4px"></div>
+    </div>
+    <div class="calib-note">
+      <b>47.3 第 1 条：从零开始</b>（52.2 第 9 条）：清空六颗的 sign / 零点 / offset / EEPROM 限位 /
+      三层限位 / 47.3 记录，以及 poses.park、parked_q、contact_j4_z、搁架外形的标定值；
+      <b>清之前整份配置备份</b>。第 5 条标定过的搁架外形会回到临时值。
+      <div class="calib-actions" style="margin-top:6px">
+        <button class="btn danger" id="m47-reset" ${READONLY ? 'disabled' : ''}>从零开始（先备份）</button>
+      </div>
+    </div>
+    <div class="calib-note">
+      <b>门槛</b>（52.1 第 3 条，按记录判）：<span style="font-size:13px">${missTxt}</span>
+    </div>
+  </div>`;
+}
+
+async function calib47Tools(act) {
+  if (READONLY) return;
+  try {
+    if (act === 'read') {
+      const qs = {};
+      for (const n of ['J1', 'J2', 'J3', 'J4', 'J5', 'J6']) {
+        await apiPost('/api/calib/m47/prepare', { joint: n, confirmed_supported: true });
+        const s = await apiPost('/api/calib/m47/start_reading', { joint: n });
+        qs[n] = s.record ? s.record.q_deg : null;
+        await apiPost('/api/calib/abort', {});
+      }
+      STATE.calib = Object.assign({}, STATE.calib, {
+        m47: Object.assign({}, (STATE.calib || {}).m47, { park_readings: qs }) });
+      STATE.parkReadings = qs;
+      p47SetText('m47-park-out', '六个位置：' + Object.entries(qs).map(([n, v]) => `${n} ${Number(v).toFixed(3)}°`).join('，'));
+      updateCalib(STATE.calib);
+    } else if (act === 'clear') {
+      STATE.calib = Object.assign({}, STATE.calib, {
+        m47: Object.assign({}, (STATE.calib || {}).m47, { park_readings: null }) });
+      updateCalib(STATE.calib);
+    } else if (act === 'apply') {
+      const q = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6'].map((n) =>
+        Number((((STATE.calib || {}).m47 || {}).park_readings || {})[n]));
+      if (q.some((x) => !isFinite(x))) { p47SetText('m47-park-out', '先点“读六个位置”'); return; }
+      const h3 = Number((document.getElementById('m47-park-h3') || {}).value);
+      const h4 = Number((document.getElementById('m47-park-h4') || {}).value);
+      if (!isFinite(h3) || !isFinite(h4)) { p47SetText('m47-park-out', '两头长度都要填'); return; }
+      const r = await apiPost('/api/park/calib47', { q, h3_mm: h3, h4_mm: h4, apply: true });
+      const lines = ((r.result || {}).verdict || {}).lines || [];
+      p47SetText('m47-park-out', (r.ok ? '已保存。' : '有一条不过：什么都不存。') + '\n' + lines.join('\n'));
+      log(r.ok ? '搁架标定已保存' : '搁架标定没过', r.ok ? 'g' : 'b');
+    } else if (act === 'zero') {
+      const r = await apiPost('/api/calib/m47/check_zero', {});
+      p47SetText('m47-zero-out', (r.ok ? '过：' : '不过：') + '最大差 '
+        + r.max_diff_deg + '°（限 ' + r.tol_deg + '°）；'
+        + Object.entries(r.diffs_deg || {}).map(([n, v]) => `${n} ${v}`).join('，'));
+    } else if (act === 'reset') {
+      if (!await nonBlockingConfirm('从零开始：会清空六颗的 sign/零点/offset/EEPROM 限位/三层限位/47.3 记录，'
+        + '以及 poses.park、parked_q、contact_j4_z、搁架外形。清之前整份配置会备份一份。\n\n继续？')) return;
+      const r = await apiPost('/api/calib/m47/reset_all', {});
+      log('已从零开始；备份在 ' + (r.reset && r.reset.backup), 'w');
+    }
+  } catch (e) {
+    log('47.3 工具失败：' + e.message, 'b');
+  }
+}
+
+function p47SetText(id, text) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text;
 }
 
 async function calib473Act(act) {
@@ -2429,32 +2691,41 @@ async function calib473Act(act) {
   const j = (STATE.calib && STATE.calib.joint) || '';
   try {
     let r = null;
-    if (act === 'm473_sign') {
+    if (act === 'm473_end') {
+      if (!await nonBlockingConfirm('结束这一颗的零扭矩会话（失能）、回到选关节？')) return;
+      r = await apiPost('/api/calib/abort', {});
+    } else if (act === 'm473_sign') {
       r = await apiPost('/api/calib/m47/measure_sign', {});
     } else if (act === 'm473_plus' || act === 'm473_minus') {
       const which = act === 'm473_plus' ? 'plus' : 'minus';
-      if (!confirm(`已经轻轻碰到${which === 'plus' ? '正方向' : '负方向'}的机械限位、手没在压？`)) return;
+      if (!await nonBlockingConfirm(`已经轻轻碰到${which === 'plus' ? '正方向' : '负方向'}的${j.startsWith('J1') || j === 'J6' ? '线（绷紧就停）' : '机械限位'}、手没在压？`)) return;
       r = await apiPost('/api/calib/m47/measure_limit', { which });
+    } else if (act === 'm473_re_plus' || act === 'm473_re_minus') {
+      const which = act === 'm473_re_plus' ? 'plus' : 'minus';
+      if (!await nonBlockingConfirm(`复测：已经轻轻碰到${which === 'plus' ? '正方向' : '负方向'}那头、手没在压？`)) return;
+      r = await apiPost('/api/calib/m47/measure_limit', { which, phase: 'remeasure' });
     } else if (act === 'm473_guide') {
       r = await apiPost('/api/calib/m47/zero_guide', {});
       const g = r.guide || {};
       const el = document.getElementById('m473-guide');
       if (el) el.textContent = g.msg + `（现在 读数−m = ${g.delta_deg}°，${g.ok ? '可以设零' : '还不够近'}）`;
       return;
+    } else if (act === 'm473_eyeball_zero') {
+      if (!await nonBlockingConfirm('确认已经照“目测零点”摆好、扶住不动？\n将清 Homing、把当前位置设为零、存 EEPROM 并回读比对；成功才写配置。')) return;
+      r = await apiPost('/api/calib/m47/eyeball_zero', {});
+    } else if (act === 'm473_eyeball_check') {
+      r = await apiPost('/api/calib/m47/eyeball_check', {});
     } else if (act === 'm473_zero') {
-      if (!confirm('确认已经把关节转到中点附近并扶住不动？\n将清 Homing、把当前位置设为零、回读 |q|<0.05° 才保存。')) return;
+      if (!await nonBlockingConfirm('确认已经把关节转到中点附近并扶住不动？\n将清 Homing → 设零 → 回读 |q|<0.05° → 存 EEPROM → 回读比对；全部成功才写配置。')) return;
       r = await apiPost('/api/calib/m47/set_zero_midpoint', {});
     } else if (act === 'm473_remeasure') {
-      const qp = Number((document.getElementById('m473-qp') || {}).value);
-      const qm = Number((document.getElementById('m473-qm') || {}).value);
-      if (!isFinite(qp) || !isFinite(qm)) { alert('先填两头的读数'); return; }
-      r = await apiPost('/api/calib/m47/remeasure', { q_plus_new: qp, q_minus_new: qm });
+      r = await apiPost('/api/calib/m47/remeasure', {});
     } else if (act === 'm473_write') {
       const j2 = document.getElementById('m473-j2-6a');
       if (j === 'J2' && !(j2 && j2.checked)) {
-        alert('J2 限流 6 A 要先问用户；用户说“换”再勾上那一项。其余参数这一版不写 J2 的限流，只写限位。');
+        alert('J2 限流 6 A 要先问用户；用户说“换”再勾上那一项。没勾的话 J2 的限流不改，只写限位。');
       }
-      if (!confirm('写 EEPROM 限位（并回读比对）？限位按刚刚算出来的三层限位写。')) return;
+      if (!await nonBlockingConfirm('写 EEPROM 限位（换成电机坐标）并回读比对？')) return;
       r = await apiPost('/api/calib/m47/write_limits', { j2_6a: !!(j2 && j2.checked) });
     }
     if (r && r.calib) {
@@ -2466,15 +2737,18 @@ async function calib473Act(act) {
     log((STATE.calib && STATE.calib.msg) || '47.3 步骤完成', 'g');
   } catch (e) {
     log('47.3 失败：' + e.message, 'b');
-    alert('47.3 失败：' + e.message);
+    // 52.2 第 10 条：确认框改成不阻塞的提示以后，这里也只用右下角的日志，不再 alert
   }
 }
 
 async function startCalib(joint) {
   if (READONLY) return;
-  if (!confirm(`开始校准 ${joint}？\n\n会先让其余 5 个关节失能，再对 ${joint} 零扭矩使能（电流模式 0 A，输出端可用手转动）。\n臂必须已经支撑好，人站在直流空开旁。继续？`)) return;
+  if (!await nonBlockingConfirm(`开始校准 ${joint}？\n\n会先让其余 5 个关节失能，再对 ${joint} 零扭矩使能（电流模式 0 A，输出端可用手转动）。\n臂必须已经支撑好，人站在直流空开旁。继续？`)) return;
   try {
-    const r = await apiPost('/api/calib/prepare', { joint, confirmed_supported: true });
+    // 52.1 第 2 条：金属臂走 47.3 的零扭矩使能（不切位置模式、不给目标）
+    const isMetal = !!(STATE && STATE.calibration_gate && STATE.calibration_gate.metal);
+    const r = await apiPost(isMetal ? '/api/calib/m47/prepare' : '/api/calib/prepare',
+                            { joint, confirmed_supported: true });
     STATE.calib = r.calib;
     updateCalib(r.calib);
     log(`${joint} 零扭矩使能，当前 ${r.calib.out_deg}°`, 'g');
@@ -2489,18 +2763,18 @@ async function calibAct(act, sign) {
   try {
     let r = null;
     if (act === 'set_zero') {
-      if (!confirm('确认已经把关节摆到参考姿态（看上方说明）？\n将清除 Homing 并把当前位置设为零，回读 |q|<0.05° 才保存。')) return;
+      if (!await nonBlockingConfirm('确认已经把关节摆到参考姿态（看上方说明）？\n将清除 Homing 并把当前位置设为零，回读 |q|<0.05° 才保存。')) return;
       r = await apiPost('/api/calib/set_zero', { joint: STATE.calib.joint });
     } else if (act === 'jog') {
       r = await apiPost('/api/calib/jog', { joint: STATE.calib.joint, delta: 5 });
     } else if (act === 'sign') {
       const s = Number(sign);
-      if (!confirm(`确认实际方向对应 sign=${s > 0 ? '+1' : '−1'}？\n写入配置后会把关节退回零位并失能。`)) return;
+      if (!await nonBlockingConfirm(`确认实际方向对应 sign=${s > 0 ? '+1' : '−1'}？\n写入配置后会把关节退回零位并失能。`)) return;
       r = await apiPost('/api/calib/confirm_sign', { joint: STATE.calib.joint, sign: s });
     } else if (act === 'return') {
       r = await apiPost('/api/calib/return', { joint: STATE.calib.joint });
     } else if (act === 'abort') {
-      if (!confirm('中止校准并失能目标关节？')) return;
+      if (!await nonBlockingConfirm('中止校准并失能目标关节？')) return;
       r = await apiPost('/api/calib/abort', {});
     }
     if (r && r.calib) {
@@ -2556,7 +2830,7 @@ function updateMeasureUI(s) {
 }
 
 $('m-start').addEventListener('click', async () => {
-  if (!confirm('所有关节将切到零扭矩（电流模式 0 A），臂会在重力下掉。\n确认已经用手扶住/支撑好末端，人站在直流空开旁？')) return;
+  if (!await nonBlockingConfirm('所有关节将切到零扭矩（电流模式 0 A），臂会在重力下掉。\n确认已经用手扶住/支撑好末端，人站在直流空开旁？')) return;
   try {
     await apiPost('/api/drag/start', { confirmed: true });
     log('进入零扭矩拖动：扶住末端，拖到实际点', 'w');
@@ -2594,7 +2868,7 @@ $('m-record').addEventListener('click', async () => {
 });
 
 $('m-clear').addEventListener('click', async () => {
-  if (!confirm('清空网页里的测量记录？（CSV 文件保留）')) return;
+  if (!await nonBlockingConfirm('清空网页里的测量记录？（CSV 文件保留）')) return;
   try {
     await apiPost('/api/measure/clear', {});
     if (STATE) STATE.measurements = [];
@@ -2829,9 +3103,9 @@ document.getElementById('btn-hold-disable')?.addEventListener('click', async () 
   const hf = (STATE && STATE.hold_failure) || null;
   if (!hf) return;
   const j = hf.joint;
-  const a = confirm(`只失能 ${j}？\n其余关节保持使能；${j} 失能以后这一段会掉，先扶住。`);
+  const a = await nonBlockingConfirm(`只失能 ${j}？\n其余关节保持使能；${j} 失能以后这一段会掉，先扶住。`);
   if (!a) return;
-  const b = confirm(`再确认一次：${j} 失能后不会再自动保持。\n如果扶不住，先拉直流空开。`);
+  const b = await nonBlockingConfirm(`再确认一次：${j} 失能后不会再自动保持。\n如果扶不住，先拉直流空开。`);
   if (!b) return;
   try {
     const r = await apiPost('/api/hold_failure/disable_joint', { joint: j, confirmed: true });

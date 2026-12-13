@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """26.2 第 8 条：运动趋势保护 mock 自检（五种注入各 20 次）+ 11-17 停机 CSV 离线重判。"""
@@ -10,6 +11,21 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+
+def _reset_still_for_check(bus, allow_restart: bool = True):
+    """52.3 第 3 条：自检里“模拟断电后六颗都失能了”，再走启动序列。
+
+    enable_all 现在要求六颗读回都是失能（有在保持的会拒绝，安全修正）；自检在
+    memory 里造的 mock 是“直接使能着”的，所以先在 mock 上失能，再调 enable_all。
+    """
+    try:
+        bus.enabled = False
+        bus.off = set(getattr(bus, "order", []) or [])
+        bus.startup_done = False
+    except Exception:  # noqa: BLE001
+        pass
+    return allow_restart
 from arm import config as cfgmod  # noqa: E402
 from arm.executor import Executor  # noqa: E402
 
@@ -41,7 +57,8 @@ def run_case(move, faults, inject_after=1.2, trial_time=6.0):
     ex = Executor(_CFG)
     ex.connect("mock")
     ex.motion.speed_scale = 0.5
-    ex.bus.enable_all(True, allow_restart=True)
+    # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+    ex.bus.enable_all(True, allow_restart=_reset_still_for_check(ex.bus))
     ex.bus.set_targets_q({n: 0.0 for n in ex.bus.order}, confirm=False)
     ex.bus.target = {n: 0.0 for n in ex.bus.order}
     # 等 mock 真的停在 0（慢机器上规划到执行之间臂还在动，会被"姿态和预演不一致"拦掉）

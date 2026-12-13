@@ -1,3 +1,4 @@
+
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """明天真机第二次的步骤单在 mock 里整套走一遍。
@@ -18,6 +19,22 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+
+def _reset_still_for_check(bus, allow_restart: bool = True):
+    """52.3 第 3 条：自检里“模拟断电后六颗都失能了”，再走启动序列。
+
+    enable_all 现在要求六颗读回都是失能（有在保持的会拒绝，安全修正）；自检在
+    memory 里造的 mock 是“直接使能着”的，所以先在 mock 上失能，再调 enable_all。
+    """
+    try:
+        bus.enabled = False
+        bus.off = set(getattr(bus, "order", []) or [])
+        bus.startup_done = False
+    except Exception:  # noqa: BLE001
+        pass
+    return allow_restart
+
+from arm import config as cfgmod
 from arm.executor import Executor
 from arm.programs import ProgramStore
 from arm.sweep import plan_sweep
@@ -46,9 +63,26 @@ def fmt(q):
     return "[" + ", ".join(f"{v:.1f}" for v in q) + "]"
 
 
+# 52.6 第 1 条：金属臂配置没标定完，门槛会先拒绝一切运动——这里用一份“已标定”的
+# 临时副本跑（照 47.3 工具自己的写盘函数生成，不碰真实配置）
+def _pretend_calibrated_if_metal():
+    from arm import config as _cfg
+    if _cfg.machine() != "metal":
+        return
+    import shutil
+    from arm.calib import calibrate_all_mock
+    tmp = Path(tempfile.mkdtemp(prefix="walk_cfg_"))
+    for f in _cfg.CONFIG_DIR.glob("*.json"):
+        shutil.copy2(f, tmp / f.name)
+    _cfg.CONFIG_DIR = tmp
+    calibrate_all_mock()
+
+
+_pretend_calibrated_if_metal()
 e = Executor()
 e.connect("mock")
-e.bus.enable_all(True, allow_restart=True)
+# 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
 e.speed_scale = 0.5
 e._sync_motion_params()
 m = e.motion
@@ -102,8 +136,10 @@ try:
     print("\n== 20.10 两项真机验证（mock 预演） ==")
     cap = e.capacities()
     used = e.limit_used()
-    check("20.10.2 J2 容量 = 回读限流 × 1.91（mock 3.0 A）",
-          abs(float(cap["J2"]) - 5.73) < 0.02
+    # 52.5 第 2 条：mock 的限流回读按配置给——金属臂 J2 6 A（11.46 N·m），旧臂 3.0 A（5.73）
+    want_a = 6.0 if cfgmod.machine() == "metal" else 3.0
+    check(f"20.10.2 J2 容量 = 回读限流 × 1.91（mock {want_a:g} A）",
+          abs(float(cap["J2"]) - want_a * 1.91) < 0.02
           and used["J2"]["source"] == "回读",
           f"J2 {cap['J2']} N·m，来源 {used['J2']}")
     prereq = {"gripper_empty": True, "workspace_clear": True, "shelf_ready": True}
@@ -123,7 +159,8 @@ try:
     except Exception:  # noqa: BLE001
         pass
     if not getattr(e.bus, "startup_done", False):
-        e.bus.enable_all(True, allow_restart=True)
+        # 52.3 第 3 条：自检里模拟“断电后六颗都失能了”（有在保持的会被拒）
+        e.bus.enable_all(True, allow_restart=_reset_still_for_check(e.bus))
     # mock 里把臂摆回零位，给 22.2/22.4 一个已知起点（真机这一步由用户扶/抬回）
     for n in NAMES:
         e.bus.q[n] = 0.0
