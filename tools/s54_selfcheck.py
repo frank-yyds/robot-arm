@@ -264,12 +264,7 @@ def s54_1() -> None:
               "startup_done" in refused or "还在使能保持" in refused, refused[:50])
         close(e)
 
-    # ---- 54.1 第 11 条：网页“读六个位置”先确认 ----
-    app = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
-    i = app.find("if (act === 'read')")
-    seg = app[i:i + 600] if i >= 0 else ""
-    check("s54_1_11_park_read_confirm 网页读六个位置前先让用户确认（不再自己填 confirmed）",
-          "nonBlockingConfirm" in seg and "臂已放稳在搁架上" in seg, seg[:40])
+    # 59.1：47.3 的“读六个位置”页面已删，s54_1_11 一起删。
 
 
 # =====================================================================
@@ -611,14 +606,7 @@ def s54_4() -> None:
           rc.returncode == 0 and "没有命令行" in (rc.stdout or ""),
           (rc.stdout or "").strip()[:50])
 
-    # 54.4 第 5 条：网页 null 不许保存
-    app = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
-    check("s54_4_5_null_readings 网页六颗有一颗空就不许保存",
-          "有一颗是空" in app or "readings[n] === null" in app)
-
-    # 54.4 第 6 条：J4 没挡块不给选
-    check("s54_4_6_j4_no_stop J4“没装挡块”网页不给选、API 也拒",
-          "54.4 第 6 条" in app and "还没照 47.3 原文修好" in (ROOT / "arm" / "calib.py").read_text(encoding="utf-8"))
+    # 59.1：47.3 的搁架/挡块页面已删，s54_4_5、s54_4_6 一起删。
 
     # 54.4 第 7 条：ecblock 强制支
     ecb = (ROOT / "arm" / "ecblock.py").read_text(encoding="utf-8")

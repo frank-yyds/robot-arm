@@ -34,7 +34,7 @@ PROGS=(
   write_confirm_check.py read_path_check.py readback_tick_check.py
   cvp_check.py park_272_check.py lock_takeover_check.py rec29_check.py
   trend_guard_check.py task39_selfcheck.py gravity_drag_selfcheck.py
-  park_v5_selfcheck.py calib47_selfcheck.py calib47_session_check.py
+  park_v5_selfcheck.py
   s52_selfcheck.py s54_selfcheck.py s55_selfcheck.py s56_selfcheck.py
   s57_selfcheck.py
 )

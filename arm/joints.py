@@ -25,7 +25,8 @@ from .transport import EcbTransport
 
 
 def startup_enable_issues(cfg, name: str, mode=None, cur=None, pos=None,
-                         pos_before=None, limit_a=None) -> list[str]:
+                         pos_before=None, limit_a=None,
+                         pos_move_tol_deg: float = 0.5) -> list[str]:
     """27.2 第 6 条：启动时每颗使能、进入零扭矩以后 0.3 s 内的核对项。
 
     - 模式不是电流模式（1）→ 失败
@@ -43,8 +44,8 @@ def startup_enable_issues(cfg, name: str, mode=None, cur=None, pos=None,
             moved = abs(cfg.out_deg(pos) - cfg.out_deg(pos_before))
         except Exception:  # noqa: BLE001
             moved = None
-        if moved is not None and moved > 0.5:
-            bad.append(f"使能后 0.3 s 内位置变了 {moved:.2f}° > 0.5°"
+        if moved is not None and moved > pos_move_tol_deg:
+            bad.append(f"使能后 0.3 s 内位置变了 {moved:.2f}° > {pos_move_tol_deg:g}°"
                        "（电机像是带着旧目标/旧模式使劲）")
     if cur is not None and limit_a:
         rho = abs(cur) / float(limit_a)
@@ -345,7 +346,8 @@ class JointBus:
 
     def enable_all(self, confirmed_supported: bool = False,
                    power_cycle_confirmed: bool = False,
-                   allow_restart: bool = False) -> dict:
+                   allow_restart: bool = False,
+                   calibration_mode: bool = False) -> dict:
         """16.4 第 1 条启动序列（v2）：
 
         握手 → 枚举/计数/ID↔SN → 用户确认支撑 → J6→J1 一次一颗
@@ -438,17 +440,19 @@ class JointBus:
                     pass
                 time.sleep(0.12)
                 tel.error = m.error(timeout=0.1, retries=2)
-            issues = self._validate_enabled(name, tel)
+            issues = self._validate_enabled(name, tel, calibration_mode)
             out_now = c.out_deg(pos)
             lo_s, hi_s = c.safe_limits_deg
-            if out_now < lo_s - 0.5 or out_now > hi_s + 0.5:
+            if (not calibration_mode
+                    and (out_now < lo_s - 0.5 or out_now > hi_s + 0.5)):
                 issues.append(
                     f"当前位置 {out_now:.1f}° 超出安全限位 {lo_s:.0f}..{hi_s:.0f}°；"
                     "先断电手动移回安全范围内再使能")
             # 27.2 第 6 条：使能后 0.3 s 内核对模式 / 位置 / 电流 / ρ
             issues.extend(startup_enable_issues(
                 c, name, mode=mode, cur=cur, pos=pos, pos_before=pos_before,
-                limit_a=tel.current_limit_a))
+                limit_a=tel.current_limit_a,
+                pos_move_tol_deg=(2.0 if calibration_mode else 0.5)))
             if issues:
                 m.disable()
                 self._disable_all_quiet()
@@ -683,11 +687,14 @@ class JointBus:
         time.sleep(0.2)
         return bool(m.enable())
 
-    def _validate_enabled(self, name: str, tel) -> list[str]:
+    def _validate_enabled(self, name: str, tel, calibration_mode: bool = False) -> list[str]:
         c = self.cfg[name]
         bad = []
         lo, hi = c.eeprom_limits_deg if c.eeprom_limits_deg else (None, None)
-        if lo is None or hi is None:
+        # 59：标定模式还没有最终限位；EEPROM 位置限位这一步也要跳过（不是只看安全限位）。
+        if calibration_mode:
+            pass
+        elif lo is None or hi is None:
             # 47.1 e：金属臂还没标定 EEPROM 限位。此处由启动门槛提前挡住，走到这里就是配置漏了
             bad.append("配置里没有 EEPROM 限位（47.3 没标定完）")
         elif tel.pos_limit_lo_r is None or tel.pos_limit_hi_r is None:

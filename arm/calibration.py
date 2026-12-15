@@ -93,6 +93,11 @@ def record_missing(raw: dict | None = None) -> dict[str, list[str]]:
         return {}
     raw = raw if raw is not None else _joints_raw()
     blk = calibration_block(raw)
+    # 第五十九节的新标定模式：第 9 步核零点过了、配置标了 done_at 才算标定完。
+    m59 = blk.get("m59")
+    if isinstance(m59, dict) and _DATE_RE.match(str(m59.get("done_at") or "")) \
+            and m59.get("zero_check_ok"):
+        return {}
     order = raw.get("joint_order") or ["J1", "J2", "J3", "J4", "J5", "J6"]
     out: dict[str, list[str]] = {}
     for n in order:
@@ -175,9 +180,16 @@ def status() -> dict:
         except Exception as exc:  # noqa: BLE001
             missing = {"配置": [f"读 joints.json 失败：{exc}"]}
         if missing:
-            text = ("金属臂还没校准完：差 " + "、".join(missing)
-                    + "。只开放 47.3 校准工具（零扭矩使能一颗、核方向、记两头、设零、"
-                      "复测、写限位）。先做完六颗再使能")
+            try:
+                active_m59 = bool((calibration_block().get("m59") or {}).get("active"))
+            except Exception:  # noqa: BLE001
+                active_m59 = False
+            if active_m59:
+                text = ("金属臂正在 59 标定：按标定页第 0–9 步做完；"
+                        "没做完以前不进入正常使能/运动")
+            else:
+                text = ("金属臂还没校准完：差 " + "、".join(missing)
+                        + "。只开放 59 标定页（先点“开始标定”，按第 0–9 步做）")
     return {"metal": is_metal, "done": not missing, "missing": missing,
             "text": text, "by_record": True,
             "allowed": list(M47_ALLOWED),

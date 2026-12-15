@@ -205,6 +205,11 @@ class MockJointBus:
         self.last_profiles: dict[str, tuple[float, float, float]] = {}
         # 30.5 第 3 条：只在“使能过、之后又失能”时才置锁存
         self._ever_enabled = True if self.enabled else False
+        # 59：标定模式点动不受旧软限位夹紧（范围由标定模块控制）
+        self.calibration_mode = False
+        # 59.4 第 4 条：mock 挡块，{关节: 角度上限} / 下限
+        self.block_hi: dict[str, float] = {}
+        self.block_lo: dict[str, float] = {}
         # 27.2 第 3 条：失能后这一次上电不再使能（mock 不写真实配置文件）
         self.disabled_latch = False
         self.disabled_latch_at = None
@@ -285,7 +290,8 @@ class MockJointBus:
 
     def enable_all(self, confirmed_supported: bool = False,
                    power_cycle_confirmed: bool = False,
-                   allow_restart: bool = False):
+                   allow_restart: bool = False,
+                   calibration_mode: bool = False):
         from .joints import StartupRefused, startup_enable_issues
         self.enable_call_log.append("enable_all")
         if not confirmed_supported:
@@ -319,7 +325,8 @@ class MockJointBus:
             issues = startup_enable_issues(
                 self.cfg[n], n, mode=mode, cur=cur, pos=pos,
                 pos_before=pos_before,
-                limit_a=self.current_limit_readback.get(n))
+                limit_a=self.current_limit_readback.get(n),
+                pos_move_tol_deg=(2.0 if calibration_mode else 0.5))
             if issues:
                 self.enabled = True
                 self.off.add(n)
@@ -476,6 +483,17 @@ class MockJointBus:
                 self.v[n] = 0.0
             else:
                 self.q[n] += move
+            # 59.4 第 4 条：mock 挡块（到挡块就停，目标仍在外面）
+            if n in getattr(self, "block_lo", {}):
+                b = float(self.block_lo[n])
+                if self.q[n] < b:
+                    self.q[n] = b
+                    self.v[n] = 0.0
+            if n in getattr(self, "block_hi", {}):
+                b = float(self.block_hi[n])
+                if self.q[n] > b:
+                    self.q[n] = b
+                    self.v[n] = 0.0
         # 26.2 自检：让这颗固定落后目标 offset 度，但仍在“追”
         for n, off in self.lag_offset.items():
             if n in self.stuck or n in self.drift:
@@ -1047,6 +1065,9 @@ class MockMotor:
         cfg = self.bus.cfg[self.name]
         q = cfg.out_deg(float(turns))   # turns 是电机圈数，输出端角度要按 sign 换算
         lo, hi = cfg.soft_limits_deg
+        if getattr(self.bus, "calibration_mode", False):
+            # 59：标定模式的 ±30° / 测限位由标定模块自己管；mock 不再用旧软限位夹
+            lo, hi = -10000.0, 10000.0
         self.bus.target[self.name] = max(lo, min(hi, q))
         self.bus._targets[self.name] = self.bus.target[self.name]
         return True

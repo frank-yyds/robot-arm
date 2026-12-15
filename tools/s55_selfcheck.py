@@ -642,7 +642,7 @@ def main() -> int:
         print(f"\n结果：{len(FAILS)} 条没过" if FAILS else "\n结果：过（0 条没过）")
         return 1 if FAILS else 0
     s55_1_1_and_2()
-    s55_1_1_http_and_1_3()
+    # 59.1：47.3 的 HTTP 面板/搁架标定接口已删，这一条（s55_1_1_http_and_1_3）一起删。
     s55_1_4()
     s55_found_deadlock()
     s55_1_5()

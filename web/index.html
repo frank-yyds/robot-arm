@@ -90,12 +90,12 @@
       </section>
 
       <section class="card">
-        <h3>校准（16.3）</h3>
-        <button id="btn-calib" class="btn primary" style="width:100%">打开校准向导（J6→J1）</button>
+        <h3>校准 / 标定</h3>
+        <button id="btn-calib" class="btn primary" style="width:100%">打开标定 / 校准</button>
         <div class="row" style="margin-top:6px">
           <button id="btn-write-limits" class="btn" style="width:100%">按配置写限位/限速（不动零位）</button>
         </div>
-        <div class="hint" id="calib-hint">逐颗设零 + 方向核对。P03 把 J2 改成 EEPROM ±95°、软件 ±90°；安全限位再收 2°：J1/J3/J4/J5 ±133°、J2 ±88°、J6 ±163°，启动/运动中超限直接停。</div>
+        <div class="hint" id="calib-hint">金属臂用 59 标定页（立直记零、看方向、电机顶挡块测限位、写 EEPROM）；旧臂仍用 16.3 向导。</div>
       </section>
 
       <section class="card">
@@ -341,7 +341,7 @@
   <div id="calib-modal" class="modal hidden">
     <div class="modal-card">
       <div class="modal-head">
-        <b>16.3 设零 + 方向核对</b>
+        <b>校准 / 标定</b>
         <button id="calib-close" class="btn" style="padding:2px 9px">关闭</button>
       </div>
       <div id="calib-body"></div>

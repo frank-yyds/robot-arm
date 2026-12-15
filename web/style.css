@@ -182,6 +182,15 @@ footer { height: 24px; flex: 0 0 24px; display: flex; justify-content: space-bet
 }
 .modal-head b { font-size: 14px; }
 #calib-body { padding: 14px 16px 18px; }
+#calib-modal .modal-card { width: min(980px, calc(100vw - 60px)); }
+.m59-section { margin-top: 12px; padding-top: 10px; border-top: 1px solid #18232f;
+               font-size: 12px; line-height: 1.6; }
+.m59-table { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 4px; }
+.m59-table th, .m59-table td { border-bottom: 1px solid #18232f; padding: 4px 3px;
+                               text-align: left; vertical-align: middle; }
+.m59-table input { background: #0b1219; color: #cfe0f0; border: 1px solid #27384a;
+                   border-radius: 5px; padding: 2px 4px; }
+.m59-measure-row { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .calib-joint-row {
   display: grid; grid-template-columns: 46px 1fr auto; gap: 10px; align-items: center;
   padding: 8px 0; border-bottom: 1px solid #18232f;

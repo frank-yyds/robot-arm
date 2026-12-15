@@ -61,6 +61,7 @@ INV_TEMP_EVERY_S = 1.0
 from .calib import (CalibError, CalibSession, _disable_checked,
                     check_zero_after_power as check_zero_47_3,
                     limits_turns, reset_all as reset_47_3_all)
+from .calib59 import Calib59, Calib59Error
 from .collision import CollisionMonitor
 from .fence import Fence
 from .joints import JointBus, StartupRefused, load_joint_configs
@@ -176,6 +177,8 @@ class Executor:
         self._watch_thread = None
         self._calib_active = False
         self.calib = CalibSession(self)
+        # 第五十九节：金属臂新标定模式（标定页）
+        self.calib59 = Calib59(self)
         self.drag_active = False
         self.measurements: list[dict] = []
         self._measure_path = self.runs_dir / "measure.csv"
@@ -546,6 +549,9 @@ class Executor:
             return True
         if self.program_status.get("active"):
             return True
+        if getattr(self, "calib59", None) is not None and (
+                self.calib59.moving or getattr(self.calib59, "_busy", False)):
+            return True
         return bool(self.motion and self.motion.status.get("busy"))
 
     def stop_all(self, reason: str = "用户按停", quiet: bool = False,
@@ -600,6 +606,12 @@ class Executor:
         if self.calib.active:
             try:
                 self.calib.abort(reason=reason)
+            except Exception:  # noqa: BLE001
+                pass
+        # 59.2：标定模式按停 = 原地保持（不失能）
+        if getattr(self, "calib59", None) is not None and self.calib59.active():
+            try:
+                self.calib59.on_stop(reason)
             except Exception:  # noqa: BLE001
                 pass
         elif self.drag_active:
@@ -1586,6 +1598,10 @@ class Executor:
             pass
         self._idle_triggered = False
         self._idle_blocked_reason = ""
+        try:
+            self.calib59.mark_operation()
+        except Exception:  # noqa: BLE001
+            pass
 
     def idle_continue(self) -> dict:
         """网页“继续保持”按钮：把空闲计时清零。"""
@@ -1737,6 +1753,10 @@ class Executor:
         if self._idle_triggered or self._idle_running or self._idle_blocked_reason:
             return
         if not self.connected or self.bus is None:
+            return
+        # 59.2：标定模式不做任何自动动作；10 分钟只提醒，不自动动、不失能。
+        if getattr(self, "calib59", None) is not None and self.calib59.active():
+            self.calib59.tick_idle()
             return
         if (self.motion and self.motion.status.get("busy")) or self.park_active \
                 or getattr(self, "drag_active", False) or getattr(self.calib, "active", False):
@@ -2095,6 +2115,7 @@ class Executor:
             "exec_mode": self.exec_mode,
             "config_version": self.config_version,
             "calib": self.calib.snapshot(),
+            "calib59": self.calib59.snapshot(),
             # 47.1 e：金属臂没标定完时的提示（网页直接显示这句话）
             "calibration_gate": self.calibration_gate(),
             "drag": {"active": bool(self.drag_active)},
@@ -2258,6 +2279,39 @@ class Executor:
         门槛只看 47.3 的记录（见 arm/calibration.py），mock 也一样。
         """
         return calibration.status()
+
+    def enable_calib59(self, confirmed_supported: bool = False,
+                       power_cycle_confirmed: bool = False) -> dict:
+        """59.2 第 6 条：标定模式的使能，照现有启动序列，只放宽两处。
+
+        - “使能后 0.3 s 内动了 >0.5°”放到 2°；
+        - “当前位置超出安全限位”不判。
+        正常 /api/enable 在没标定完时仍然拒绝；只有标定页能走这里。
+        """
+        if not calibration.metal():
+            raise MotionError("标定模式只给金属臂用")
+        if not self.calib59.active():
+            raise MotionError("还没开始标定：先点“开始标定”（第 0 步）")
+        if not self.bus:
+            raise MotionError("还没连接")
+        if self.config_stale:
+            raise MotionError(self.config_stale_msg or "配置已变，请重新连接")
+        if self.is_busy():
+            raise MotionError("正在运动/停机流程/预演，先按停")
+        if self.drag_active:
+            raise MotionError("零扭矩拖动中，先锁定保持")
+        if self.calib.active:
+            raise MotionError("16.3 校准会话还在：先结束它")
+        rep = self.bus.enable_all(
+            bool(confirmed_supported), bool(power_cycle_confirmed),
+            allow_restart=False, calibration_mode=True)
+        self.calib59.note_enabled()
+        self.pending = None
+        self.preview = None
+        self._mark_operation("enable_calib59")
+        self._on_shelf = False
+        self.msg = "标定模式已使能（J6→J1），S 曲线保持；现在点动/记零/对方向"
+        return {"ok": True, "report": rep, "msg": self.msg}
 
     def _require_gate(self, what: str) -> None:
         """52.1 第 1 条：所有会写电机的入口都先调它。"""
@@ -5864,6 +5918,12 @@ class Handler(BaseHTTPRequestHandler):
                 EXEC.require_control(body)
                 if not body.get("confirmed"):
                     raise MotionError("写限位要二次确认")
+                # 59.3 第 7 步：老接口也照新前提——臂在搁架上、startup_done 是假。
+                if calibration.metal():
+                    if not body.get("on_shelf"):
+                        raise MotionError("写限位要先点“臂在搁架上”（59.3 第 7 步）")
+                    if EXEC.bus is None or getattr(EXEC.bus, "startup_done", False):
+                        raise MotionError("写限位要在全部失能、臂放在搁架上以后（startup_done 要是假）")
                 return self._json(200, EXEC.write_limits_all(
                     bool(body.get("j2_6a", False))))
             if p == "/api/drag/start":
@@ -5929,149 +5989,63 @@ class Handler(BaseHTTPRequestHandler):
                 EXEC.require_token(body)
                 r = EXEC.calib.abort(reason=str(body.get("reason") or "用户中止校准"))
                 return self._json(200, {"ok": True, "calib": r})
-            # ---- 47.3 从零完整校准（手拨，零扭矩） ----
-            if p == "/api/calib/m47/prepare":
+            # ---- 59 金属臂标定模式（新标定页） ----
+            if p == "/api/calib/m59/start":
                 EXEC.require_token(body)
-                return self._json(200, EXEC.prepare_calib_m47(
-                    str(body.get("joint") or ""), bool(body.get("confirmed_supported")),
-                    None if body.get("j4_has_stop") is None else bool(body.get("j4_has_stop"))))
-            if p == "/api/calib/m47/start_reading":
-                # 52.2 第 7 条：搁架标定分颗读一次位置（零扭矩读、读完失能，不进位置模式）
+                EXEC._mark_operation("calib59_start")
+                return self._json(200, EXEC.calib59.start(bool(body.get("j2_6a"))))
+            if p == "/api/calib/m59/enable":
                 EXEC.require_token(body)
-                rec = EXEC.read_park_q_raw(str(body.get("joint") or ""))
-                # 55.1 第 3 条：读数存进执行器（进 /api/state 的快照），网页只显示
-                EXEC.calib.m47.set_park_reading(rec.get("joint") or "", rec)
-                return self._json(200, {"ok": True, "record": rec,
-                                        "m47": EXEC.calib.m47.snapshot()})
-            if p == "/api/calib/m47/park_clear":
-                # 55.1 第 3 条：清空执行器存的六个读数
+                return self._json(200, EXEC.enable_calib59(
+                    bool(body.get("confirmed_supported")),
+                    bool(body.get("power_cycle_confirmed"))))
+            if p == "/api/calib/m59/jog":
                 EXEC.require_token(body)
-                EXEC.calib.m47.clear_park_readings()
-                return self._json(200, {"ok": True, "m47": EXEC.calib.m47.snapshot()})
-            if p == "/api/calib/m47/info":
+                EXEC._mark_operation("calib59_jog")
+                return self._json(200, EXEC.calib59.jog(
+                    str(body.get("joint") or ""),
+                    None if body.get("delta") is None else float(body.get("delta")),
+                    None if body.get("target") is None else float(body.get("target"))))
+            if p == "/api/calib/m59/zero":
                 EXEC.require_token(body)
-                return self._json(200, {"ok": True, "info": EXEC.calib.m47.info(),
-                                        "m47": EXEC.calib.m47.snapshot()})
-            if p == "/api/calib/m47/j4_stop":
+                EXEC._mark_operation("calib59_zero")
+                return self._json(200, EXEC.calib59.record_zero(
+                    str(body.get("joint") or "")))
+            if p == "/api/calib/m59/sign":
                 EXEC.require_token(body)
-                r = EXEC.calib.m47.set_j4_has_stop(bool(body.get("has_stop", True)))
-                EXEC.refresh_config_version()
-                return self._json(200, {"ok": True, "m47": r})
-            if p == "/api/calib/m47/measure_sign":
+                EXEC._mark_operation("calib59_sign")
+                return self._json(200, EXEC.calib59.set_sign(
+                    str(body.get("joint") or ""), int(body.get("sign", 0)),
+                    str(body.get("note") or "")))
+            if p == "/api/calib/m59/signs_ok":
                 EXEC.require_token(body)
-                r = EXEC.calib.m47.measure_sign()
-                return self._json(200, {"ok": True, "m47": r})
-            if p == "/api/calib/m47/measure_limit":
+                EXEC._mark_operation("calib59_signs_ok")
+                return self._json(200, EXEC.calib59.confirm_signs())
+            if p == "/api/calib/m59/measure":
                 EXEC.require_token(body)
-                # 55.1 第 1 条：phase 要传下去（原来在这里丢掉了，J2–J5 的复测全靠后端猜）；
-                # 55.1 第 2 条：J1、J6 传 no_tension=True = 这一头条还没绷紧
-                ph = str(body.get("phase") or "auto")
-                if ph not in ("auto", "first", "remeasure"):
-                    raise MotionError(f"phase 只能是 auto / first / remeasure，收到 {ph!r}")
-                r = EXEC.calib.m47.measure_limit(str(body.get("which") or ""), ph,
-                                                 bool(body.get("no_tension", False)))
-                return self._json(200, {"ok": True, "m47": r})
-            if p == "/api/calib/m47/zero_guide":
+                EXEC._mark_operation("calib59_measure")
+                return self._json(200, EXEC.calib59.measure(
+                    str(body.get("joint") or "")))
+            if p == "/api/calib/m59/results":
                 EXEC.require_token(body)
-                return self._json(200, {"ok": True, "guide": EXEC.calib.m47.zero_guide()})
-            if p == "/api/calib/m47/set_zero_midpoint":
+                EXEC._mark_operation("calib59_results")
+                return self._json(200, EXEC.calib59.save_results(
+                    body.get("measurements"), body.get("limits")))
+            if p == "/api/calib/m59/write_limits":
                 EXEC.require_token(body)
-                r = EXEC.calib.m47.set_zero_midpoint()
-                return self._json(200, {"ok": True, "m47": r})
-            if p == "/api/calib/m47/remeasure":
+                EXEC._mark_operation("calib59_write_limits")
+                return self._json(200, EXEC.calib59.write_limits(
+                    bool(body.get("on_shelf")),
+                    None if body.get("j2_6a") is None else bool(body.get("j2_6a"))))
+            if p == "/api/calib/m59/park_read":
                 EXEC.require_token(body)
-                # 52.2 第 2 条：读数由程序读；传了数也只留作对照
-                qp = body.get("q_plus_new")
-                qm = body.get("q_minus_new")
-                r = EXEC.calib.m47.remeasure(
-                    None if qp is None else float(qp),
-                    None if qm is None else float(qm))
-                return self._json(200, {"ok": True, "m47": r})
-            # 52.2 第 3 条：J1、J6 目测设零 + 往正方向约 10° 复核
-            if p == "/api/calib/m47/eyeball_zero":
+                EXEC._mark_operation("calib59_park_read")
+                return self._json(200, EXEC.calib59.park_read(
+                    bool(body.get("force"))))
+            if p == "/api/calib/m59/check_zero":
                 EXEC.require_token(body)
-                r = EXEC.calib.m47.eyeball_zero()
-                return self._json(200, {"ok": True, "m47": r})
-            if p == "/api/calib/m47/eyeball_check":
-                EXEC.require_token(body)
-                r = EXEC.calib.m47.eyeball_check()
-                return self._json(200, {"ok": True, "m47": r})
-            if p == "/api/calib/m47/write_limits":
-                EXEC.require_token(body)
-                if "j2_6a" in body:
-                    EXEC.calib.j2_6a_confirmed = bool(body.get("j2_6a"))
-                r = EXEC.calib.m47.write_limits()
-                return self._json(200, {"ok": True, "m47": r})
-            if p == "/api/calib/m47/record":
-                EXEC.require_token(body)
-                r = EXEC.calib.m47.record_raw(str(body.get("label") or ""),
-                                              body.get("extra") or None)
-                return self._json(200, {"ok": True, "record": r["row"], "m47": r["snapshot"]})
-            # 52.2 第 9 条：从零开始
-            if p == "/api/calib/m47/reset_all":
-                EXEC.require_token(body)
-                EXEC._require_gate_ok("/api/calib/m47/reset_all")
-                if EXEC.is_busy() or EXEC.calib.active:
-                    raise MotionError("正在运动/停机/校准：先从零开始之前停下")
-                r = reset_47_3_all()
-                # 56.2 第 6 条：零点全清了，执行器里存的搁架读数也不算数
-                EXEC.calib.m47.drop_park_readings("从零开始")
-                EXEC.refresh_config_version(force=True)
-                EXEC.park_cfg = cfgmod.load_park()
-                EXEC._mark_operation("m47_reset_all")
-                return self._json(200, {"ok": True, "reset": r})
-            # 52.2 第 7 条：搁架标定
-            if p == "/api/park/calib47":
-                EXEC.require_token(body)
-                # 55.1 第 3 条：六个读数用执行器自己存的，**不收网页传来的 q**
-                # （原来读数只在网页 STATE 里，每次推送都换掉，“算并保存”永远说六颗没读全）
-                if body.get("q") is not None:
-                    raise MotionError("搁架标定的六个读数由执行器存（55.1 第 3 条）：接口不收网页传来的 q")
-                r = EXEC.calib.m47.park_calib(
-                    None, body.get("h3_mm"), body.get("h4_mm"),
-                    apply=bool(body.get("apply", False)))
-                return self._json(200, {"ok": bool(r.get("ok")), **r})
-            # 52.2 第 8 条：断电重上电核零点
-            if p == "/api/calib/m47/check_zero":
-                # 52.2 第 8 条：断电重上电以后，六颗各零扭矩读一次（读完就失能），
-                # 和 47.3 第 5 条的“手放”读数逐颗比，≤0.5° 算过（写进这六个位置）。
-                EXEC.require_token(body)
-                q = body.get("q")
-                if q is None:
-                    if not EXEC.bus:
-                        raise MotionError("还没连接")
-                    q = []
-                    read_raw = calibration.metal()
-                    # 55.4 第 3 条：中途按了停就停在这一颗（看按停时刻是不是在读数开始以后）
-                    _t0 = time.monotonic()
-                    for n in EXEC.robot.joint_names:
-                        if float((EXEC._stop_ctx or {}).get("since") or 0.0) >= _t0:
-                            raise MotionError(f"已按停：核零点停在 {n} 以前，没做完；要核就再点一次")
-                        if read_raw:
-                            # 52.1 第 2 条：只读一次、读完失能，不切位置模式、不给目标
-                            # 54.1 第 9 条：比 **q_deg**（parked_q 存的就是 sign·raw − offset）；
-                            # 比原始读数的话 sign = −1 的关节差 2|q|（J1 在 −90° 差 180°），
-                            # 永远不过。
-                            q.append(EXEC.read_park_q_raw(n)["q_deg"])
-                            continue
-                        mm = EXEC.bus.motors.get(n)
-                        p_ = mm.pos_turns(timeout=0.25, retries=2) if mm is not None else None
-                        if p_ is None:
-                            raise MotionError(f"{n} 读不到位置")
-                        q.append(p_ * 10.0)
-                r = check_zero_47_3([float(v) for v in q])
-                try:
-                    if EXEC.session:
-                        EXEC.session.event("zero_check_47_3",
-                                           f"断电重上电核零点：{'过' if r['ok'] else '不过'}；"
-                                           f"最大差 {r['max_diff_deg']}°")
-                except Exception:  # noqa: BLE001
-                    pass
-                return self._json(200, {"ok": True, **r})
-            if p == "/api/calib/m47/finish":
-                EXEC.require_token(body)
-                return self._json(200, {"ok": True, "result": EXEC.calib.m47.finish(
-                    bool(body.get("ok", True)))})
+                EXEC._mark_operation("calib59_check_zero")
+                return self._json(200, EXEC.calib59.check_zero())
             if p == "/api/disconnect":
                 # G2 断电后让执行器松手（它会在 ECB 没应答时一直重试读）
                 EXEC.require_control(body)
@@ -6367,7 +6341,7 @@ class Handler(BaseHTTPRequestHandler):
         except AuthError as exc:
             return self._json(409, {"ok": False, "error": str(exc)})
         except (MotionError, StartupRefused, calibration.GateRefused,
-                CalibError) as exc:
+                CalibError, Calib59Error) as exc:
             EXEC.msg = str(exc)
             return self._json(400, {"ok": False, "error": str(exc)})
         except KeyError as exc:
