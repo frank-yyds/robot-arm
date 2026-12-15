@@ -730,8 +730,12 @@ EEPROM_CAP_DEG = {"J1": 140.0, "J2": 95.0, "J3": 132.0, "J4": 140.0, "J5": 140.0
 WIRE_MARGIN_DEG = 10.0   # 线绷紧的角度往里收 10°
 SOFT_INSET_DEG = 5.0     # 软件限位比 EEPROM 再往里 5°
 SAFE_INSET_DEG = 2.0     # 运动中安全限位再往里 2°（§7 的规则）
-MIDPOINT_TOL_DEG = 0.5   # 47.3 第 3 条 c：|读数 − m| ≤ 0.5°
-REPEAT_TOL_DEG = 0.3     # 47.3 第 3 条 d：两次行程差 ≤ 0.3°
+# 2026-12-15 用户现场指令：J5 复测 offset 容差从 0.5° 放宽到 2°（待 PC 确认，见回报）
+MIDPOINT_TOL_DEG = 2.0   # 47.3 第 3 条 c/d：复测 offset 容差（原 0.5°）
+# 2026-12-15 用户现场指令：J2–J5 “以中点设零”前“离中点”的容差从 0.5° 放宽到 2°（待 PC 确认，见回报）
+ZERO_MIDPOINT_TOL_DEG = 2.0
+# 2026-12-15 用户现场指令：复测重复性容差从 0.3° 放宽到 2°（待 PC 确认，见回报）
+REPEAT_TOL_DEG = 2.0     # 47.3 第 3 条 d：两次行程差（原 0.3°）
 ZERO_REQ_DEG = 0.05      # 16.3 第 5 条：设零回读 |q| < 0.05°
 
 
@@ -1236,8 +1240,9 @@ class Calib473:
             return self.snapshot()
 
     # 55.1 第 2 条：复核分两步——先在 +10 左右点一次，转回来（|读数| ≤ 0.5）再点一次
+    # 2026-12-14 用户现场指令：C 复核“转回来”的容差从 0.5° 放宽到 2°（待 PC 确认，见回报）
     EYEBALL_OUT_RANGE = (6.0, 15.0)
-    EYEBALL_BACK_TOL = 0.5
+    EYEBALL_BACK_TOL = 2.0
 
     def _eyeball_verified(self) -> bool:
         """复核过了 = 最后两行是“出去（+10 左右）对 → 回来对”，顺序对、都是 ok。"""
@@ -1307,9 +1312,9 @@ class Calib473:
             val = self._out(self._raw_out(), self.sign_chosen, -off)
             return {"midpoint_deg": _r3(m), "raw_out_deg": _r3(self._raw_out()),
                     "delta_deg": _r3(val - m),
-                    "ok": abs(val - m) <= MIDPOINT_TOL_DEG,
+                    "ok": abs(val - m) <= ZERO_MIDPOINT_TOL_DEG,
                     "msg": f"把 {self.s.joint} 转到 读数 − m = {val - m:+.2f}°"
-                           f"（|…| ≤ {MIDPOINT_TOL_DEG}°），扶住不动，再点“以中点设零”"}
+                           f"（|…| ≤ {ZERO_MIDPOINT_TOL_DEG}°），扶住不动，再点“以中点设零”"}
 
     @m47_busy_op
     def set_zero_midpoint(self) -> dict:
@@ -1328,9 +1333,9 @@ class Calib473:
             m = (self.q_plus + self.q_minus) / 2.0
             off = _cfg_offset(self.s.joint)
             delta = self._out(self._raw_out(), self.sign_chosen, -off) - m
-            if abs(delta) > MIDPOINT_TOL_DEG:
-                raise CalibError(f"现在离中点还差 {delta:+.2f}°（> {MIDPOINT_TOL_DEG}°）："
-                                 f"请把关节转到显示 |读数 − m| ≤ {MIDPOINT_TOL_DEG}° 再点")
+            if abs(delta) > ZERO_MIDPOINT_TOL_DEG:
+                raise CalibError(f"现在离中点还差 {delta:+.2f}°（> {ZERO_MIDPOINT_TOL_DEG}°）："
+                                 f"请把关节转到显示 |读数 − m| ≤ {ZERO_MIDPOINT_TOL_DEG}° 再点")
             self._do_set_zero(scale=int(self.sign_chosen), offset_now=0.0,
                               method=("中点（两头机械限位，47.3 第 3 条 c）"
                                       if joint_mech(self.s.joint, self.j4_has_stop)["has_mech"]
@@ -1542,7 +1547,9 @@ class Calib473:
             cfg = load_joint_configs()[j]
             wire_joint = j in ("J1", "J6")
             # J1、J6 不复测、不算 offset（offset = 0）
-            off = 0.0 if wire_joint else float(cfg.offset_deg or 0.0)
+            # 2026-12-15 用户和 PC 商量：offset/重复性（复测）不做，offset 固定 0，
+            # 三层限位直接用第一次记的两头行程算（J1/J6 本来就不复测）。
+            off = 0.0
             if j in ("J1", "J6") or (j == "J4" and not self.j4_has_stop):
                 # 54.1 第 3 条：J1、J6 照 47.3 第 3 条“没有机械限位的”那段做，
                 # **不复测、不算 offset**：用第一次记下的两头（线绷紧角）。
@@ -1562,12 +1569,17 @@ class Calib473:
                 travel_new = qpn - qmn
                 lim = self._plan_limits(travel_new, qpn, qmn, 0.0)
             else:
-                if self.re is None or not self.re.get("ok"):
-                    raise CalibError("还没完成复测（47.3 第 3 条 d）")
-                travel_new = self.re["travel_new_deg"]
-                lim = self.limits or self._plan_limits(
-                    self.re["travel_new_deg"], self.re["q_plus_new"],
-                    self.re["q_minus_new"], off)
+                # 2026-12-15 用户和 PC 商量：J2–J5 不做复测（offset/重复性），直接用第一次
+                # 记的两头算限位；offset 固定 0，未修正的中点偏差留给以后打点标定。
+                if self.q_plus is None or self.q_minus is None:
+                    raise CalibError("还没记两头（47.3 第 3 条 b）")
+                if self.zero_ok is False:
+                    raise CalibError("还没以中点设零（47.3 第 3 条 c）")
+                travel_new = float(self.q_plus) - float(self.q_minus)
+                if travel_new <= 0:
+                    raise CalibError(f"两头行程 {travel_new:.2f}° 不是正的：先检查 q+/q− 是否记反")
+                lim = self._plan_limits(travel_new, float(self.q_plus),
+                                        float(self.q_minus), 0.0)
             self.limits = lim
             lo, hi = lim["eeprom_deg"]
             mtr = self._motor()
@@ -1642,6 +1654,7 @@ class Calib473:
             patch_joint(j, eeprom_limits_deg=[_r2(lo), _r2(hi)],
                         soft_limits_deg=[_r2(lim["soft_deg"][0]), _r2(lim["soft_deg"][1])],
                         safe_limits_deg=[_r2(lim["safe_deg"][0]), _r2(lim["safe_deg"][1])],
+                        offset_deg=0.0,
                         eeprom_source=f"47.3 实测（行程 {travel_new:.2f}°）")
             if j2_low_note:
                 try:
@@ -1946,8 +1959,10 @@ def reset_all(reason: str = "47.3 第 1 条：从零开始") -> dict:
 # =====================================================================
 # 52.2 第 8 条：断电重上电以后核零点没丢
 # =====================================================================
-def check_zero_after_power(q: list | None = None, tol: float = 0.5) -> dict:
-    """读六个位置，和 47.3 第 5 条的 ``parked_q``（手放）逐颗比，≤0.5° 算过，写进会话。
+def check_zero_after_power(q: list | None = None, tol: float = 2.0) -> dict:
+    """读六个位置，和 47.3 第 5 条的 ``parked_q``（手放）逐颗比，≤2° 算过，写进会话。
+
+    2026-12-15 用户现场指令：断电重上电核零点的容差从 0.5° 放宽到 2°（待 PC 确认，见回报）。
 
     q 不给就调用方自己去读（执行器零扭矩读完再传进来）。
     """
@@ -1967,6 +1982,88 @@ def check_zero_after_power(q: list | None = None, tol: float = 0.5) -> dict:
     return {"ok": bool(worst is not None and worst <= float(tol)), "tol_deg": float(tol),
             "q": [round(v, 3) for v in q], "parked_q": [float(v) for v in parked],
             "diffs_deg": diffs, "max_diff_deg": worst}
+
+
+# =====================================================================
+# 2026-12-15 用户现场要求：网页手动改 sign（校准覆盖）
+# =====================================================================
+def manual_set_signs(changes: dict, note: str = "") -> dict:
+    """手动改一颗或多颗的 sign（校准覆盖）。
+
+    只改配置；不碰电机。为了不破坏已有标定，翻 sign 时同时：
+      offset → −offset；eeprom/soft/safe 三层限位 → [−hi, −lo]；
+      calibration.<关节> 里的 sign/offset/限位同步翻转，并记 sign_manual_at/from。
+    这样物理零点和电机坐标里的 EEPROM 限位不变，只是关节角的正方向反过来。
+    这是绕开 47.3 核方向的现场覆盖，回报里要写；PC 追认前不算正常标定。
+    """
+    _assert_metal_config()
+    if not isinstance(changes, dict) or not changes:
+        raise CalibError("没有要改的 sign")
+    path = Path(cfgmod.CONFIG_DIR) / "joints.json"
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    joints = raw.get("joints") or {}
+    todo: dict[str, tuple[int, int]] = {}
+    for name, want in changes.items():
+        j = str(name or "").upper()
+        if j not in joints:
+            raise CalibError(f"未知关节 {j}")
+        if want not in (-1, 1):
+            raise CalibError(f"{j} 的新 sign 只能是 +1 或 −1，收到 {want!r}")
+        old = joints[j].get("sign")
+        if old not in (-1, 1):
+            raise CalibError(f"{j} 现在的 sign 还是空的：先用 47.3 核方向定，不能手填")
+        if int(old) != int(want):
+            todo[j] = (int(old), int(want))
+    if not todo:
+        return {"ok": True, "changed": {}, "msg": "没有变化"}
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    bak = cfgmod.BACKUP_DIR / f"backup_{stamp}_before_sign_manual"
+    try:
+        bak.mkdir(parents=True, exist_ok=True)
+        (bak / "joints.json").write_bytes(path.read_bytes())
+    except Exception as exc:  # noqa: BLE001
+        raise CalibError(f"改 sign 前备份配置失败：{exc}") from None
+
+    def flip_pair(v):
+        if isinstance(v, (list, tuple)) and len(v) == 2:
+            try:
+                return [round(-float(v[1]), 4), round(-float(v[0]), 4)]
+            except (TypeError, ValueError):
+                return v
+        return v
+
+    now = _now()
+    blk = raw.setdefault("calibration", {})
+    for j, (old, new) in todo.items():
+        cur = joints[j]
+        old_off = float(cur.get("offset_deg") or 0.0)
+        cur["sign"] = new
+        cur["offset_deg"] = round(-old_off, 6)
+        for k in ("eeprom_limits_deg", "soft_limits_deg", "safe_limits_deg"):
+            if cur.get(k) is not None:
+                cur[k] = flip_pair(cur[k])
+        rec = blk.get(j)
+        if isinstance(rec, dict):
+            for k in ("offset_deg", "zero_offset_deg"):
+                if rec.get(k) is not None:
+                    try:
+                        rec[k] = round(-float(rec[k]), 6)
+                    except (TypeError, ValueError):
+                        pass
+            for k in ("eeprom_limits_deg", "soft_limits_deg", "safe_limits_deg"):
+                if rec.get(k) is not None:
+                    rec[k] = flip_pair(rec[k])
+            rec["sign"] = new
+            rec["sign_manual_at"] = now
+            rec["sign_manual_from"] = old
+            rec["sign_manual_note"] = (note or "网页手动改 sign（校准覆盖）")[:300]
+            blk[j] = rec
+    tmp = path.with_suffix(".json.tmp")
+    cfgmod.guard_write(path)
+    tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return {"ok": True, "changed": {j: {"old": o, "new": n} for j, (o, n) in todo.items()},
+            "backup": str(bak)}
 
 
 # =====================================================================

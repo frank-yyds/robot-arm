@@ -60,7 +60,8 @@ INV_TEMP_EVERY_S = 1.0
 
 from .calib import (CalibError, CalibSession, _disable_checked,
                     check_zero_after_power as check_zero_47_3,
-                    limits_turns, reset_all as reset_47_3_all)
+                    limits_turns, manual_set_signs as manual_signs_47_3,
+                    reset_all as reset_47_3_all)
 from .collision import CollisionMonitor
 from .fence import Fence
 from .joints import JointBus, StartupRefused, load_joint_configs
@@ -2179,6 +2180,54 @@ class Executor:
             self._calib_active = True
             return {"ok": True, "calib": self.calib.snapshot()}
         return {"ok": True, "calib": self.calib.prepare(joint, bool(confirmed_supported))}
+
+    def manual_set_signs(self, changes: dict, confirmed: bool = False,
+                         note: str = "") -> dict:
+        """2026-12-15 用户现场要求：网页手动改 sign（校准覆盖）。
+
+        只在没有校准会话、运动/停机/拖动，而且六颗都确认失能时允许。
+        改完配置后让执行器标成配置已变，需要重新连接（或断电重上电）才生效。
+        """
+        if not confirmed:
+            raise MotionError("手动改 sign 要确认（会改配置里的方向和限位方向）")
+        self._require_gate_ok("手动改 sign")
+        if self.calib.active:
+            raise MotionError("校准会话进行中：先结束这一颗/按停，再改 sign")
+        if self.is_busy():
+            raise MotionError("正在运动/停机/预演：先按停，再改 sign")
+        if self.drag_active:
+            raise MotionError("零扭矩拖动中：先锁定保持，再改 sign")
+        if self.bus is not None:
+            if getattr(self.bus, "startup_done", False):
+                raise MotionError("六颗还在使能保持：先全部失能/断电，再改 sign")
+            bad = []
+            for n in self.robot.joint_names:
+                mm = self.bus.motors.get(n)
+                try:
+                    pw = mm.power(timeout=0.08, retries=1) if mm is not None else None
+                except Exception:  # noqa: BLE001
+                    pw = None
+                if pw != 0:
+                    bad.append(n)
+            if bad:
+                raise MotionError("这些关节没有确认失能（或没应答）：" + "、".join(bad)
+                                  + "；先全部失能/断电再改 sign")
+        r = manual_signs_47_3(changes, note)
+        # 20.6：连着总线时 refresh 会标配置已变（不偷偷换派生量），需要重连；
+        # 没连接时直接刷新到新配置。
+        try:
+            self.refresh_config_version()
+        except Exception as exc:  # noqa: BLE001
+            self._log_safety(f"手动改 sign 后刷新配置版本失败：{exc}")
+        try:
+            if self.session:
+                self.session.event("manual_sign", str(r.get("changed") or {}),
+                                   note=note or "网页手动改 sign（校准覆盖）")
+        except Exception:  # noqa: BLE001
+            pass
+        self._mark_operation("manual_sign")
+        return {**r, "msg": "已写配置。要重新连接（或断电重上电）后 sign 才生效；"
+                            "已有标定的 offset/三层限位已同步镜像，电机 EEPROM 没改。"}
 
     def calibration_gate(self) -> dict:
         """52.1：金属臂没标定完时只开放 47.3 校准工具。
@@ -5863,6 +5912,16 @@ class Handler(BaseHTTPRequestHandler):
                 EXEC.park_cfg = cfgmod.load_park()
                 EXEC._mark_operation("m47_reset_all")
                 return self._json(200, {"ok": True, "reset": r})
+            # 2026-12-15 用户现场要求：手动改 sign（校准覆盖）
+            if p == "/api/calib/m47/manual_sign":
+                EXEC.require_control(body)
+                changes = body.get("signs") or {}
+                if not isinstance(changes, dict):
+                    raise MotionError("signs 要 {关节: +1/-1}")
+                r = EXEC.manual_set_signs(
+                    changes, bool(body.get("confirmed")),
+                    str(body.get("note") or ""))
+                return self._json(200, r)
             # 52.2 第 7 条：搁架标定
             if p == "/api/park/calib47":
                 EXEC.require_token(body)

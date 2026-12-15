@@ -4,7 +4,7 @@ import { TransformControls } from './vendor/TransformControls.js';
 import { nonBlockingConfirm, nbAlert, nbPrompt, spaceMeansStop, isTypingTarget } from './dialog.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
-const WEB_VERSION = '2026-12-13.48';
+const WEB_VERSION = '2026-12-15.53';
 const webverEl = document.getElementById('pill-webver');
 if (webverEl) webverEl.textContent = `网页 v${WEB_VERSION}`;
 
@@ -2316,6 +2316,7 @@ $('calib-body').addEventListener('click', (e) => {
   if (tid === 'm47-park-apply') { calib47Tools('apply'); return; }
   if (tid === 'm47-zero-check') { calib47Tools('zero'); return; }
   if (tid === 'm47-reset') { calib47Tools('reset'); return; }
+  if (tid === 'm47-sign-apply') { calib47Tools('sign'); return; }
   if (e.target.closest && (e.target.closest('#calib-next') || e.target.closest('#calib-next2'))) {
     goNext();
   }
@@ -2566,7 +2567,7 @@ function render473(c) {
   // 点了会把目测零点挪走十几度，还存进 EEPROM）
   if (both && !isEyeball) {
     L.push(`<div class="calib-note">
-      <b>c. 以中点设零</b>（47.3 第 3 条 c）：把关节转到“读数 − m”在 ±0.5° 以内，扶住不动，再点。
+      <b>c. 以中点设零</b>（47.3 第 3 条 c）：把关节转到“读数 − m”在 ±2° 以内，扶住不动，再点。
       会清 Homing → 设零 → 回读 |q| &lt; 0.05° → **存 EEPROM → 回读比对**；全部成功才写配置；
       任何一步失败这一颗就失能、配置不写、停在这一颗。
       <div class="calib-actions" style="margin-top:6px">
@@ -2579,7 +2580,7 @@ function render473(c) {
 
   // d. 复测两头（程序读、另存一组）
   // 55.1 第 1 条：J1、J6 不复测、不算 offset——它们的面板上不显示这一块
-  if (zeroed && !isEyeball) {
+  if (false && zeroed && !isEyeball) {
     L.push(`<div class="calib-note">
       <b>d. 复测两头</b>（47.3 第 3 条 d）：设完零再碰一次两头，同样点“记 q+ / q−（复测）”。
       复测另存一组，不覆盖第一次的。然后点“算 offset 和重复性”。
@@ -2597,12 +2598,13 @@ function render473(c) {
   // 47.3 第 4 条：写三层限位
   L.push(`<div class="calib-note">
     <b>47.3 第 4 条：三层限位</b>（EEPROM / 软件 / 运动中，和 §7 比取较窄的；J3 的 §7 上限是 ±132°）
-    ${lim ? `<div>EEPROM ${lim.eeprom_deg[0]}…${lim.eeprom_deg[1]}°　软件 ${lim.soft_deg[0]}…${lim.soft_deg[1]}°　运动中 ${lim.safe_deg[0]}…${lim.safe_deg[1]}°<br>${(lim.notes || []).join('；')}</div>` : `<div class="muted">（${isEyeball ? '记完两头' : '复测完'}自动算）</div>`}
+    ${lim ? `<div>EEPROM ${lim.eeprom_deg[0]}…${lim.eeprom_deg[1]}°　软件 ${lim.soft_deg[0]}…${lim.soft_deg[1]}°　运动中 ${lim.safe_deg[0]}…${lim.safe_deg[1]}°<br>${(lim.notes || []).join('；')}</div>` : `<div class="muted">（记完两头并设零后自动算）</div>`}
+    ${!isEyeball ? '<div class="muted">复测 offset/重复性按用户 2026-12-15 与 PC 商量不做；offset 固定 0，直接用第一次的两头行程算限位。</div>' : ''}
     <div class="muted">写 EEPROM 换成电机坐标（乘 sign、减 offset）；写前写后各读一次位置，差 ≤0.05° 才过。</div>
     ${c.joint === 'J2' ? `<div>J2 限流：47.3 第 4 条要改成 6 A，<b>要用户先说“换”</b>
       <label style="margin-left:6px"><input type="checkbox" id="m473-j2-6a"> 用户说“换”6 A</label></div>` : ''}
     <div class="calib-actions" style="margin-top:6px">
-      <button class="btn primary m473-act" data-act="m473_write" ${READONLY || !(isEyeball ? (zeroed && verified && hasPlus && hasMinus) : !!(re && re.ok)) ? 'disabled' : ''}>写 EEPROM 限位并回读比对</button>
+      <button class="btn primary m473-act" data-act="m473_write" ${READONLY || !(isEyeball ? (zeroed && verified && hasPlus && hasMinus) : !!(zeroed && both)) ? 'disabled' : ''}>写 EEPROM 限位并回读比对</button>
     </div>
   </div>`);
 
@@ -2642,7 +2644,7 @@ function render47Tools(c) {
     </div>
     <div class="calib-note">
       <b>47.3 第 6 条：断电重上电核零点</b>（52.2 第 8 条）：六颗全部失能 → 拉空开断电 ≥10 s → 上电，
-      零扭矩读六个位置，和第 5 条存的“手放”读数逐颗比，≤0.5° 算过（写进会话）。
+      零扭矩读六个位置，和第 5 条存的“手放”读数逐颗比，≤2° 算过（写进会话）。
       <div class="calib-actions" style="margin-top:6px">
         <button class="btn" id="m47-zero-check" ${READONLY ? 'disabled' : ''}>读六个位置并比对</button>
       </div>
@@ -2655,6 +2657,27 @@ function render47Tools(c) {
       <div class="calib-actions" style="margin-top:6px">
         <button class="btn danger" id="m47-reset" ${READONLY ? 'disabled' : ''}>从零开始（先备份）</button>
       </div>
+    </div>
+    <div class="calib-note" style="border-left-color:#ff6b6b">
+      <b>手动改 sign（校准覆盖，2026-12-15 用户现场要求）</b>：
+      只改配置里的正负方向（不碰电机 EEPROM）。翻 sign 时，offset 和三层限位会一起镜像；
+      已有标定记录也会跟着改，并写 <code>sign_manual_at</code> 留痕。
+      <b>只在没有校准/运动、六颗都确认失能时用；改完要重新连接（或断电重上电）才生效。</b>
+      <table style="margin-top:6px;border-collapse:collapse;font-size:13px">
+        ${['J1', 'J2', 'J3', 'J4', 'J5', 'J6'].map((n) => {
+          const cur = ((c && c.signs) || {})[n];
+          return `<tr><td>${n}</td><td>当前 <b>${cur === null || cur === undefined ? '—' : (cur > 0 ? '+1' : '−1')}</b></td>
+            <td style="padding-left:10px"><select id="m47-sign-${n}">
+              <option value=""${cur === null || cur === undefined ? ' selected' : ''}>—</option>
+              <option value="1"${Number(cur) === 1 ? ' selected' : ''}>+1</option>
+              <option value="-1"${Number(cur) === -1 ? ' selected' : ''}>−1</option>
+            </select></td></tr>`;
+        }).join('')}
+      </table>
+      <div class="calib-actions" style="margin-top:6px">
+        <button class="btn danger" id="m47-sign-apply" ${READONLY ? 'disabled' : ''}>应用 sign 更改（会确认）</button>
+      </div>
+      <div id="m47-sign-out" class="calib-note" style="margin-top:4px"></div>
     </div>
     <div class="calib-note">
       <b>门槛</b>（52.1 第 3 条，按记录判）：<span style="font-size:13px">${missTxt}</span>
@@ -2709,6 +2732,30 @@ async function calib47Tools(act) {
       p47SetText('m47-zero-out', (r.ok ? '过：' : '不过：') + '最大差 '
         + r.max_diff_deg + '°（限 ' + r.tol_deg + '°）；'
         + Object.entries(r.diffs_deg || {}).map(([n, v]) => `${n} ${v}`).join('，'));
+    } else if (act === 'sign') {
+      const cur = ((STATE.calib || {}).signs) || {};
+      const changes = {};
+      for (const n of ['J1', 'J2', 'J3', 'J4', 'J5', 'J6']) {
+        const el = document.getElementById('m47-sign-' + n);
+        const v = el ? Number(el.value) : NaN;
+        if (v === 1 || v === -1) {
+          if (Number(cur[n]) !== v) changes[n] = v;
+        }
+      }
+      if (!Object.keys(changes).length) {
+        p47SetText('m47-sign-out', '没有改动：下拉里选的和当前 sign 一样。');
+        return;
+      }
+      const desc = Object.entries(changes).map(([n, v]) => `${n}: ${cur[n] > 0 ? '+1' : (cur[n] < 0 ? '−1' : '—')} → ${v > 0 ? '+1' : '−1'}`).join('，');
+      if (!await nonBlockingConfirm('手动改 sign：' + desc + '。\n\n'
+        + '会同时把该关节的 offset 和三层限位做镜像；电机 EEPROM 不改。\n'
+        + '只在没有校准/运动、六颗确认失能时用。改完要重新连接（或断电重上电）才生效。\n\n继续？')) return;
+      const r = await apiPost('/api/calib/m47/manual_sign', {
+        signs: changes, confirmed: true, note: '网页手动改 sign（校准覆盖）',
+      });
+      p47SetText('m47-sign-out', '已改：' + JSON.stringify(r.changed || {})
+        + '。配置已标为已变，请重新连接/断电重上电；备份：' + (r.backup || '—'));
+      log('已手动改 sign；请重新连接/断电重上电', 'w');
     } else if (act === 'reset') {
       if (!await nonBlockingConfirm('从零开始：会清空六颗的 sign/零点/offset/EEPROM 限位/三层限位/47.3 记录，'
         + '以及 poses.park、parked_q、contact_j4_z、搁架外形。清之前整份配置会备份一份。\n\n继续？')) return;
