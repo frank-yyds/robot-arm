@@ -55,6 +55,32 @@ def startup_enable_issues(cfg, name: str, mode=None, cur=None, pos=None,
     return bad
 
 
+def validate_eeprom_limits(cfg, lo_r, hi_r, calibration_mode: bool = False) -> list[str]:
+    """47.1 e / 60.2 第 1、2 条：EEPROM 限位回读核对。
+
+    - 电机回读是电机侧圈数；先按 sign/offset 换成关节角，再和配置比（不能拿圈数×10
+      直接当关节角；sign = −1、offset 不是 0 会误判“比表宽”）。
+    - 标定模式只跳过“比表宽”这一条；“配置里没有”和“读不到位置限位”照判。
+    """
+    bad: list[str] = []
+    lo, hi = cfg.eeprom_limits_deg if cfg.eeprom_limits_deg else (None, None)
+    if lo is None or hi is None:
+        bad.append("配置里没有 EEPROM 限位（59 标定没做完）")
+    if lo_r is None or hi_r is None:
+        bad.append("读不到位置限位")
+        return bad
+    if calibration_mode or lo is None or hi is None:
+        return bad
+    sign = cfg.sign if cfg.sign in (-1, 1) else 1
+    off = float(getattr(cfg, "offset_deg", 0.0) or 0.0)
+    a = sign * float(lo_r) * DEG_PER_MOTOR_TURN - off
+    b = sign * float(hi_r) * DEG_PER_MOTOR_TURN - off
+    a, b = (a, b) if a <= b else (b, a)
+    if a < float(lo) - 0.5 or b > float(hi) + 0.5:
+        bad.append(f"位置限位 {a:.1f}..{b:.1f}° 比表 {lo}..{hi}° 宽")
+    return bad
+
+
 class CalibPending(RuntimeError):
     """54.1 第 2 条：sign 是空的（还没标定方向）时换算读数要拒绝，不要当 +1。
 
@@ -689,21 +715,9 @@ class JointBus:
 
     def _validate_enabled(self, name: str, tel, calibration_mode: bool = False) -> list[str]:
         c = self.cfg[name]
-        bad = []
-        lo, hi = c.eeprom_limits_deg if c.eeprom_limits_deg else (None, None)
-        # 59：标定模式还没有最终限位；EEPROM 位置限位这一步也要跳过（不是只看安全限位）。
-        if calibration_mode:
-            pass
-        elif lo is None or hi is None:
-            # 47.1 e：金属臂还没标定 EEPROM 限位。此处由启动门槛提前挡住，走到这里就是配置漏了
-            bad.append("配置里没有 EEPROM 限位（47.3 没标定完）")
-        elif tel.pos_limit_lo_r is None or tel.pos_limit_hi_r is None:
-            bad.append("读不到位置限位")
-        else:
-            lo_d = tel.pos_limit_lo_r * DEG_PER_MOTOR_TURN
-            hi_d = tel.pos_limit_hi_r * DEG_PER_MOTOR_TURN
-            if lo_d < lo - 0.5 or hi_d > hi + 0.5:
-                bad.append(f"位置限位 {lo_d:.1f}..{hi_d:.1f}° 比表 {lo}..{hi}° 宽")
+        bad = validate_eeprom_limits(
+            c, tel.pos_limit_lo_r, tel.pos_limit_hi_r,
+            calibration_mode=calibration_mode)
         if tel.speed_limit_rpm is not None:
             v = tel.speed_limit_rpm * DEG_PER_MOTOR_TURN / 60.0
             if v > 70.0:

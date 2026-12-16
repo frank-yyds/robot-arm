@@ -179,6 +179,8 @@ class Executor:
         self.calib = CalibSession(self)
         # 第五十九节：金属臂新标定模式（标定页）
         self.calib59 = Calib59(self)
+        # 60.1 第 10 条：第 8 步以后要看到总线断开重连过，才允许核零点。
+        self.connect_seq = 0
         self.drag_active = False
         self.measurements: list[dict] = []
         self._measure_path = self.runs_dir / "measure.csv"
@@ -923,6 +925,7 @@ class Executor:
         self.preview_motion.yaw_deg = self.yaw_deg
         self._sync_motion_params()
         self.start_poll()
+        self.connect_seq += 1
         return {"ok": self.connected, "mode": self.mode, "report": rep,
                 "msg": self.msg, "config_version": self.config_version}
 
@@ -1558,6 +1561,28 @@ class Executor:
         self.hold_guard = {"active": False, "hist": {}, "resent": {},
                            "resend_dist": {}, "since": None}
         return {"ok": bool(ok), "msg": self.msg}
+
+    def hold_failure_clear_by_read(self) -> dict:
+        """60.2 第 3 条：读一次六颗，都可信才清掉保持失效。"""
+        if not self.hold_failure:
+            return {"ok": True, "msg": "当前没有保持失效"}
+        if self.bus is None:
+            raise MotionError("还没连接")
+        if self.motion and self.motion.status.get("busy"):
+            raise MotionError("还在运动，先按停")
+        states = self.bus.read_all(full=False)
+        bad = [n for n in self.robot.joint_names
+               if states.get(n) is None or states[n].pos_invalid
+               or states[n].out_deg is None]
+        if bad:
+            raise MotionError(
+                "读数异常，不能清保持失效：" + "、".join(bad)
+                + "（先扶住臂，按提示处理）")
+        self.hold_failure = None
+        self.hold_guard = {"active": False, "hist": {}, "resent": {},
+                           "resend_dist": {}, "since": None}
+        self.msg = "六颗读数都可信：已继续保持（保持失效标记清掉）"
+        return {"ok": True, "msg": self.msg}
 
     # ---------------- 状态 ----------------
     def save_web_state(self, snap: dict) -> dict:
@@ -2292,6 +2317,9 @@ class Executor:
             raise MotionError("标定模式只给金属臂用")
         if not self.calib59.active():
             raise MotionError("还没开始标定：先点“开始标定”（第 0 步）")
+        self.calib59._require_step0()
+        if self.calib59.stop_guard_active():
+            raise MotionError("6 秒内按过停：先确认臂稳住，等过 6 秒再使能")
         if not self.bus:
             raise MotionError("还没连接")
         if self.config_stale:
@@ -2311,7 +2339,8 @@ class Executor:
         self._mark_operation("enable_calib59")
         self._on_shelf = False
         self.msg = "标定模式已使能（J6→J1），S 曲线保持；现在点动/记零/对方向"
-        return {"ok": True, "report": rep, "msg": self.msg}
+        return {"ok": True, "report": rep, "msg": self.msg,
+                "startup_done": bool(getattr(self.bus, "startup_done", False))}
 
     def _require_gate(self, what: str) -> None:
         """52.1 第 1 条：所有会写电机的入口都先调它。"""
@@ -5914,6 +5943,9 @@ class Handler(BaseHTTPRequestHandler):
                 EXEC.require_control(body)
                 return self._json(200, EXEC.hold_disable_joint(
                     str(body.get("joint") or ""), bool(body.get("confirmed"))))
+            if p == "/api/hold_failure/clear":
+                EXEC.require_control(body)
+                return self._json(200, EXEC.hold_failure_clear_by_read())
             if p == "/api/limits/write":
                 EXEC.require_control(body)
                 if not body.get("confirmed"):
@@ -5950,8 +5982,8 @@ class Handler(BaseHTTPRequestHandler):
                 # 在金属臂下整个关掉，API 拒绝（网页也不显示那几个按钮）
                 if calibration.metal():
                     raise MotionError(
-                        "金属臂不用 16.3 的旧校准流程（设零/点动/方向符合）：那会写预填的限位、"
-                        "J2 直接写 6 A、切位置模式自己转。走 47.3 面板（零扭矩手拨）")
+                        "金属臂不用 16.3 的旧校准流程（设零/点动/方向符合）："
+                        "请走标定页第 0–9 步（59 标定）")
                 EXEC.require_token(body)
             if p == "/api/calib/prepare":
                 EXEC.require_token(body)
@@ -5959,8 +5991,8 @@ class Handler(BaseHTTPRequestHandler):
                 # 一颗，但走的是旧流程；47.3 用自己的 /api/calib/m47/prepare）
                 if calibration.metal():
                     raise MotionError(
-                        "金属臂不用 16.3 的 /api/calib/prepare：走 47.3 面板"
-                        "（/api/calib/m47/prepare，零扭矩手拨）")
+                        "金属臂不用 16.3 的 /api/calib/prepare："
+                        "请走标定页第 0–9 步（/api/calib/m59/*）")
                 EXEC._calib_active = True      # 准备期间先停掉普通轮询，别跟它抢 ECB
                 try:
                     r = EXEC.calib.prepare(str(body.get("joint") or ""),
@@ -5993,7 +6025,8 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/calib/m59/start":
                 EXEC.require_token(body)
                 EXEC._mark_operation("calib59_start")
-                return self._json(200, EXEC.calib59.start(bool(body.get("j2_6a"))))
+                return self._json(200, EXEC.calib59.start(
+                    bool(body.get("j2_6a")), bool(body.get("restart"))))
             if p == "/api/calib/m59/enable":
                 EXEC.require_token(body)
                 return self._json(200, EXEC.enable_calib59(
@@ -6010,13 +6043,15 @@ class Handler(BaseHTTPRequestHandler):
                 EXEC.require_token(body)
                 EXEC._mark_operation("calib59_zero")
                 return self._json(200, EXEC.calib59.record_zero(
-                    str(body.get("joint") or "")))
+                    str(body.get("joint") or ""),
+                    bool(body.get("clear_measured"))))
             if p == "/api/calib/m59/sign":
                 EXEC.require_token(body)
                 EXEC._mark_operation("calib59_sign")
                 return self._json(200, EXEC.calib59.set_sign(
                     str(body.get("joint") or ""), int(body.get("sign", 0)),
-                    str(body.get("note") or "")))
+                    str(body.get("note") or ""),
+                    bool(body.get("clear_measured"))))
             if p == "/api/calib/m59/signs_ok":
                 EXEC.require_token(body)
                 EXEC._mark_operation("calib59_signs_ok")
@@ -6045,7 +6080,8 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/calib/m59/check_zero":
                 EXEC.require_token(body)
                 EXEC._mark_operation("calib59_check_zero")
-                return self._json(200, EXEC.calib59.check_zero())
+                return self._json(200, EXEC.calib59.check_zero(
+                    bool(body.get("power_cycle_confirmed"))))
             if p == "/api/disconnect":
                 # G2 断电后让执行器松手（它会在 ECB 没应答时一直重试读）
                 EXEC.require_control(body)
@@ -6077,8 +6113,8 @@ class Handler(BaseHTTPRequestHandler):
                 gate = EXEC.calibration_gate()
                 if not gate["done"]:
                     raise MotionError(
-                        gate["text"] + "；只开放校准工具（零扭矩显示读数、核方向、设零、"
-                        "记正负限位、标定搁架）。先做完 47.3 六颗的逐颗校准再使能")
+                        gate["text"] + "；只开放标定页（第 0–9 步）。"
+                        "先做完 59 标定再使能")
                 # 52.3 第 3 条：不再按 park_stop 标记自动给 allow_restart——
                 # 六颗都失能（含正常停机）就走完整启动序列；中途中止、还带着
                 # park_stop 标记的，enable_all 自己会拒绝并提示“全部失能/断电”。
@@ -6195,6 +6231,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise MotionError("零扭矩拖动中，先锁定保持")
                 if not body.get("confirmed"):
                     raise MotionError("全部失能要二次确认")
+                # 60.1 第 14 条：标定线程先停，别把松掉的关节当成“碰到了”。
+                if getattr(EXEC, "calib59", None) is not None and EXEC.calib59.active():
+                    EXEC.calib59.stop_for_disable()
                 ok = EXEC.bus.disable_all(True, body.get("reason", "user"))
                 EXEC._mark_operation("disable_all")
                 EXEC.pending = None

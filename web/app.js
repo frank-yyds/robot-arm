@@ -4,7 +4,7 @@ import { TransformControls } from './vendor/TransformControls.js';
 import { nonBlockingConfirm, nbAlert, nbPrompt, spaceMeansStop, isTypingTarget } from './dialog.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
-const WEB_VERSION = '2026-12-15.59';
+const WEB_VERSION = '2026-12-16.60';
 const webverEl = document.getElementById('pill-webver');
 if (webverEl) webverEl.textContent = `网页 v${WEB_VERSION}`;
 
@@ -1210,7 +1210,13 @@ function updateUI(s) {
   $('btn-disable-all').disabled = !s.connected || !owner || busy || dragActive;
   $('btn-ee').disabled = !owner || busy || dragActive;
   $('btn-connect').disabled = busy || dragActive;
-  $('btn-write-limits').disabled = !s.connected || !owner || busy || dragActive || unsafe;
+  const wlBtn = $('btn-write-limits');
+  if (wlBtn) {
+    // 60.2 第 4 条：金属臂的写限位只在标定页第 7 步做；主页面这个旧按钮藏起来。
+    const isMetal = !!(s.calibration_gate && s.calibration_gate.metal);
+    wlBtn.style.display = isMetal ? 'none' : '';
+    wlBtn.disabled = !s.connected || !owner || busy || dragActive || unsafe;
+  }
   const canPreview = EXEC_MODE === 'preview';
   const offlineNote = document.getElementById('offline-note');
   if (offlineNote) offlineNote.style.display = s.connected ? 'none' : 'block';
@@ -1838,6 +1844,7 @@ async function doMark() {
 $('btn-mark').addEventListener('click', doMark);
 
 function doStop() {
+  m59CancelCountdown();
   const drag = STATE && STATE.drag && STATE.drag.active;
   const p = drag ? apiPost('/api/drag/stop', {}) : postRaw('/api/stop', { source: 'web' });
   p.then((r) => log(
@@ -2008,7 +2015,7 @@ $('btn-recover').addEventListener('click', async () => {
 });
 
 $('btn-disable-all').addEventListener('click', async () => {
-  if (!await nonBlockingConfirm('紧急全部失能：六颗立即断使能，臂没有刹车，会掉下来。\n确认臂已支撑/扶住，人站在空开旁？')) return;
+  if (!await nonBlockingConfirm('紧急全部失能：六颗立即断使能，臂没有刹车，会掉下来。\n先扶住臂；失能以后要断电重上电才能再使能。确认？')) return;
   if (!await nonBlockingConfirm('再次确认：现在立即全部失能？\n能用“停机”或“扶持停机”时不要用这个。')) return;
   try {
     await apiPost('/api/disable_all', { confirmed: true, reason: 'web emergency' });
@@ -2256,6 +2263,7 @@ function openCalib() {
 }
 function closeCalib() {
   CALIB_OPEN = false;
+  m59CancelCountdown();
   $('calib-modal').classList.add('hidden');
 }
 $('trace-start').addEventListener('click', async () => {
@@ -2306,6 +2314,8 @@ function calibSignature(c) {
 }
 
 function updateCalib(c, c59, metal) {
+  const modal = document.getElementById('calib-modal');
+  if (modal) modal.classList.toggle('m59', !!metal);
   if (metal) {
     CALIB59_STATE = c59 || null;
     const sig = calib59Signature(CALIB59_STATE);
@@ -2347,6 +2357,18 @@ $('calib-body').addEventListener('change', (e) => {
     const done = !!(CALIB_STATE && CALIB_STATE.done && CALIB_STATE.done[CALIB_PICK]);
     if (btn) btn.textContent = `${done ? '重做' : '开始'}选中的关节（零扭矩使能）`;
   }
+  if (e.target && e.target.id === 'm59-power-cycle-9') {
+    const btn = document.getElementById('m59-check-zero');
+    const pr = (CALIB59_STATE && CALIB59_STATE.park_result) || {};
+    if (btn) btn.disabled = READONLY || !e.target.checked || !pr.saved;
+  }
+});
+$('calib-body').addEventListener('input', (e) => {
+  const t = e.target;
+  if (!t || !t.dataset) return;
+  if (t.dataset.m59m !== undefined) M59_EDITS['m:' + t.dataset.m59m] = t.value;
+  if (t.dataset.m59mc !== undefined) M59_EDITS['c:' + t.dataset.m59mc] = t.value;
+  if (t.dataset.m59l !== undefined) M59_EDITS['l:' + t.dataset.m59l] = t.value;
 });
 $('calib-body').addEventListener('click', (e) => {
   if (e.target.closest && e.target.closest('#calib-start-pick')) {
@@ -2356,6 +2378,11 @@ $('calib-body').addEventListener('click', (e) => {
   }
   const ac = e.target.closest && e.target.closest('.calib-act');
   if (ac) { calibAct(ac.dataset.act, ac.dataset.sign); return; }
+  if (e.target.closest && e.target.closest('[data-m59-stop]')) {
+    m59CancelCountdown();
+    doStop();
+    return;
+  }
   const tid = e.target.closest && e.target.id;
   const jg = e.target.closest && e.target.closest('[data-m59-jog]');
   if (jg) {
@@ -2366,15 +2393,20 @@ $('calib-body').addEventListener('click', (e) => {
   }
   const zr = e.target.closest && e.target.closest('[data-m59-zero]');
   if (zr) {
-    calib59Call('/api/calib/m59/zero', { joint: zr.dataset.m59Zero }, `记零 ${zr.dataset.m59Zero}`);
-    M59_LOCK_UNTIL = Date.now() + 1200;
+    calib59Zero(zr.dataset.m59Zero);
     return;
   }
   const sg = e.target.closest && e.target.closest('[data-m59-sign]');
   if (sg) { calib59ToggleSign(sg.dataset.m59Sign); return; }
   const ms = e.target.closest && e.target.closest('[data-m59-measure]');
-  if (ms) { calib59Call('/api/calib/m59/measure', { joint: ms.dataset.m59Measure }, `测 ${ms.dataset.m59Measure} 限位`); return; }
+  if (ms) {
+    m59ClearJointEdits(ms.dataset.m59Measure);
+    calib59Call('/api/calib/m59/measure', { joint: ms.dataset.m59Measure },
+      `测 ${ms.dataset.m59Measure} 限位`);
+    return;
+  }
   if (tid === 'm59-start') { calib59Start(); return; }
+  if (tid === 'm59-restart') { calib59Restart(); return; }
   if (tid === 'm59-enable') { calib59Enable(); return; }
   if (tid === 'm59-signs-ok') { calib59Call('/api/calib/m59/signs_ok', {}, '方向都对了'); return; }
   if (tid === 'm59-results-save') { calib59SaveResults(true); return; }
@@ -2383,7 +2415,16 @@ $('calib-body').addEventListener('click', (e) => {
   if (tid === 'm59-write-limits') { calib59WriteLimits(); return; }
   if (tid === 'm59-park-read') { calib59Call('/api/calib/m59/park_read', {}, '读搁架位置'); return; }
   if (tid === 'm59-park-force') { calib59ParkForce(); return; }
-  if (tid === 'm59-check-zero') { calib59Call('/api/calib/m59/check_zero', {}, '断电核零点'); return; }
+  if (tid === 'm59-reconnect') { calib59Reconnect(); return; }
+  if (tid === 'm59-check-zero') {
+    const pc = !!(document.getElementById('m59-power-cycle-9') || {}).checked;
+    calib59Call('/api/calib/m59/check_zero', { power_cycle_confirmed: pc }, '断电核零点');
+    return;
+  }
+  if (tid === 'm59-hold-clear') {
+    calib59Call('/api/hold_failure/clear', {}, '继续保持');
+    return;
+  }
   if (e.target.closest && (e.target.closest('#calib-next') || e.target.closest('#calib-next2'))) {
     goNext();
   }
@@ -2509,20 +2550,49 @@ function renderCalib(c) {
 const M59_JOINTS = ['J1', 'J2', 'J3', 'J4', 'J5', 'J6'];
 let M59_LOCK_UNTIL = 0;
 let M59_COUNTDOWN = false;
+let M59_AUDIO = null;
+let M59_ENABLING = false;
+let M59_COUNT_TOKEN = 0;
+let M59_EDITS = {};
+let M59_BIG = { text: '', cls: '', detail: '' };
 
 function m59Sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
-function beepCalib(freq = 880, dur = 0.12) {
+function m59Audio() {
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return;
-    const ctx = new AC();
+    if (!AC) return null;
+    if (!M59_AUDIO) M59_AUDIO = new AC();
+    if (M59_AUDIO.state === 'suspended') M59_AUDIO.resume();
+    return M59_AUDIO;
+  } catch (_) { return null; }
+}
+function beepCalib(freq = 880, dur = 0.12, gain = 0.12) {
+  try {
+    const ctx = M59_AUDIO || m59Audio();
+    if (!ctx) return;
     const o = ctx.createOscillator();
     const g = ctx.createGain();
-    o.type = 'sine'; o.frequency.value = freq; g.gain.value = 0.12;
+    o.type = 'sine'; o.frequency.value = freq; g.gain.value = gain;
     o.connect(g).connect(ctx.destination);
     o.start(); o.stop(ctx.currentTime + dur);
-    setTimeout(() => ctx.close && ctx.close(), 500);
   } catch (_) { /* 浏览器不给声音就算了 */ }
+}
+function m59SetBig(text, cls = '', detail = '') {
+  M59_BIG = { text: text || '', cls: cls || '', detail: detail || '' };
+  const el = document.getElementById('m59-big');
+  if (el) {
+    el.className = 'm59-big ' + (cls || '');
+    el.innerHTML = (text ? `<b>${text}</b>` : '')
+      + (detail ? `<div class="muted">${detail}</div>` : '');
+  }
+}
+function m59CancelCountdown() {
+  M59_COUNT_TOKEN += 1;
+  if (M59_COUNTDOWN) {
+    M59_COUNTDOWN = false;
+    const btn = document.getElementById('m59-enable');
+    if (btn) btn.textContent = '5 秒后使能';
+  }
 }
 
 function calib59QText(n) {
@@ -2538,10 +2608,15 @@ function calib59Signature(c) {
     moving: c.moving, moving_joint: c.moving_joint, busy: c.busy, action: c.action,
     j2_6a: c.j2_6a, signs: c.signs, signs_checked: c.signs_checked,
     signs_confirmed: c.signs_confirmed, zeroed: c.zeroed,
-    direction_tested: c.direction_tested, measurements: c.measurements,
+    direction_tested: c.direction_tested, direction_tests: c.direction_tests,
+    step0_done: c.step0_done, write_limits_ok: c.write_limits_ok,
+    park_saved_connect_seq: c.park_saved_connect_seq,
+    measurements: c.measurements,
     limits: c.limits, results_warnings: c.results_warnings,
     park_result: c.park_result, park_warnings: c.park_warnings,
     zero_check: c.zero_check, done_at: c.done_at, idle_reminder: c.idle_reminder,
+    hold_failure: !!(STATE && STATE.hold_failure),
+    connected: !!(STATE && STATE.connected),
     snap: Object.keys(c.snapshot_params || {}), readonly: READONLY,
   });
 }
@@ -2563,14 +2638,15 @@ function m59Num(sel) {
   return Number.isFinite(x) ? x : null;
 }
 
-function m59RowInputs(n, kind, src) {
-  const vals = [];
-  for (const k of kind) {
-    const v = (src && src[k] !== undefined && src[k] !== null) ? src[k] : '';
-    vals.push(`<input data-m59l="${n}:${k[0]}:${k[1]}" data-m59kind="lim"
-      size="6" value="${v}" style="width:62px">`);
+function m59ClearJointEdits(n) {
+  for (const k of Object.keys(M59_EDITS)) {
+    if (k.includes(':' + n + ':')) delete M59_EDITS[k];
   }
-  return vals.join(' ');
+}
+
+function m59Val(key, fallback) {
+  return (Object.prototype.hasOwnProperty.call(M59_EDITS, key)
+    ? M59_EDITS[key] : (fallback === undefined || fallback === null ? '' : fallback));
 }
 
 function renderCalib59(c) {
@@ -2582,6 +2658,12 @@ function renderCalib59(c) {
     return;
   }
   if (!c.active) {
+    const doneHtml = c.done_at
+      ? `<div class="calib-note ok" style="margin-top:8px">
+           <b>已标定 ${c.done_at}</b>。门槛已放开；要重新标定会清掉这次结果。
+         </div>
+         <button class="btn danger" id="m59-restart" ${dis}>重新标定（清掉标定结果，从第 0 步开始）</button>`
+      : '';
     body.innerHTML = `
       <div class="calib-note">
         <b>59 金属臂标定。</b> 第 0 步先把臂躺在搁架上、六颗全部失能；程序零扭矩逐颗读参数，
@@ -2591,11 +2673,12 @@ function renderCalib59(c) {
         第 0 步先把 EEPROM 限位改成临时的 ±300°（不是最终限位）；后面用电机电流顶挡块测实际限位，
         最后一步再写回真正的三层限位。
       </div>
+      ${doneHtml}
       <label style="display:block;margin:8px 0">
         <input type="checkbox" id="m59-j2-6a" ${c.j2_6a ? 'checked' : ''}>
         J2 限流换成 6 A（勾了才写；不勾就保持现在读到的值）
       </label>
-      <button class="btn primary" id="m59-start" ${dis}>开始标定（第 0 步）</button>
+      ${c.done_at ? '' : `<button class="btn primary" id="m59-start" ${dis}>开始标定（第 0 步）</button>`}
       ${c.msg ? `<div class="calib-note" style="margin-top:8px">${c.msg}</div>` : ''}
     `;
     return;
@@ -2605,6 +2688,7 @@ function renderCalib59(c) {
   const disMove = canMove ? '' : 'disabled';
   const zeroed = c.zeroed || {};
   const tested = c.direction_tested || {};
+  const tests = c.direction_tests || {};
   const signs = c.signs || {};
   const meas = c.measurements || {};
   const lims = c.limits || {};
@@ -2613,17 +2697,21 @@ function renderCalib59(c) {
   const jointRows = M59_JOINTS.map((n) => {
     const sg = signs[n] === undefined ? '—' : (signs[n] === 1 ? '+1' : (signs[n] === -1 ? '−1' : String(signs[n])));
     const jog = (d, txt) => `<button class="btn tiny" data-m59-jog="${n}" data-delta="${d}" ${disMove}>${txt}</button>`;
+    const afterZero = !!zeroed[n];
+    const bigOk = (afterZero && canMove) ? '' : 'disabled';
+    const dt = tests[n] || {};
+    const tried = (dt.plus ? '+10✓ ' : '') + (dt.minus ? '−10✓' : '');
     return `<tr>
       <td><b>${n}</b></td>
       <td><span id="m59-q-${n}">${calib59QText(n)}</span></td>
       <td>${jog(-5, '−5')}${jog(-1, '−1')}${jog(1, '+1')}${jog(5, '+5')}
-          <button class="btn tiny" data-m59-jog="${n}" data-delta="10" ${disMove}>+10</button>
-          <button class="btn tiny" data-m59-jog="${n}" data-delta="-10" ${disMove}>−10</button>
-          <button class="btn tiny" data-m59-jog="${n}" data-target="0" ${disMove}>回 0</button></td>
+          <button class="btn tiny" data-m59-jog="${n}" data-delta="10" ${bigOk}>+10</button>
+          <button class="btn tiny" data-m59-jog="${n}" data-delta="-10" ${bigOk}>−10</button>
+          <button class="btn tiny" data-m59-jog="${n}" data-target="0" ${bigOk}>回 0</button></td>
       <td>${zeroed[n] ? '<span style="color:#8ecbff">已记零</span>' : '未记零'}
           <button class="btn tiny" data-m59-zero="${n}" ${canMove ? '' : 'disabled'}>记零</button></td>
       <td>sign=${sg} <button class="btn tiny" data-m59-sign="${n}" ${canMove ? '' : 'disabled'}>改 sign</button>
-          ${tested[n] ? '· 已试' : ''}</td>
+          ${tried || (tested[n] ? '· 已试' : '')}</td>
     </tr>`;
   }).join('');
 
@@ -2633,7 +2721,7 @@ function renderCalib59(c) {
     const q = e.minus ? `−${Number(e.minus.angle).toFixed(2)}°/${e.minus.current ?? '—'}A` : '−没记';
     const nc = (e.no_contact || []).length ? ` <span style="color:#ffd166">（${(e.no_contact || []).join('/')} 没碰到）</span>` : '';
     return `<div class="m59-measure-row">
-      <button class="btn" data-m59-measure="${n}" ${(!busy && c.signs_confirmed && c.enabled && !READONLY) ? '' : 'disabled'}>测 ${n} 限位</button>
+      <button class="btn" data-m59-measure="${n}" ${(!busy && c.signs_confirmed && c.enabled && !READONLY && zeroed[n]) ? '' : 'disabled'}>测 ${n} 限位</button>
       <span class="muted">${p} ${q}${nc}</span>
     </div>`;
   }).join('');
@@ -2644,10 +2732,10 @@ function renderCalib59(c) {
     const q = e.minus || {};
     return `<tr>
       <td>${n}</td>
-      <td><input data-m59m="${n}:plus" size="7" value="${p.angle ?? ''}" style="width:72px"></td>
-      <td><input data-m59mc="${n}:plus" size="6" value="${p.current ?? ''}" style="width:58px"></td>
-      <td><input data-m59m="${n}:minus" size="7" value="${q.angle ?? ''}" style="width:72px"></td>
-      <td><input data-m59mc="${n}:minus" size="6" value="${q.current ?? ''}" style="width:58px"></td>
+      <td><input data-m59m="${n}:plus" size="7" value="${m59Val('m:' + n + ':plus', p.angle)}" style="width:72px"></td>
+      <td><input data-m59mc="${n}:plus" size="6" value="${m59Val('c:' + n + ':plus', p.current)}" style="width:58px"></td>
+      <td><input data-m59m="${n}:minus" size="7" value="${m59Val('m:' + n + ':minus', q.angle)}" style="width:72px"></td>
+      <td><input data-m59mc="${n}:minus" size="6" value="${m59Val('c:' + n + ':minus', q.current)}" style="width:58px"></td>
       <td>${e.travel ?? '—'}</td>
       <td>${(e.no_contact || []).join(', ') || '—'}</td>
     </tr>`;
@@ -2657,8 +2745,8 @@ function renderCalib59(c) {
     const e = lims[n] || {};
     const cell = (key) => {
       const v = e[key] || ['', ''];
-      return `<input data-m59l="${n}:${key}:0" size="6" value="${v[0] ?? ''}" style="width:62px">
-              <input data-m59l="${n}:${key}:1" size="6" value="${v[1] ?? ''}" style="width:62px">`;
+      return `<input data-m59l="${n}:${key}:0" size="6" value="${m59Val('l:' + n + ':' + key + ':0', v[0])}" style="width:62px">
+              <input data-m59l="${n}:${key}:1" size="6" value="${m59Val('l:' + n + ':' + key + ':1', v[1])}" style="width:62px">`;
     };
     return `<tr><td><b>${n}</b></td><td>${cell('eeprom')}</td><td>${cell('soft')}</td><td>${cell('safe')}</td></tr>`;
   }).join('');
@@ -2670,7 +2758,19 @@ function renderCalib59(c) {
   const parkWarn = (c.park_warnings || []).length
     ? `<div class="calib-note warn" style="margin-top:6px">搁架读数提示：<br>${c.park_warnings.map((w) => `· ${w}`).join('<br>')}</div>` : '';
 
+  const dirsAll = M59_JOINTS.every((n) => zeroed[n]
+    && (tests[n] || {}).plus && (tests[n] || {}).minus);
+  const hf = STATE && STATE.hold_failure;
   body.innerHTML = `
+    <div class="m59-stopbar">
+      <button class="btn danger m59-stopbtn" data-m59-stop>停（原地保持）</button>
+      ${hf ? '<button class="btn" id="m59-hold-clear">继续保持（读六颗，都可信才清）</button>' : ''}
+      ${hf ? `<span class="m59-holdmsg">${hf.msg || '保持失效'}</span>` : ''}
+    </div>
+    <div id="m59-big" class="m59-big ${M59_BIG.cls}">
+      ${M59_BIG.text ? `<b>${M59_BIG.text}</b>` : ''}
+      ${M59_BIG.detail ? `<div class="muted">${M59_BIG.detail}</div>` : ''}
+    </div>
     <div class="calib-note" style="margin-top:0">
       <b>59 标定模式</b>：不自动回零/停机，不做搁架上方抬 J2、围栏/力矩/路径检查；
       报警码、保持失效、读数异常照常保护。按第 0 步 → 第 9 步做；按停是原地保持，不自动失能。
@@ -2689,8 +2789,8 @@ function renderCalib59(c) {
     <div class="m59-section">
       <b>第 1 步：立直、使能</b>
       <label style="margin-left:8px"><input type="checkbox" id="m59-power-cycle"> 已经断电重上电</label>
-      <button class="btn primary" id="m59-enable" style="margin-left:8px" ${(!busy && !READONLY) ? '' : 'disabled'}>5 秒后使能</button>
-      <span class="muted">${c.enabled ? '· 当前已使能保持' : '· 当前未使能'}</span>
+      <button class="btn primary" id="m59-enable" style="margin-left:8px" ${(!busy && !READONLY && !c.enabled && c.step0_done) ? '' : 'disabled'}>${c.enabled ? '已使能（灰）' : '5 秒后使能'}</button>
+      <span class="muted">${c.enabled ? '· 当前已使能保持' : (c.step0_done ? '· 当前未使能' : '· 先做完第 0 步')}</span>
     </div>
     <div class="m59-section">
       <b>第 2 步：使能又报 0x0200</b>
@@ -2699,10 +2799,10 @@ function renderCalib59(c) {
     </div>
     <div class="m59-section">
       <b>第 3、4 步：记零 / 看方向</b>
-      <table class="m59-table"><thead><tr><th>关节</th><th>当前</th><th>点动（±30° 内）</th><th>记零</th><th>sign</th></tr></thead>
+      <table class="m59-table"><thead><tr><th>关节</th><th>当前</th><th>点动（记零前 ±5°，记零后 ±30°；回 0 为 5°/s）</th><th>记零</th><th>sign</th></tr></thead>
       <tbody>${jointRows}</tbody></table>
       <button class="btn primary" id="m59-signs-ok" style="margin-top:6px"
-        ${(busy || !c.enabled || c.signs_confirmed || READONLY) ? 'disabled' : ''}>方向都对了</button>
+        ${(busy || !c.enabled || c.signs_confirmed || READONLY || !dirsAll) ? 'disabled' : ''}>方向都对了</button>
       ${c.signs_confirmed ? '<span style="color:#8ecbff;margin-left:8px">· 已确认方向</span>' : ''}
       <div class="muted" style="margin-top:4px">每颗先看 +10° 和 −10° 与动画同向再回 0；对不上点“改 sign”，改完再试。</div>
     </div>
@@ -2733,7 +2833,7 @@ function renderCalib59(c) {
     </div>
     <div class="m59-section">
       <b>第 8 步：记搁架位置</b>
-      <button class="btn" id="m59-park-read" ${(busy || c.enabled || READONLY) ? 'disabled' : ''}>读搁架位置</button>
+      <button class="btn" id="m59-park-read" ${(busy || c.enabled || READONLY || !c.write_limits_ok) ? 'disabled' : ''}>读搁架位置</button>
       ${parkWarn}
       ${pr ? `<div class="muted" style="margin-top:4px">q = [${(pr.q || []).map((v) => Number(v).toFixed(2)).join(', ')}]，h = ${pr.h ?? '—'} mm ${pr.saved ? '（已存）' : '（未存）'}</div>` : ''}
       ${(pr && !pr.saved && (c.park_warnings || []).length)
@@ -2742,7 +2842,10 @@ function renderCalib59(c) {
     </div>
     <div class="m59-section">
       <b>第 9 步：断电重上电，核零点</b>
-      <button class="btn primary" id="m59-check-zero" ${(busy || READONLY) ? 'disabled' : ''}>核零点</button>
+      <div class="muted" style="margin-top:4px">拉空开断电 ≥10 s、上电以后点“重新连接”；再勾下面这一项。</div>
+      <button class="btn" id="m59-reconnect" ${READONLY ? 'disabled' : ''}>重新连接（断电后）</button>
+      <label style="margin-left:8px"><input type="checkbox" id="m59-power-cycle-9"> 已经拉空开断电 ≥10 s 再上电</label>
+      <button class="btn primary" id="m59-check-zero" ${(busy || READONLY || !(pr && pr.saved)) ? 'disabled' : ''}>核零点</button>
       ${zero ? `<div class="muted" style="margin-top:4px">${zero.ok ? '过' : '不过'}：最大差 ${zero.max_diff_deg}°（≤2°）</div>` : ''}
       ${c.done_at ? `<div class="calib-note ok" style="margin-top:6px">已标定 ${c.done_at}；门禁已放开。接下来是 47.4（要等 58.1 核过、用户说可以）。</div>` : ''}
     </div>
@@ -2776,30 +2879,87 @@ async function calib59Start() {
     '开始标定（第 0 步）？\n\n臂要躺在搁架上、六颗全部失能。程序会零扭矩逐颗使能、读参数、\n' +
     '把 EEPROM 限位改成当前读数 ±300°，存快照，再逐颗失能。\n' +
     (j2 ? 'J2 限流会写 6 A。' : 'J2 限流这次不改。') + '\n继续？')) return;
+  M59_EDITS = {};
+  M59_BIG = { text: '', cls: '', detail: '' };
   await calib59Call('/api/calib/m59/start', { j2_6a: j2 }, '开始标定');
 }
 
+async function calib59Restart() {
+  if (READONLY) return;
+  if (!await nonBlockingConfirm(
+    '重新标定？\n\n会清掉这次标定结果（已标定日期、核零点、结果表、搁架读数、\n' +
+    '零点/sign 记录），从第 0 步重新开始。确认吗？')) return;
+  const j2 = !!(document.getElementById('m59-j2-6a') || {}).checked;
+  M59_EDITS = {};
+  M59_BIG = { text: '', cls: '', detail: '' };
+  await calib59Call('/api/calib/m59/start', { j2_6a: j2, restart: true }, '重新标定');
+}
+
 async function calib59Enable() {
-  if (READONLY || M59_COUNTDOWN) return;
-  M59_COUNTDOWN = true;
-  const btn = document.getElementById('m59-enable');
+  if (READONLY) return;
+  if (M59_COUNTDOWN) { m59CancelCountdown(); return; }
   const pc = !!(document.getElementById('m59-power-cycle') || {}).checked;
+  const btn = document.getElementById('m59-enable');
+  const token = ++M59_COUNT_TOKEN;
+  let succeeded = false;
+  M59_COUNTDOWN = true;
+  m59Audio();
   try {
     for (let n = 5; n >= 1; n--) {
-      if (btn) btn.textContent = `准备使能… ${n}`;
+      if (token !== M59_COUNT_TOKEN) return;
+      if (btn) btn.textContent = `取消（${n}）`;
       beepCalib(880, 0.1);
       await m59Sleep(1000);
     }
-    if (btn) btn.textContent = '正在使能…';
-    const r = await apiPost('/api/calib/m59/enable', {
-      confirmed_supported: true, power_cycle_confirmed: pc,
-    });
-    log(r.msg || '已使能', 'g');
+    if (token !== M59_COUNT_TOKEN) return;
+    if (btn) { btn.textContent = '正在使能…'; btn.disabled = true; }
+    M59_ENABLING = true;
+    m59SetBig('正在使能，扶住手腕别松手', '', '六颗保持以前别松手');
+    const ticker = setInterval(() => { if (M59_ENABLING) beepCalib(660, 0.06, 0.06); }, 500);
+    let r;
+    try {
+      r = await apiPost('/api/calib/m59/enable', {
+        confirmed_supported: true, power_cycle_confirmed: pc,
+      });
+    } finally {
+      clearInterval(ticker);
+      M59_ENABLING = false;
+    }
+    if (r && r.ok && r.startup_done !== false) {
+      M59_COUNTDOWN = false;
+      succeeded = true;
+      beepCalib(1040, 0.9, 0.2);
+      m59SetBig('可以松手', 'ok', '六颗都进了保持');
+      log(r.msg || '已使能', 'g');
+    } else {
+      throw new Error((r && r.msg) || '后端没有返回成功');
+    }
   } catch (e) {
-    log('标定模式使能失败：' + e.message, 'b');
+    if (token === M59_COUNT_TOKEN) {
+      M59_COUNTDOWN = false;
+      for (let i = 0; i < 3; i++) beepCalib(220, 0.16, 0.18);
+      m59SetBig('没使能上，扶住别松手', 'bad', e.message || '使能失败');
+      log('标定模式使能失败：' + (e.message || e), 'b');
+    }
   } finally {
-    M59_COUNTDOWN = false;
-    if (btn) btn.textContent = '5 秒后使能';
+    if (token === M59_COUNT_TOKEN) {
+      M59_COUNTDOWN = false;
+      if (btn) { btn.textContent = succeeded ? '已使能' : '5 秒后使能'; btn.disabled = succeeded; }
+    }
+  }
+}
+
+async function calib59Zero(joint) {
+  if (READONLY) return;
+  const e = ((CALIB59_STATE && CALIB59_STATE.measurements) || {})[joint] || {};
+  const has = !!(e.plus || e.minus || (e.no_contact && e.no_contact.length));
+  if (has && !await nonBlockingConfirm(
+    `${joint} 已经测过两头。记零会清掉 ${joint} 测过的两头，确认会清掉再改？`)) return;
+  const r = await calib59Call('/api/calib/m59/zero',
+    { joint, clear_measured: has }, `记零 ${joint}`);
+  if (r && r.ok) {
+    m59ClearJointEdits(joint);
+    M59_LOCK_UNTIL = Date.now() + 1200;
   }
 }
 
@@ -2816,14 +2976,35 @@ async function calib59ToggleSign(joint) {
   if (READONLY) return;
   const s = CALIB59_STATE && CALIB59_STATE.signs ? CALIB59_STATE.signs[joint] : null;
   const want = (s === -1) ? 1 : -1;
+  const e = ((CALIB59_STATE && CALIB59_STATE.measurements) || {})[joint] || {};
+  const has = !!(e.plus || e.minus || (e.no_contact && e.no_contact.length));
   if (!await nonBlockingConfirm(`把 ${joint} 的 sign 改成 ${want > 0 ? '+1' : '−1'}？\n\n只改换算，不给电机写命令；offset 和三层限位一起翻。`)) return;
-  await calib59Call('/api/calib/m59/sign', { joint, sign: want }, `改 ${joint} sign`);
-  M59_LOCK_UNTIL = Date.now() + 1200;
+  if (has && !await nonBlockingConfirm(
+    `${joint} 已经测过两头。改 sign 会清掉 ${joint} 测过的两头，确认会清掉再改？`)) return;
+  const r = await calib59Call('/api/calib/m59/sign',
+    { joint, sign: want, clear_measured: has }, `改 ${joint} sign`);
+  if (r && r.ok) {
+    m59ClearJointEdits(joint);
+    M59_LOCK_UNTIL = Date.now() + 1200;
+  }
+}
+
+async function calib59Reconnect() {
+  if (READONLY) return;
+  if (!await nonBlockingConfirm(
+    '已经拉空开断电 ≥10 s、重新上电了吗？\n\n点确定会断开再重新连接总线；这一步不使能。')) return;
+  try {
+    const mode = (STATE && STATE.mode === 'mock') ? 'mock' : 'real';
+    await apiPost('/api/connect', { mode });
+    log('已重新连接（没有使能）', 'g');
+  } catch (e) {
+    log('重新连接失败：' + e.message, 'b');
+  }
 }
 
 async function calib59DisableAll() {
   if (READONLY) return;
-  if (!await nonBlockingConfirm('全部失能？\n\n先扶住臂再点。失能以后这一颗不会自动保持。')) return;
+  if (!await nonBlockingConfirm('全部失能？\n\n先扶住臂再点；臂会倒。失能以后要断电重上电才能再使能。')) return;
   try {
     await apiPost('/api/disable_all', { confirmed: true, reason: '59 标定：用户全部失能' });
     log('已全部失能', 'g');
@@ -2865,8 +3046,13 @@ async function calib59SaveResults(saveBoth) {
   const { measurements, limits, complete } = calib59ReadResults();
   const body = { measurements };
   if (saveBoth && complete) body.limits = limits;
-  await calib59Call('/api/calib/m59/results', body,
+  const r = await calib59Call('/api/calib/m59/results', body,
     saveBoth ? (complete ? '存结果' : '存结果（三层限位不齐，只按接触角重算）') : '按接触角重算');
+  if (r && r.ok) {
+    M59_EDITS = {};
+    CALIB59_SIG = '';
+    updateCalib(STATE && STATE.calib, STATE && STATE.calib59, true);
+  }
 }
 
 async function calib59WriteLimits() {
@@ -3255,4 +3441,14 @@ document.getElementById('btn-hold-disable')?.addEventListener('click', async () 
     const r = await apiPost('/api/hold_failure/disable_joint', { joint: j, confirmed: true });
     log(r.msg || `${j} 已单颗失能`, 'b');
   } catch (e) { log(`单颗失能失败：${e.message || e}`, 'b'); }
+});
+
+document.getElementById('btn-hold-clear')?.addEventListener('click', async () => {
+  if (!await nonBlockingConfirm(
+    '继续保持（清掉保持失效）？\n\n执行器会读一次六颗，六颗读数都可信才清；\n' +
+    '读数异常会拒绝，臂不会被重新使能。')) return;
+  try {
+    const r = await apiPost('/api/hold_failure/clear', {});
+    log(r.msg || '已继续保持', 'g');
+  } catch (e) { log('继续保持失败：' + (e.message || e), 'b'); }
 });

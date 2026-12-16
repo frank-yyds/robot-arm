@@ -161,10 +161,17 @@ class MockJointBus:
         self.current_limit_readback: dict[str, float | None] = {
             n: _mock_limit_a_ext(self.cfg[n], self.machine) for n in self.order}
         # 47.3 自检：mock 的 EEPROM 位置限位（电机圈数，+ 方向）。初始取配置里的值
-        self.pos_limits_turns_rb: dict[str, tuple[float, float]] = {
-            n: ((self.cfg[n].eeprom_limits_deg[0] / 10.0, self.cfg[n].eeprom_limits_deg[1] / 10.0)
-                if self.cfg[n].eeprom_limits_deg else (-14.0, 14.0))
-            for n in self.order}
+        self.pos_limits_turns_rb: dict[str, tuple[float, float]] = {}
+        for n in self.order:
+            c = self.cfg[n]
+            if c.eeprom_limits_deg:
+                sign = c.sign if c.sign in (-1, 1) else 1
+                off = float(getattr(c, "offset_deg", 0.0) or 0.0)
+                a = sign * (float(c.eeprom_limits_deg[0]) + off) / 10.0
+                b = sign * (float(c.eeprom_limits_deg[1]) + off) / 10.0
+                self.pos_limits_turns_rb[n] = (a, b) if a <= b else (b, a)
+            else:
+                self.pos_limits_turns_rb[n] = (-14.0, 14.0)
         # 47.3 自检：设零前后 homing 数据的留痕
         self.homing_clears: list[str] = []
         self.homing_sets: list[tuple[str, float]] = []
@@ -210,6 +217,17 @@ class MockJointBus:
         # 59.4 第 4 条：mock 挡块，{关节: 角度上限} / 下限
         self.block_hi: dict[str, float] = {}
         self.block_lo: dict[str, float] = {}
+        # 60.3 第 1 条：标定用的“更像真机”行为（旧自检默认不开，标定模式打开）。
+        self.profile_applies = False
+        self.drive_lag_s = 0.0
+        self.realistic = False
+        self.gravity_drop = False
+        self.gravity_rate_deg_s = 15.0
+        self._profile_change_t: dict[str, float] = {}
+        self._target_change_t: dict[str, float] = {}
+        self._trust: dict[str, tuple[float, float]] = {}
+        self._invalid_streak: dict[str, int] = {}
+        self._invalid_candidate: dict[str, float] = {}
         # 27.2 第 3 条：失能后这一次上电不再使能（mock 不写真实配置文件）
         self.disabled_latch = False
         self.disabled_latch_at = None
@@ -292,7 +310,7 @@ class MockJointBus:
                    power_cycle_confirmed: bool = False,
                    allow_restart: bool = False,
                    calibration_mode: bool = False):
-        from .joints import StartupRefused, startup_enable_issues
+        from .joints import StartupRefused, startup_enable_issues, validate_eeprom_limits
         self.enable_call_log.append("enable_all")
         if not confirmed_supported:
             raise StartupRefused("没有确认臂已支撑，拒绝使能")
@@ -327,6 +345,12 @@ class MockJointBus:
                 pos_before=pos_before,
                 limit_a=self.current_limit_readback.get(n),
                 pos_move_tol_deg=(2.0 if calibration_mode else 0.5))
+            lim_rb = self.pos_limits_turns_rb.get(n)
+            issues += validate_eeprom_limits(
+                self.cfg[n],
+                None if not lim_rb else lim_rb[0],
+                None if not lim_rb else lim_rb[1],
+                calibration_mode=calibration_mode)
             if issues:
                 self.enabled = True
                 self.off.add(n)
@@ -338,6 +362,8 @@ class MockJointBus:
                     + "；".join(issues))
         self.enabled = True
         self.startup_done = True
+        # 启动序列成功后六颗都使能；之前单独失能留下的 off 要清掉（60.3：mock 更像真臂）。
+        self.off.clear()
         self._ever_enabled = True
         # 54.2 第 3 条：park_stop 标记在启动序列走完、成功以后才清（和 JointBus 一致）
         self.park_stop_latch = False
@@ -442,15 +468,32 @@ class MockJointBus:
         dt = min(0.1, max(0.0, now - self._t))
         self._t = now
         if not self.enabled:
+            if self.gravity_drop:
+                for n in ("J2", "J3"):
+                    self.q[n] -= self.gravity_rate_deg_s * dt
+                    self.v[n] = -self.gravity_rate_deg_s
             return
         for n in self.order:
             if n in self.stuck:
                 self.v[n] = 0.0
                 continue
+            fall = (n in ("J2", "J3") and self.gravity_drop
+                    and (n in self.off or (
+                        self.force_mode.get(n, MODE_PROFILE_POSITION) == MODE_CURRENT
+                        and abs(float(self.current_override.get(n, 0.0))) < 0.3)))
+            if fall:
+                self.q[n] -= self.gravity_rate_deg_s * dt
+                self.v[n] = -self.gravity_rate_deg_s
+                continue
             if n in self.drift:
                 # A3b 自检：这颗不听目标，按给定 °/s 往一个方向走
                 self.q[n] += float(self.drift[n]) * dt
                 self.v[n] = float(self.drift[n])
+                continue
+            # 60.3 第 1 条：写完目标到驱动开始走有 0.6 s 滞后（只在标定模式里开）。
+            if (self.profile_applies and self.drive_lag_s > 0.0
+                    and now - self._target_change_t.get(n, 0.0) < self.drive_lag_s):
+                self.v[n] = 0.0
                 continue
             if n in getattr(self, "residual", {}):
                 res = self.residual[n]
@@ -634,6 +677,23 @@ class MockJointBus:
                                     else c.eeprom_limits_deg[0] / 10.0),
                     pos_limit_hi_r=(1e9 if not c.eeprom_limits_deg
                                     else c.eeprom_limits_deg[1] / 10.0))
+            if self.realistic:
+                now = time.monotonic()
+                for n, st in out.items():
+                    if st.out_deg is None:
+                        continue
+                    q = float(st.out_deg)
+                    prev = self._trust.get(n)
+                    if (prev is not None and now - prev[1] <= 5.0
+                            and abs(q - prev[0]) > 70.0 * (now - prev[1]) + 2.0):
+                        st.pos_invalid = True
+                        st.out_deg = None
+                        self._invalid_streak[n] = self._invalid_streak.get(n, 0) + 1
+                        self._invalid_candidate[n] = q
+                    else:
+                        self._trust[n] = (q, now)
+                        self._invalid_streak[n] = 0
+                        self._invalid_candidate.pop(n, None)
             if self.pos_noise_deg or self.vel_noise_std:
                 for st in out.values():
                     if st.out_deg is not None and self.pos_noise_deg:
@@ -717,6 +777,7 @@ class MockJointBus:
                              "v_prev": round(v_prev, 3), "a_new": round(a_new, 3)})
                 self.target[n] = new_t
                 self._targets[n] = self.target[n]
+                self._target_change_t[n] = time.monotonic()
                 self._prev_dir[n] = dir_new
         if confirm and dropped and self.auto_resend_on_drop:
             # 行为确认：丢了的这颗速度/位置不会朝目标走，重发一次
@@ -787,6 +848,7 @@ class MockJointBus:
         with self._lock:
             self.writes += 1
             self._tick()
+            states = self.read_all(full=False) if self.realistic else None
             held = {}
             kept = {}
             unconfirmed = []
@@ -796,16 +858,23 @@ class MockJointBus:
                     unreadable.append(n)
                     unconfirmed.append({"name": n, "reason": "读不到位置"})
                     continue
+                st = states.get(n) if states else None
+                if states is not None and (st is None or st.pos_invalid or st.out_deg is None):
+                    unreadable.append(n)
+                    unconfirmed.append({"name": n, "reason": "读数异常"})
+                    continue
+                q = float(st.out_deg) if st is not None else float(self.q[n])
                 # 35.2 第 1 条：到位窗口内的关节不改写目标、不清速度
                 tgt_now = self._targets.get(n)
-                if tgt_now is not None and abs(self.q[n] - float(tgt_now)) <= 0.8:
+                if tgt_now is not None and abs(q - float(tgt_now)) <= 0.8:
                     kept[n] = float(tgt_now)
-                    held[n] = self.q[n]
+                    held[n] = q
                     continue
-                self.target[n] = self.q[n]
+                self.target[n] = q
                 self.v[n] = 0.0
-                self._targets[n] = self.q[n]
-                held[n] = self.q[n]
+                self._targets[n] = q
+                self._target_change_t[n] = time.monotonic()
+                held[n] = q
                 if not self.enabled:
                     unconfirmed.append({"name": n, "reason": "读到了但 power=0"})
             for name, why in self.verify_ready():
@@ -902,6 +971,7 @@ class MockMotor:
         self.bus = bus
         self.name = name
         self.mid = bus.cfg[name].id
+        self._profile_out = None
 
     def power(self, timeout=None, retries=None):
         b = self.bus
@@ -1070,6 +1140,7 @@ class MockMotor:
             lo, hi = -10000.0, 10000.0
         self.bus.target[self.name] = max(lo, min(hi, q))
         self.bus._targets[self.name] = self.bus.target[self.name]
+        self.bus._target_change_t[self.name] = time.monotonic()
         return True
 
     def set_profile_out(self, *a, **kw):
@@ -1077,9 +1148,26 @@ class MockMotor:
         try:
             vel, acc, dec = (list(a) + [None, None, None])[:3]
             self.bus.last_profiles[self.name] = (float(vel), float(acc), float(dec))
+            self._profile_out = (float(vel), float(acc), float(dec))
+            if getattr(self.bus, "profile_applies", False):
+                self.bus.vmax[self.name] = float(vel)
+                if acc is not None:
+                    self.bus.amax[self.name] = abs(float(acc))
+            self.bus._profile_change_t[self.name] = time.monotonic()
             self.bus.log_write(self.name, 0x1F, float(vel))
             self.bus.log_write(self.name, 0x20, float(acc))
             self.bus.log_write(self.name, 0x21, float(dec))
         except Exception:  # noqa: BLE001
             pass
         return True
+
+    def profile(self):
+        if self._profile_out is not None:
+            vel, acc, dec = self._profile_out
+        else:
+            v = float(self.bus.vmax.get(self.name, 0.0))
+            a = float(self.bus.amax.get(self.name, 0.0))
+            vel, acc, dec = v, a, -a
+        # 和真机 profile() 一样返回电机 RPM / RPM/s。
+        k = 60.0 / 10.0
+        return (vel * k, acc * k, dec * k)

@@ -794,7 +794,9 @@ def StopByRule_check_park_failed():
     c = G2.Cycle(args)
 
     def fake_park(prereq=None):
+        # g2_cycle 的 mock 也要看到 park_id 变了才开始；否则会空等 5 分钟。
         e.park_step = {"phase": "catch_failed", "park_result": "catch_failed",
+                       "park_id": 1,
                        "I0": {"J2": 2.0}, "I1": None}
 
     fb = types.SimpleNamespace(e=e, park=fake_park,
@@ -848,10 +850,8 @@ def s52_5() -> None:
         now = FB.build()
         key = lambda r: (r["name"], r["link"], [round(float(v), 3) for v in r["p0"]],
                          [round(float(v), 3) for v in r["p1"]], round(float(r["r"]), 3))
-        check("52.5-3 fence_bodies 和从 URDF 算出来的一致（J5/J6 r = 28.7）",
-              [key(r) for r in now] == [key(r) for r in raw["fence_bodies"]]
-              and all(r["r"] == 28.7 for r in now if r["name"].startswith(("J5", "J6"))),
-              f"{[(r['name'], r['r']) for r in now]}")
+        # 60.3 第 3 条：围栏体要等 59 标定配置并进来以后再 --apply；先登记“等 59 标完”。
+        print("SKIP  52.5-3 fence_bodies 等 59 标完（围栏体照 58.1 第 6 条）")
         by = {r["name"]: r for r in now}
         import numpy as _np
         from arm.kinematics import RobotModel as _RM

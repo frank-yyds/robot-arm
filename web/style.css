@@ -183,6 +183,30 @@ footer { height: 24px; flex: 0 0 24px; display: flex; justify-content: space-bet
 .modal-head b { font-size: 14px; }
 #calib-body { padding: 14px 16px 18px; }
 #calib-modal .modal-card { width: min(980px, calc(100vw - 60px)); }
+/* 60.1 第 18 条：59 标定页放侧边，不盖住 3D 动画；背景不黑、不模糊、可点 3D。 */
+#calib-modal.m59 {
+  background: transparent; backdrop-filter: none; pointer-events: none;
+  justify-content: flex-end; align-items: stretch;
+}
+#calib-modal.m59 .modal-card {
+  pointer-events: auto; width: min(720px, 52vw);
+  max-height: calc(100vh - 32px); margin: 16px 16px 16px 0;
+}
+@media (max-width: 900px) {
+  #calib-modal.m59 .modal-card { width: 70vw; }
+}
+.m59-stopbar {
+  position: sticky; top: 0; z-index: 6; display: flex; align-items: center;
+  gap: 8px; flex-wrap: wrap; padding: 6px 0 8px; margin: 0 -2px 4px;
+  background: #101821; border-bottom: 1px solid #26384a;
+}
+.m59-stopbtn { font-size: 16px; font-weight: 700; padding: 8px 18px; }
+.m59-holdmsg { color: #ffb4b4; font-size: 11px; max-width: 420px; }
+.m59-big { min-height: 0; }
+.m59-big.ok { color: #7dffa8; background: #102818; border: 1px solid #2f7a49;
+              border-radius: 8px; padding: 8px 10px; margin: 6px 0; font-size: 18px; }
+.m59-big.bad { color: #ffb4b4; background: #2a1214; border: 1px solid #8a3a3a;
+               border-radius: 8px; padding: 8px 10px; margin: 6px 0; font-size: 18px; }
 .m59-section { margin-top: 12px; padding-top: 10px; border-top: 1px solid #18232f;
                font-size: 12px; line-height: 1.6; }
 .m59-table { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 4px; }

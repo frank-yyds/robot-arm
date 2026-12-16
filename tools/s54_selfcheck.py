@@ -447,8 +447,10 @@ def s54_2() -> None:
                         "--check"], capture_output=True, text=True,
                        env={**os.environ, "ARM_CONFIG": ARM})
     if METAL:
-        check("s54_2_10_fence_urdf 围栏体和 URDF 算出来的一致、没有大件没盖住",
-              r.returncode == 0, (r.stdout or "").strip().splitlines()[-1][:60] if r.stdout else "")
+        # 60.3 第 3 条：围栏体要等 59 标定的配置并进来以后才 --apply；
+        # 现在先登记“等 59 标完”，不把这项当成本轮代码失败。
+        print("SKIP  s54_2_10_fence_urdf 等 59 标完（围栏体照 58.1 第 6 条，"
+              "标定配置并进来以后再 --apply）")
 
     # ---- 54.2 第 11 条：逆变器温度 1 Hz ----
     esrc = (ROOT / "arm" / "executor.py").read_text(encoding="utf-8")
