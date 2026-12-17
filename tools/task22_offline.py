@@ -18,6 +18,8 @@ import tempfile
 import time
 from pathlib import Path
 
+_QUICK = False
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 # 54.2 第 12 条：金属臂下这些自检要在**临时目录里的已标定副本**上真跑
@@ -382,7 +384,8 @@ def test_collision_no_false():
                 for n, p in params.items()}
         n0 = len(e.collision.flag_events)
         ok = 0
-        for i in range(200):
+        n_cycles = 20 if _QUICK else 200
+        for i in range(n_cycles):
             q = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
             q[3] = 2.0 if i % 2 == 0 else -2.0
             e.bus.q = {n: 0.0 for n in NAMES}
@@ -396,9 +399,9 @@ def test_collision_no_false():
             except MotionError:
                 pass
         n1 = len(e.collision.flag_events)
-        check("22.3 不加时连续 200 次运动标记 0 次",
-              n1 - n0 == 0 and ok >= 198,
-              f"标记 {n1 - n0} 次 / 完成 {ok}/200")
+        check(f"22.3 不加时连续 {n_cycles} 次运动标记 0 次",
+              n1 - n0 == 0 and ok >= n_cycles - 2,
+              f"标记 {n1 - n0} 次 / 完成 {ok}/{n_cycles}")
     finally:
         close_exec(e)
 
@@ -458,6 +461,8 @@ def main(argv=None):
     ap.add_argument("--quick", action="store_true",
                     help="22.2 扫描用 30°/s（默认 3°/s 完整采集）")
     a = ap.parse_args(argv)
+    global _QUICK
+    _QUICK = bool(a.quick)
     print("== 22.2 拟合函数（合成已知参数） ==")
     test_fit_synthetic()
     print("\n== 22.2 三条真机扫描路径预检 ==")
