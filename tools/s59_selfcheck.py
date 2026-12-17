@@ -752,10 +752,24 @@ def s60_2_3_hold_clear() -> None:
     print("\n== 60.2 第 3 条：继续保持：读六颗都可信才清 ==")
     e, b = setup()
     e.hold_failure = {"joint": "J1", "msg": "测试", "since": time.time(), "disabled": []}
-    r = e.hold_failure_clear_by_read()
-    check("s60_2_3_hold_clear", r.get("ok") and e.hold_failure is None,
-          f"r={r} hf={e.hold_failure}")
+    # 61.2 第 1 条：只有标定模式下走 hold_failure_clear_by_read 这路；正常模式必须拒。
+    ok_calib = e.hold_failure_clear_by_read()
+    check("s60_2_3_hold_clear", ok_calib.get("ok") and e.hold_failure is None,
+          f"r={ok_calib} hf={e.hold_failure}")
     e.disconnect()
+    # 正常（非标定）模式：HTTP 路由要拒
+    H.wipe_calibration()
+    e2 = H.mk_exec()
+    e2.connect("mock")
+    srv = H._Srv(e2)
+    try:
+        r = srv.post("/api/hold_failure/clear", {})
+        check("s61_2_1_hold_clear_only_calib",
+              r.get("status") != 200 and "标定模式" in (r.get("error") or ""),
+              f"r={r}")
+    finally:
+        srv.close()
+        e2.disconnect()
 
 
 def s60_2_5_stall_error() -> None:
