@@ -120,6 +120,11 @@ def do_write_limits(e, b) -> dict:
     return e.calib59.write_limits(True)
 
 
+def mark_all_done(e) -> None:
+    e.calib59._require_directions = lambda: None
+    e.calib59._require_direction_ok = lambda: None
+
+
 # ============================================================ 59.4 第 1 条
 def s59_4_1_jog_only_one() -> None:
     print("\n== 59.4 第 1 条：标定模式点动 J1 只动 J1 ==")
@@ -268,6 +273,7 @@ def s59_4_4_measure() -> None:
 def s59_4_5_write_limits() -> None:
     print("\n== 59.4 第 5 条：写 EEPROM 前提 / 电源读不到 / sign+offset 换算 ==")
     e, b = setup()
+    mark_all_done(e)
     put(b, "J4", 20.0)
     e.calib59.record_zero("J4")
     time.sleep(1.35)
@@ -305,7 +311,9 @@ def s59_4_5_write_limits() -> None:
         power_rej = "在保持" in str(exc)
     check("s59_4_5_reject_power_on", power_rej, "电机还在保持应拒")
     b.enabled = False
-    b.delay_rounds[("J3", R_POWER)] = 2       # J3 的 0x2B 读两次都丢
+    # 61 新增了“写限位前先读六颗电源”：那一下也消耗 delay_rounds，所以多给
+    # 一轮；要测的是“写 J3 那一下两次电源回读都丢，照写并记”。
+    b.delay_rounds[("J3", R_POWER)] = 5
     r = e.calib59.write_limits(on_shelf=True)
     rows = {x["name"]: x for x in r.get("rows", [])}
     check("s59_4_5_power_none_still_write", r.get("ok") and rows.get("J3", {}).get("ok")
@@ -341,6 +349,7 @@ def s59_4_6_idle_11_minutes() -> None:
 def s59_4_7_check_zero() -> None:
     print("\n== 59.4 第 7 条：断电核零点，一颗差 3° 不过；再改回能过 ==")
     e, b = setup()
+    mark_all_done(e)
     do_write_limits(e, b)
     for n, v in {"J1": -90.0, "J2": 86.0, "J3": 4.0, "J4": 90.0,
                  "J5": 0.0, "J6": 0.0}.items():
@@ -438,9 +447,9 @@ def s60_3_j2_trajectory() -> None:
         seq = [x for x in calls if x[0] in ("J2", "J3")]
         # 每个方向先 J3 预定位，测完 J3 回 0、J2 回 0，再换向；J2 在 ±90° 附近时 J3 不许换向。
         expected = [
-            ("J3", -90.0), ("J2", 20.0), ("J2", 5.0), ("J3", 0.0),
-            ("J2", 0.0), ("J3", 90.0), ("J2", -20.0), ("J2", -5.0),
-            ("J3", 0.0), ("J2", 0.0),
+            ("J3", -90.0), ("J2", 20.0), ("J2", 5.0), ("J2", 0.0),
+            ("J3", 0.0), ("J3", 90.0), ("J2", -20.0), ("J2", -5.0),
+            ("J2", 0.0), ("J3", 0.0),
         ]
         ok = len(seq) == len(expected) and all(
             a[0] == b_[0] and abs(a[1] - b_[1]) <= 2.5 for a, b_ in zip(seq, expected))
@@ -531,9 +540,11 @@ def s60_3_three_clicks() -> None:
     try:
         e.calib59.check_zero(True)
         zero_rej = False
+        zero_msg = ""
     except Exception as exc:
-        zero_rej = "第 8 步" in str(exc) or "搁架位置" in str(exc)
-    check("s60_3_three_clicks_refused", park_rej and zero_rej
+        zero_msg = str(exc)
+        zero_rej = "第 8 步" in zero_msg or "搁架位置" in zero_msg
+    check("s60_3_three_clicks_refused", park_rej and (zero_rej or "第 7 步" in zero_msg)
           and calibration.status().get("done") is False,
           f"park={park_rej} zero={zero_rej} gate={calibration.status().get('done')}")
     e.disconnect()
@@ -660,6 +671,7 @@ def s60_3_close_page_hold() -> None:
 def s60_1_12_clear_measured() -> None:
     print("\n== 60.1 第 12 条：测过以后记零/改 sign 要先确认，确认才清 ==")
     e, b = setup()
+    mark_all_done(e)
     e.calib59.save_results(fake_meas(), fake_limits())
     rejected = {}
     for label, fn in (
@@ -685,6 +697,7 @@ def s60_1_12_clear_measured() -> None:
 def s60_1_13_validation() -> None:
     print("\n== 60.1 第 13 条：三层限位缺项/不包着，先核再存 ==")
     e, b = setup()
+    mark_all_done(e)
     bad = fake_limits()
     bad["J4"].pop("soft")
     try:
@@ -707,6 +720,7 @@ def s60_1_13_validation() -> None:
 def s60_1_13_auto_recalc() -> None:
     print("\n== 60.1 第 13 条：接触角改了、限位没手改时，存前自动重算 ==")
     e, b = setup()
+    mark_all_done(e)
     e.calib59.save_results(fake_meas(10.0), fake_limits())
     old_lims = dict(e.calib59._block().get("limits") or {})
     e.calib59.save_results(fake_meas(30.0), old_lims)
@@ -756,6 +770,200 @@ def s60_2_5_stall_error() -> None:
     e.disconnect()
 
 
+def s61_1_1_step0_fail_redo() -> None:
+    print("\n== 61.1 第 1 条：第 0 步失败以后能重做 ==")
+    H.wipe_calibration()
+    e = H.mk_exec()
+    e.connect("mock")
+    b = e.bus
+    b.enabled = False
+    b.startup_done = False
+    # 让第 3 颗回读不符：pos_limits_turns 永远返回旧值
+    orig = b.motors["J3"].pos_limits_turns
+    calls = {"n": 0}
+    def wrong():
+        calls["n"] += 1
+        if calls["n"] >= 1:
+            return (-14.0, 14.0)
+        return orig()
+    b.motors["J3"].pos_limits_turns = wrong
+    b.q["J3"] = 0.0
+    try:
+        e.calib59.start(False)
+        failed = False
+    except Exception as exc:
+        failed = "限位回读不符" in str(exc)
+    check("s61_1_1_step0_fail", failed and not e.calib59.step0_done()
+          and e.calib59.active(), f"failed={failed} step0={e.calib59.step0_done()}")
+    # 页面看得到“重做第 0 步”
+    src = (Path(__file__).resolve().parent.parent / "web" / "app.js").read_text(encoding="utf-8")
+    check("s61_1_1_redo_button_in_page", "m59-redo0" in src and "重做第 0 步" in src)
+    b.motors["J3"].pos_limits_turns = orig
+    r = e.calib59.start(False, restart=True)
+    check("s61_1_1_redo_ok", r.get("ok") and e.calib59.step0_done(),
+          f"ok={r.get('ok')} step0={e.calib59.step0_done()}")
+    e.disconnect()
+
+
+def s61_1_3_gate_paths() -> None:
+    print("\n== 61.1 第 3 条：绕过门槛的两条路 ==")
+    e, b = setup()
+    # 第 6 步存结果：没记零、没方向都对了 → 拒
+    try:
+        e.calib59.save_results(fake_meas(), fake_limits())
+        save_rej = False
+    except Exception as exc:
+        save_rej = "记零" in str(exc) or "方向" in str(exc)
+    check("s61_1_3_save_without_zero_rejected", save_rej, "没记零应拒")
+    # 第 9 步：第 7 步没写成功 → 拒
+    e.calib59._require_directions = lambda: None
+    e.calib59._require_direction_ok = lambda: None
+    e.calib59.save_results(fake_meas(), fake_limits())
+    for n, v in {"J1": -90.0, "J2": 86.0, "J3": 4.0, "J4": 90.0, "J5": 0.0, "J6": 0.0}.items():
+        b.q[n] = v
+    e.calib59.park_read = lambda force=False: {"ok": True, "saved": True, "q": [0] * 6, "h": 156.0}
+    try:
+        e.calib59.check_zero(True)
+        zero_rej = False
+    except Exception as exc:
+        zero_rej = "第 7 步" in str(exc)
+    check("s61_1_3_check_without_write_rejected", zero_rej, "没写限位应拒")
+    e.disconnect()
+
+
+def s61_1_4_boot_id() -> None:
+    print("\n== 61.1 第 4 条：执行器重启后第 9 步重连一次能过 ==")
+    e, b = setup()
+    mark_all_done(e)
+    do_write_limits(e, b)
+    for n, v in {"J1": -90.0, "J2": 86.0, "J3": 4.0, "J4": 90.0, "J5": 0.0, "J6": 0.0}.items():
+        b.q[n] = v
+    e.calib59.park_read(force=True)
+    old_boot = e.boot_id
+    e.boot_id = "restarted-boot"
+    e.disconnect()
+    e.connect("mock")
+    nb = e.bus
+    nb.enabled = False
+    nb.startup_done = False
+    for n, v in {"J1": -90.0, "J2": 86.0, "J3": 4.0, "J4": 90.0, "J5": 0.0, "J6": 0.0}.items():
+        nb.q[n] = v
+    r = e.calib59.check_zero(True)
+    check("s61_1_4_restart_check", r.get("ok") is True, f"ok={r.get('ok')} msg={r.get('msg')}")
+    e.disconnect()
+
+
+def s61_1_5_connect_guard() -> None:
+    print("\n== 61.1 第 5 条：使能着的时候 /api/connect 被拒 ==")
+    H.wipe_calibration()
+    e = H.mk_exec()
+    e.connect("mock")
+    b = e.bus
+    b.enabled = False
+    b.startup_done = False
+    srv = H._Srv(e)
+    try:
+        srv.post("/api/calib/m59/start", {"j2_6a": False})
+        srv.post("/api/calib/m59/enable", {"confirmed_supported": True})
+        r = srv.post("/api/connect", {"mode": "mock"})
+        check("s61_1_5_connect_refused", r.get("status") != 200
+              and "使能保持" in (r.get("error") or ""),
+              f"r={r}")
+    finally:
+        srv.close()
+        e.disconnect()
+
+
+def s61_1_7_jog_target() -> None:
+    print("\n== 61.1 第 7 条：target 只接受 0 ==")
+    e, b = setup()
+    e.calib59.record_zero("J1")
+    time.sleep(1.35)
+    try:
+        e.calib59.jog("J1", target=5.0)
+        rej = False
+    except Exception as exc:
+        rej = "只接受 0" in str(exc)
+    check("s61_1_7_target_only_zero", rej, "target=5 应拒")
+    r = e.calib59.jog("J1", target=0)
+    check("s61_1_7_target_zero_ok", r.get("ok"), f"r={r}")
+    e.disconnect()
+
+
+def s61_1_3_zero_sign_invalidates() -> None:
+    print("\n== 61.1 第 3 条：记零/改 sign 以后第 7、8 步结果作废 ==")
+    e, b = setup()
+    mark_all_done(e)
+    do_write_limits(e, b)
+    for n, v in {"J1": -90.0, "J2": 86.0, "J3": 4.0, "J4": 90.0, "J5": 0.0, "J6": 0.0}.items():
+        b.q[n] = v
+    e.calib59.park_read(force=True)
+    e.calib59.set_sign("J6", -1, clear_measured=True)
+    m = e.calib59._block()
+    check("s61_1_3_zero_sign_clears_results",
+          not m.get("write_limits_ok") and not (m.get("park_result") or {}).get("saved")
+          and "从第 5 步重测" in (m.get("write_limits_invalid_note") or ""),
+          f"write_ok={m.get('write_limits_ok')} park={m.get('park_result')} note={m.get('write_limits_invalid_note')}")
+    e.disconnect()
+
+
+def s61_1_7_measure_lost() -> None:
+    print("\n== 61.1 第 7 条：测限位时连续 0.5 s 读不到就停 ==")
+    e, b = setup()
+    ready_measure(e, b)
+    old = C.MEASURE_TARGET["J5"]
+    C.MEASURE_TARGET["J5"] = 20.0
+    # mock 的 delay_rounds 对 (J5, R_POSITION) 才生效，读位置时才丢。
+    from arm.mock import R_POSITION as _RP
+    try:
+        # 走 _move_measure 真路径：先读到一个可信值，再让 J5 连续 0.5 s 读不到。
+        calls = {"n": 0}
+        orig_states = e.calib59._read_states
+        def states_losing():
+            st = orig_states()
+            calls["n"] += 1
+            if calls["n"] > 2 and st.get("J5") is not None:
+                st["J5"].pos_invalid = True
+            return st
+        e.calib59._read_states = states_losing
+        t0 = time.time()
+        r = e.calib59._move_measure("J5", 20.0, e.calib59._stop)
+        dt = time.time() - t0
+        check("s61_1_7_measure_lost_aborts",
+              r.get("stopped") and "超过 0.5 s" in str(r.get("reason") or "")
+              and dt < 5.0,
+              f"dt={dt:.1f} r={r}")
+    finally:
+        try:
+            e.calib59._read_states = orig_states
+        except Exception:  # noqa: BLE001
+            pass
+        C.MEASURE_TARGET["J5"] = old
+        b.delay_rounds.pop(("J5", _RP), None)
+    e.disconnect()
+
+
+def s61_1_7_stop_no_hold_when_off() -> None:
+    print("\n== 61.1 第 7 条：startup_done 假时按停不调 hold_all ==")
+    H.wipe_calibration()
+    e = H.mk_exec()
+    e.connect("mock")
+    b = e.bus
+    b.enabled = False
+    b.startup_done = False
+    calls = {"n": 0}
+    orig = b.hold_all
+    def hold():
+        calls["n"] += 1
+        return orig()
+    b.hold_all = hold
+    # 标定模式活跃但第 0 步刚设（active 真、startup_done 假）
+    e.calib59.start(False)
+    e.stop_all("自检测按停")
+    check("s61_1_7_stop_no_hold_when_off", calls["n"] == 0, f"hold_calls={calls['n']}")
+    e.disconnect()
+
+
 def main() -> int:
     print(f"59 自检：ARM={cfgmod.machine()}")
     if not calibration.metal():
@@ -784,6 +992,14 @@ def main() -> int:
     s60_2_calib_mode_eeprom_check()
     s60_2_3_hold_clear()
     s60_2_5_stall_error()
+    s61_1_1_step0_fail_redo()
+    s61_1_3_gate_paths()
+    s61_1_4_boot_id()
+    s61_1_5_connect_guard()
+    s61_1_7_jog_target()
+    s61_1_3_zero_sign_invalidates()
+    s61_1_7_measure_lost()
+    s61_1_7_stop_no_hold_when_off()
     if H.FAILS:
         print("\nFAILED:", len(H.FAILS))
         for f in H.FAILS:

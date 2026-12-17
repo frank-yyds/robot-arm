@@ -181,6 +181,9 @@ class Executor:
         self.calib59 = Calib59(self)
         # 60.1 第 10 条：第 8 步以后要看到总线断开重连过，才允许核零点。
         self.connect_seq = 0
+        # 61.1 第 4 条：执行器每次启动一个编号；第 8 步把它记进配置，执行器重启
+        # 以后看到编号不同，即使还没点“重新连接”也算断过电重上电。
+        self.boot_id = uuid.uuid4().hex[:16]
         self.drag_active = False
         self.measurements: list[dict] = []
         self._measure_path = self.runs_dir / "measure.csv"
@@ -610,7 +613,8 @@ class Executor:
                 self.calib.abort(reason=reason)
             except Exception:  # noqa: BLE001
                 pass
-        # 59.2：标定模式按停 = 原地保持（不失能）
+        # 59.2：标定模式按停 = 原地保持（不失能）。61.1 第 7 条：startup_done 是假
+        # （第 0、7 步搁架上的零扭矩那一步）不调 hold_all，和基础 stop_all 一致。
         if getattr(self, "calib59", None) is not None and self.calib59.active():
             try:
                 self.calib59.on_stop(reason)
@@ -5945,6 +5949,9 @@ class Handler(BaseHTTPRequestHandler):
                     str(body.get("joint") or ""), bool(body.get("confirmed"))))
             if p == "/api/hold_failure/clear":
                 EXEC.require_control(body)
+                # 61.2 第 1 条：只在标定模式里能用；正常模式照旧走 recover/强制继续。
+                if not calibration.metal() or not EXEC.calib59.active():
+                    raise MotionError("“继续保持”只在标定模式里能用；正常模式请用恢复/强制继续")
                 return self._json(200, EXEC.hold_failure_clear_by_read())
             if p == "/api/limits/write":
                 EXEC.require_control(body)
@@ -6095,6 +6102,13 @@ class Handler(BaseHTTPRequestHandler):
                     raise MotionError("正在运动/停机流程/预演，先按停再重连")
                 if EXEC.drag_active:
                     raise MotionError("零扭矩拖动中，先锁定保持")
+                # 61.1 第 5 条：标定模式里臂还在使能保持时不能重连（总线关掉、电机
+                # 还在保持，startup_done 变假，保持守护和点动都停了）。
+                if (calibration.metal() and getattr(EXEC, "calib59", None) is not None
+                        and EXEC.calib59.active()
+                        and getattr(EXEC.bus, "startup_done", False)):
+                    raise MotionError(
+                        "臂还在使能保持里，先扶住臂点“全部失能”，再重新连接")
                 r = EXEC.connect(body.get("mode", "mock"),
                                  body.get("ip") or EXEC.ecb_ip,
                                  int(body.get("port") or EXEC.ecb_port))

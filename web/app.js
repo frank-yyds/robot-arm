@@ -4,7 +4,7 @@ import { TransformControls } from './vendor/TransformControls.js';
 import { nonBlockingConfirm, nbAlert, nbPrompt, spaceMeansStop, isTypingTarget } from './dialog.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
-const WEB_VERSION = '2026-12-16.60';
+const WEB_VERSION = '2026-12-17.61';
 const webverEl = document.getElementById('pill-webver');
 if (webverEl) webverEl.textContent = `网页 v${WEB_VERSION}`;
 
@@ -2407,6 +2407,7 @@ $('calib-body').addEventListener('click', (e) => {
   }
   if (tid === 'm59-start') { calib59Start(); return; }
   if (tid === 'm59-restart') { calib59Restart(); return; }
+  if (tid === 'm59-redo0') { calib59Redo0(); return; }
   if (tid === 'm59-enable') { calib59Enable(); return; }
   if (tid === 'm59-signs-ok') { calib59Call('/api/calib/m59/signs_ok', {}, '方向都对了'); return; }
   if (tid === 'm59-results-save') { calib59SaveResults(true); return; }
@@ -2617,6 +2618,7 @@ function calib59Signature(c) {
     zero_check: c.zero_check, done_at: c.done_at, idle_reminder: c.idle_reminder,
     hold_failure: !!(STATE && STATE.hold_failure),
     connected: !!(STATE && STATE.connected),
+    enabling: M59_ENABLING,
     snap: Object.keys(c.snapshot_params || {}), readonly: READONLY,
   });
 }
@@ -2767,6 +2769,10 @@ function renderCalib59(c) {
       ${hf ? '<button class="btn" id="m59-hold-clear">继续保持（读六颗，都可信才清）</button>' : ''}
       ${hf ? `<span class="m59-holdmsg">${hf.msg || '保持失效'}</span>` : ''}
     </div>
+    ${!c.step0_done ? `<div class="calib-note warn" style="margin-top:6px">
+      第 0 步没做完（快照不到六颗）。<button class="btn primary" id="m59-redo0" ${dis}>重做第 0 步</button>
+      <button class="btn danger" id="m59-restart" ${dis}>重新标定（清掉结果）</button>
+    </div>` : `<div style="margin-top:6px"><button class="btn danger" id="m59-restart" ${dis}>重新标定（清掉结果）</button></div>`}
     <div id="m59-big" class="m59-big ${M59_BIG.cls}">
       ${M59_BIG.text ? `<b>${M59_BIG.text}</b>` : ''}
       ${M59_BIG.detail ? `<div class="muted">${M59_BIG.detail}</div>` : ''}
@@ -2789,7 +2795,7 @@ function renderCalib59(c) {
     <div class="m59-section">
       <b>第 1 步：立直、使能</b>
       <label style="margin-left:8px"><input type="checkbox" id="m59-power-cycle"> 已经断电重上电</label>
-      <button class="btn primary" id="m59-enable" style="margin-left:8px" ${(!busy && !READONLY && !c.enabled && c.step0_done) ? '' : 'disabled'}>${c.enabled ? '已使能（灰）' : '5 秒后使能'}</button>
+      <button class="btn primary" id="m59-enable" style="margin-left:8px" ${(!busy && !READONLY && !c.enabled && c.step0_done && !M59_ENABLING && !M59_COUNTDOWN) ? '' : 'disabled'}>${c.enabled ? '已使能（灰）' : (M59_ENABLING ? '正在使能…' : (M59_COUNTDOWN ? '取消' : '5 秒后使能'))}</button>
       <span class="muted">${c.enabled ? '· 当前已使能保持' : (c.step0_done ? '· 当前未使能' : '· 先做完第 0 步')}</span>
     </div>
     <div class="m59-section">
@@ -2843,7 +2849,7 @@ function renderCalib59(c) {
     <div class="m59-section">
       <b>第 9 步：断电重上电，核零点</b>
       <div class="muted" style="margin-top:4px">拉空开断电 ≥10 s、上电以后点“重新连接”；再勾下面这一项。</div>
-      <button class="btn" id="m59-reconnect" ${READONLY ? 'disabled' : ''}>重新连接（断电后）</button>
+      <button class="btn" id="m59-reconnect" ${(READONLY || c.enabled || busy || !(pr && pr.saved)) ? 'disabled' : ''}>重新连接（断电后）</button>
       <label style="margin-left:8px"><input type="checkbox" id="m59-power-cycle-9"> 已经拉空开断电 ≥10 s 再上电</label>
       <button class="btn primary" id="m59-check-zero" ${(busy || READONLY || !(pr && pr.saved)) ? 'disabled' : ''}>核零点</button>
       ${zero ? `<div class="muted" style="margin-top:4px">${zero.ok ? '过' : '不过'}：最大差 ${zero.max_diff_deg}°（≤2°）</div>` : ''}
@@ -2895,9 +2901,19 @@ async function calib59Restart() {
   await calib59Call('/api/calib/m59/start', { j2_6a: j2, restart: true }, '重新标定');
 }
 
+async function calib59Redo0() {
+  if (READONLY) return;
+  if (!await nonBlockingConfirm(
+    '重做第 0 步？\n\n会清掉没做完的快照，重新零扭矩逐颗读参数、\n' +
+    '把 EEPROM 限位改成当前读数 ±300°。臂要还在搁架上、全部失能。')) return;
+  const j2 = !!(document.getElementById('m59-j2-6a') || {}).checked;
+  await calib59Call('/api/calib/m59/start', { j2_6a: j2, restart: true }, '重做第 0 步');
+}
+
 async function calib59Enable() {
   if (READONLY) return;
   if (M59_COUNTDOWN) { m59CancelCountdown(); return; }
+  if (M59_ENABLING) return;
   const pc = !!(document.getElementById('m59-power-cycle') || {}).checked;
   const btn = document.getElementById('m59-enable');
   const token = ++M59_COUNT_TOKEN;
@@ -2914,7 +2930,8 @@ async function calib59Enable() {
     if (token !== M59_COUNT_TOKEN) return;
     if (btn) { btn.textContent = '正在使能…'; btn.disabled = true; }
     M59_ENABLING = true;
-    m59SetBig('正在使能，扶住手腕别松手', '', '六颗保持以前别松手');
+    M59_BIG = { text: '正在使能，扶住手腕别松手', cls: '', detail: '六颗保持以前别松手' };
+    m59SetBig(M59_BIG.text, '', M59_BIG.detail);
     const ticker = setInterval(() => { if (M59_ENABLING) beepCalib(660, 0.06, 0.06); }, 500);
     let r;
     try {
@@ -2935,16 +2952,22 @@ async function calib59Enable() {
       throw new Error((r && r.msg) || '后端没有返回成功');
     }
   } catch (e) {
-    if (token === M59_COUNT_TOKEN) {
-      M59_COUNTDOWN = false;
-      for (let i = 0; i < 3; i++) beepCalib(220, 0.16, 0.18);
-      m59SetBig('没使能上，扶住别松手', 'bad', e.message || '使能失败');
-      log('标定模式使能失败：' + (e.message || e), 'b');
+    // 61.1 第 6 条：失败三声低音间隔 0.3 s；不管中途点过什么都要响、要大字。
+    M59_COUNTDOWN = false;
+    for (let i = 0; i < 3; i++) {
+      setTimeout(() => beepCalib(220, 0.16, 0.18), i * 300);
     }
+    m59SetBig('没使能上，扶住别松手', 'bad', e.message || '使能失败');
+    log('标定模式使能失败：' + (e.message || e), 'b');
+    M59_BIG = { text: '没使能上，扶住别松手', cls: 'bad', detail: e.message || '使能失败' };
   } finally {
-    if (token === M59_COUNT_TOKEN) {
-      M59_COUNTDOWN = false;
-      if (btn) { btn.textContent = succeeded ? '已使能' : '5 秒后使能'; btn.disabled = succeeded; }
+    M59_COUNTDOWN = false;
+    M59_ENABLING = false;
+    if (token === M59_COUNT_TOKEN || succeeded) {
+      if (btn) {
+        btn.textContent = succeeded ? '已使能' : '5 秒后使能';
+        btn.disabled = succeeded;
+      }
     }
   }
 }
@@ -3443,12 +3466,7 @@ document.getElementById('btn-hold-disable')?.addEventListener('click', async () 
   } catch (e) { log(`单颗失能失败：${e.message || e}`, 'b'); }
 });
 
-document.getElementById('btn-hold-clear')?.addEventListener('click', async () => {
-  if (!await nonBlockingConfirm(
-    '继续保持（清掉保持失效）？\n\n执行器会读一次六颗，六颗读数都可信才清；\n' +
-    '读数异常会拒绝，臂不会被重新使能。')) return;
-  try {
-    const r = await apiPost('/api/hold_failure/clear', {});
+
     log(r.msg || '已继续保持', 'g');
   } catch (e) { log('继续保持失败：' + (e.message || e), 'b'); }
 });

@@ -54,6 +54,7 @@ STALL_DEG = 0.2
 ZERO_CHECK_TOL_DEG = 2.0
 ENABLE_STOP_GUARD_S = 6.0
 STALL_ERROR = 0x0004
+MEASURE_LOST_ABORT_S = 0.5
 
 
 def _now() -> str:
@@ -88,6 +89,7 @@ class Calib59:
         self._tested: set[str] = set()
         self._last_hold_at = 0.0
         self._last_stop_at = 0.0
+        self._disable_req = False
         self._zero_scene_key = None
         self._zero_scene = None
         self._zero_check_results: dict | None = None
@@ -269,6 +271,38 @@ class Calib59:
                 "第 0 步还没做完（快照里没有六颗回读）：先点“开始标定”做完第 0 步")
         return b
 
+    def step0_done(self) -> bool:
+        b = self._block()
+        snaps = b.get("snapshot") or {}
+        return all(bool((snaps.get(n) or {}).get("eeprom_limits_readback_turns"))
+                   for n in JOINTS)
+
+    def _require_direction_ok(self) -> None:
+        b = self._block()
+        if not b.get("signs_confirmed"):
+            raise Calib59Error("第 4 步“方向都对了”还没点过")
+        dt = b.get("direction_tests") or {}
+        zeroed = b.get("zeroed") or {}
+        bad = [n for n in JOINTS
+               if not zeroed.get(n)
+               or not ((dt.get(n) or {}).get("plus")
+                       and (dt.get(n) or {}).get("minus"))]
+        if bad:
+            raise Calib59Error("记零/方向点动不齐：" + "、".join(bad))
+        if any((b.get("sign_checked") or {}).get(n) is False for n in JOINTS):
+            raise Calib59Error("有 sign 改过以后还没重新确认方向")
+
+    def _invalidate_after_zero_sign(self, m: dict, n: str) -> None:
+        """61.1 第 3 条：记零/改 sign 以后，第 6–8 步的结果一起作废。"""
+        m["write_limits_ok"] = False
+        m["park_result"] = None
+        m["park_connect_id"] = None
+        m["park_saved_connect_seq"] = None
+        m["park_saved_at"] = None
+        m["eeprom_readback"] = {}
+        m["write_limits_invalid_note"] = (
+            f"{n} 改过，从第 5 步重测这一颗，第 6–8 步重做")
+
     def _require_directions(self) -> dict:
         b = self._block()
         zeroed = b.get("zeroed") or {}
@@ -284,7 +318,7 @@ class Calib59:
                 "还没六颗都点过 +10° 和 −10°：" + "、".join(d_bad))
         return b
 
-    def _require_powered_off(self, what: str) -> None:
+    def _power_on_joints(self) -> list[str]:
         on = []
         for n in JOINTS:
             try:
@@ -293,6 +327,18 @@ class Calib59:
                 pw = None
             if pw == 1:
                 on.append(n)
+        return on
+
+    def _all_powered_off(self, why_prefix: str = "") -> bool:
+        on = self._power_on_joints()
+        if on:
+            self._stamp_msg((why_prefix + "：" if why_prefix else "")
+                            + "还在保持：" + "、".join(on) + "，先扶住臂点“全部失能”")
+            return False
+        return True
+
+    def _require_powered_off(self, what: str) -> None:
+        on = self._power_on_joints()
         if on:
             raise Calib59Error(
                 "还有 " + "、".join(on) + " 在保持：" + what
@@ -537,7 +583,8 @@ class Calib59:
         except Exception:  # noqa: BLE001
             pw = None
         if pw == 1:
-            return True, ""
+            # 61.1 第 7 条：电源 1 不是“成功”，是这颗还在保持：拒绝。
+            return False, f"{name} 还在保持（电源回读 1）：先扶住臂点“全部失能”"
         try:
             m.set_mode(MODE_CURRENT)
             m.set_current_a(0.0)
@@ -581,6 +628,8 @@ class Calib59:
         """
         if getattr(self.ex.bus, "startup_done", False):
             raise Calib59Error("读位置前要先全部失能、放到搁架上")
+        if self._stop.is_set():
+            raise Calib59Error("已按停：不再往下读")
         ok, why = self._enable_zero(name)
         if not ok:
             raise Calib59Error(why)
@@ -653,10 +702,18 @@ class Calib59:
         self._validate_calib_on()
         bus = self.ex.bus
         b0 = self._block()
-        if b0.get("active") and not restart:
+        # 61.1 第 1 条：第 0 步没做完（快照不到六颗）时，start() 允许直接重来。
+        step0_failed = not self.step0_done()
+        if restart and b0.get("active") and step0_failed:
+            # 重做第 0 步不用再确认，直接清掉半截的快照重新做。
+            restart = True
+        if b0.get("active") and not restart and not step0_failed:
             raise Calib59Error("正在标定中：先按第 0–9 步做完")
         if b0.get("done_at") and not restart:
             raise Calib59Error("已经标定过：要重标先点“重新标定”（会清掉标定结果）")
+        # 已经有六颗快照、正在标定中：要重来必须显式 restart（页面“重新标定”）。
+        if b0.get("active") and self.step0_done() and not restart:
+            raise Calib59Error("正在标定中：先按第 0–9 步做完（要重来点“重新标定”）")
         if getattr(bus, "startup_done", False):
             raise Calib59Error("臂还在使能保持里：先把六颗全部失能，放到搁架上再开始")
         # 有任一颗明确使能着就拒绝
@@ -677,7 +734,9 @@ class Calib59:
             self._busy = True
             self.action = "start"
             self._stop.clear()
+            self._thread = threading.current_thread()
         try:
+            self._disable_req = False
             self._backup("59_start")
             raw = self._raw()
             blk = raw.setdefault("calibration", {})
@@ -714,6 +773,13 @@ class Calib59:
             snaps: dict[str, dict] = {}
             rows = []
             for n in JOINTS:
+                # 61.1 第 7 条：第 0 步每颗之间看一下停；按停/全部失能以后不再往下写。
+                if self._stop.is_set():
+                    raise Calib59Error("已按停：第 0 步不再往下写")
+                if self._disable_req:
+                    raise Calib59Error("已经点过全部失能：第 0 步不再往下写")
+                if not self._all_powered_off(why_prefix="第 0 步"):
+                    raise Calib59Error("有电机还在保持：第 0 步不再往下写")
                 ok, why = self._enable_zero(n)
                 if not ok:
                     raise Calib59Error(why)
@@ -790,6 +856,8 @@ class Calib59:
             with self.lock:
                 self._busy = False
                 self.action = ""
+                if self._thread is threading.current_thread():
+                    self._thread = None
 
     # ------------------------------------------------------------ 第 1 步之后
     def note_enabled(self) -> None:
@@ -855,15 +923,14 @@ class Calib59:
         is_return = False
         mark_dir = 0
         if target is not None:
-            if abs(float(target)) <= 1e-9:
-                if not zeroed:
-                    raise Calib59Error(f"{n} 还没记零：“回 0”在记零以前是灰的")
-                qt = 0.0
-                speed = JOG_RETURN_SPEED
-                is_return = True
-            else:
-                qt = float(target)
-                speed = JOG_SPEED
+            if abs(float(target)) > 1e-9:
+                # 61.1 第 7 条：target 只接受 0（“回 0”），别的值一律拒绝。
+                raise Calib59Error("标定点动的 target 只接受 0（“回 0”）；要转角度请用 delta")
+            if not zeroed:
+                raise Calib59Error(f"{n} 还没记零：“回 0”在记零以前是灰的")
+            qt = 0.0
+            speed = JOG_RETURN_SPEED
+            is_return = True
         else:
             if delta is None:
                 raise Calib59Error("点动要给 delta 或 target")
@@ -1080,6 +1147,7 @@ class Calib59:
     def record_zero(self, joint: str, clear_measured: bool = False) -> dict:
         self._validate_calib_on()
         self._require_active()
+        self._stop.clear()
         if self._busy or self.moving:
             raise Calib59Error("正在忙（点动/测限位），先等或按停")
         if not getattr(self.ex.bus, "startup_done", False):
@@ -1113,6 +1181,7 @@ class Calib59:
         dt[n] = {"plus": False, "minus": False}
         m["direction_tests"] = dt
         self._clear_joint_measurement(m, n)
+        self._invalidate_after_zero_sign(m, n)
         z = dict(m.get("zero") or {})
         z[n] = {"raw_deg": round(float(raw0) * DEG_PER_MOTOR_TURN, 4),
                 "sign": sign, "offset_deg": round(off, 6), "at": _now()}
@@ -1132,6 +1201,7 @@ class Calib59:
                  clear_measured: bool = False) -> dict:
         self._validate_calib_on()
         self._require_active()
+        self._stop.clear()
         if self._busy or self.moving:
             raise Calib59Error("正在忙（点动/测限位），先等或按停")
         n = str(joint or "").upper()
@@ -1174,6 +1244,7 @@ class Calib59:
         dt[n] = {"plus": False, "minus": False}
         m["direction_tests"] = dt
         self._clear_joint_measurement(m, n)
+        self._invalidate_after_zero_sign(m, n)
         hist = list(m.get("sign_changes") or [])
         hist.append({"joint": n, "from": old, "to": int(sign), "at": _now()})
         m["sign_changes"] = hist[-30:]
@@ -1272,16 +1343,17 @@ class Calib59:
                     self._stamp_msg(
                         f"{n} 没碰到挡块（往{label_cn}方向），看一下挡块；这一头不记")
                     no_contact = True
-                # 60.1 第 1 条：每个方向测完，先 J3 回 0、J2 回 0，再做下一个方向的预定位。
+                # 61.1 第 2 条（PC 改正 60.1 第 1 条）：J2 先回 0（J3 还在 ∓90°），
+                # 再 J3 回 0，前臂一直朝上/朝后，J2 省劲。每一步照旧判结果。
+                r0 = self._move_measure(n, 0.0, self._stop)
+                if r0.get("stopped") or r0.get("contact") or not r0.get("reached"):
+                    raise Calib59Error(
+                        f"{n} 回 0 没到位：" + str(r0.get("reason") or r0))
                 if n == "J2":
                     rz = self._move_measure("J3", 0.0, self._stop)
                     if rz.get("stopped") or rz.get("contact") or not rz.get("reached"):
                         raise Calib59Error(
                             "J3 回 0 没到位：" + str(rz.get("reason") or rz))
-                r0 = self._move_measure(n, 0.0, self._stop)
-                if r0.get("stopped") or r0.get("contact") or not r0.get("reached"):
-                    raise Calib59Error(
-                        f"{n} 回 0 没到位：" + str(r0.get("reason") or r0))
                 if no_contact:
                     break
             self._store_measure(n, res)
@@ -1336,6 +1408,7 @@ class Calib59:
         hist: list[tuple[float, float]] = []
         timeout = abs(target_q - q0) / max(MEASURE_SPEED, 1.0) + 3.0
         last_good = q0
+        last_q_t = time.monotonic()
         while True:
             if stop.is_set() or self._stop.is_set():
                 return {"stopped": True, "reason": "已按停"}
@@ -1359,8 +1432,18 @@ class Calib59:
                     self._stamp_msg(msg)
                     return {"stopped": True, "reason": msg}
             q = self._state_q(states, n)
-            if q is not None:
+            if q is None:
+                # 61.1 第 7 条：正在测的这一颗连续 0.5 s 读不到就停；最后可信读数
+                # 不能是几十秒以前的——停时把目标退回最后一次可信读数。
+                if now - last_q_t >= MEASURE_LOST_ABORT_S:
+                    self._hold_measure_last(n, last_good)
+                    msg = (f"{n} 测限位时读不到位置超过 {MEASURE_LOST_ABORT_S:g} s，"
+                           "已原地保持")
+                    self._stamp_msg(msg)
+                    return {"stopped": True, "reason": msg}
+            else:
                 last_good = q
+                last_q_t = now
                 if abs(q - target_q) <= MEASURE_TOL_DEG:
                     return {"reached": True, "contact": False, "angle": q,
                             "current": None, "last_q": q}
@@ -1496,6 +1579,9 @@ class Calib59:
                      limits: dict | None = None) -> dict:
         self._require_active()
         b = self._block()
+        # 61.1 第 3 条：第 6 步“存结果”也要六颗都记过零、方向都对了点过。
+        self._require_directions()
+        self._require_direction_ok()
         if measurements is None:
             measurements = b.get("measurements") or {}
         if limits is not None:
@@ -1547,6 +1633,7 @@ class Calib59:
     def write_limits(self, on_shelf: bool = False, j2_6a: bool | None = None) -> dict:
         self._validate_calib_on()
         self._require_active()
+        self._stop.clear()
         bus = self.ex.bus
         if not on_shelf:
             raise Calib59Error("先让臂在搁架上（点“臂在搁架上”）才能写限位")
@@ -1567,8 +1654,16 @@ class Calib59:
             self._busy = True
             self.action = "write_limits"
         rows = []
+        self._disable_req = False
         try:
             for n in JOINTS:
+                # 61.1 第 7 条：第 7 步每颗之间看一下停；按停/全部失能以后不再往下写。
+                if self._stop.is_set():
+                    raise Calib59Error("已按停：第 7 步不再往下写")
+                if self._disable_req:
+                    raise Calib59Error("已经点过全部失能：第 7 步不再往下写")
+                if not self._all_powered_off("第 7 步"):
+                    raise Calib59Error("有电机还在保持：第 7 步不再往下写")
                 m = self._motors()[n]
                 c = self._cfg()[n]
                 lo, hi = lims[n]["eeprom"]
@@ -1671,6 +1766,7 @@ class Calib59:
     # ------------------------------------------------------------ 第 8 步：读搁架位置
     def park_read(self, force: bool = False) -> dict:
         self._require_active()
+        self._stop.clear()
         if getattr(self.ex.bus, "startup_done", False):
             raise Calib59Error("读搁架位置前要先全部失能、放回搁架")
         b0 = self._block()
@@ -1753,6 +1849,7 @@ class Calib59:
             pass
         m59["park_result"]["saved"] = True
         m59["park_saved_connect_seq"] = int(getattr(self.ex, "connect_seq", 0))
+        m59["park_connect_id"] = getattr(self.ex, "boot_id", "")
         m59["park_saved_at"] = _now()
         blk["m59"] = m59
         self._save(raw, "59 存搁架位置")
@@ -1764,7 +1861,12 @@ class Calib59:
     # ------------------------------------------------------------ 第 9 步：核零点
     def check_zero(self, power_cycle_confirmed: bool = False) -> dict:
         self._require_active()
+        self._stop.clear()
         b = self._block()
+        if not b.get("write_limits_ok"):
+            raise Calib59Error("第 7 步六颗限位还没写成功并回读对上：先重做第 7 步")
+        self._require_directions()
+        self._require_direction_ok()
         pr = b.get("park_result") or {}
         if not pr.get("saved"):
             raise Calib59Error("搁架位置还没存（第 8 步）：先存了再核零点")
@@ -1776,7 +1878,9 @@ class Calib59:
         saved_seq = b.get("park_saved_connect_seq")
         if saved_seq is None:
             raise Calib59Error("第 8 步以后没有看到总线断开重连：先断电重上电、重新连接")
-        if int(getattr(self.ex, "connect_seq", 0)) <= int(saved_seq):
+        same_boot = (str(getattr(self.ex, "boot_id", "") or "")
+                     == str(b.get("park_connect_id") or ""))
+        if same_boot and int(getattr(self.ex, "connect_seq", 0)) <= int(saved_seq):
             raise Calib59Error(
                 "第 8 步以后没有看到总线断开重连：先拉空开断电 ≥10 s、"
                 "上电并重新连接，再核零点")
@@ -1832,6 +1936,7 @@ class Calib59:
 
     def stop_for_disable(self, timeout: float = 2.0) -> None:
         """60.1 第 14 条：全部失能前先让标定线程停下来。"""
+        self._disable_req = True
         self._stop.set()
         th = self._thread
         if th is not None and th.is_alive() and th is not threading.current_thread():

@@ -69,18 +69,23 @@ for f in "${PROGS[@]}"; do
   # （自检要么只读、要么把配置复制到临时目录再跑）。
   # 52.5 第 8 条：timeout 真的生效——优先用 timeout(1)，没有就用 python 的看门狗
   rm -f "$outfile"
+  EXTRA=""
+  # 61.2 第 2 条：task22_offline 完整扫描默认 3°/s 跑 5–6 分钟；runner 里加 --quick
+  # （30°/s），仍走真路径、只缩短采集时间。
+  if [ "$f" = "task22_offline.py" ] && [ "$ARM" = "old" ]; then EXTRA="--quick"; fi
   if command -v timeout >/dev/null 2>&1; then
-    ARM_CONFIG="$ARM" ARM_SELFCHECK=1 timeout -k 10 "$tmo" python3 -u "tools/$f" > "$outfile" 2>&1
+    ARM_CONFIG="$ARM" ARM_SELFCHECK=1 timeout -k 10 "$tmo" python3 -u "tools/$f" $EXTRA > "$outfile" 2>&1
     rc=$?
   elif command -v gtimeout >/dev/null 2>&1; then
-    ARM_CONFIG="$ARM" ARM_SELFCHECK=1 gtimeout -k 10 "$tmo" python3 -u "tools/$f" > "$outfile" 2>&1
+    ARM_CONFIG="$ARM" ARM_SELFCHECK=1 gtimeout -k 10 "$tmo" python3 -u "tools/$f" $EXTRA > "$outfile" 2>&1
     rc=$?
   else
     printf '%s\n%s\n' "$tmo" "tools/$f" > "$outfile._args"
-    ARM_CONFIG="$ARM" ARM_SELFCHECK=1 python3 -u - "$tmo" "tools/$f" > "$outfile" 2>&1 <<'PY'
+    ARM_CONFIG="$ARM" ARM_SELFCHECK=1 python3 -u - "$tmo" "tools/$f" $EXTRA > "$outfile" 2>&1 <<'PY'
 import os, subprocess, sys
 tmo, prog = float(sys.argv[1]), sys.argv[2]
-p = subprocess.Popen([sys.executable, "-u", prog], env=dict(os.environ))
+args = [sys.executable, "-u", prog] + sys.argv[3:]
+p = subprocess.Popen(args, env=dict(os.environ))
 try:
     rc = p.wait(timeout=tmo)
 except subprocess.TimeoutExpired:
