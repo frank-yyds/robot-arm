@@ -886,7 +886,7 @@ def s61_1_7_jog_target() -> None:
         rej = "只接受 0" in str(exc)
     check("s61_1_7_target_only_zero", rej, "target=5 应拒")
     r = e.calib59.jog("J1", target=0)
-    check("s61_1_7_target_zero_ok", r.get("ok"), f"r={r}")
+    check("s61_1_7_target_zero_ok", bool(r.get("ok")), f"ok={r.get('ok')} msg={r.get('msg')}")
     e.disconnect()
 
 
