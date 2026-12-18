@@ -289,8 +289,6 @@ class Calib59:
                        and (dt.get(n) or {}).get("minus"))]
         if bad:
             raise Calib59Error("记零/方向点动不齐：" + "、".join(bad))
-        if any((b.get("sign_checked") or {}).get(n) is False for n in JOINTS):
-            raise Calib59Error("有 sign 改过以后还没重新确认方向")
 
     def _invalidate_after_zero_sign(self, m: dict, n: str) -> None:
         """61.1 第 3 条：记零/改 sign 以后，第 6–8 步的结果一起作废。"""
@@ -755,8 +753,9 @@ class Calib59:
                         "zero_check_ok": False})
             for k in ("done_at", "zero_check", "eeprom_readback",
                       "park_saved_connect_seq", "park_saved_at",
-                      "eeprom_written_at", "signs_checked", "zero"):
+                      "eeprom_written_at", "signs_checked", "sign_checked", "zero"):
                 m59.pop(k, None)
+            m59["sign_checked"] = {n: False for n in JOINTS}
             blk["m59"] = m59
             blk["state"] = "calibrating"
             # 初始 sign 为空时按 +1 开始（第 4 步对方向时再改）
@@ -1147,7 +1146,6 @@ class Calib59:
     def record_zero(self, joint: str, clear_measured: bool = False) -> dict:
         self._validate_calib_on()
         self._require_active()
-        self._stop.clear()
         if self._busy or self.moving:
             raise Calib59Error("正在忙（点动/测限位），先等或按停")
         if not getattr(self.ex.bus, "startup_done", False):
@@ -1201,7 +1199,6 @@ class Calib59:
                  clear_measured: bool = False) -> dict:
         self._validate_calib_on()
         self._require_active()
-        self._stop.clear()
         if self._busy or self.moving:
             raise Calib59Error("正在忙（点动/测限位），先等或按停")
         n = str(joint or "").upper()
@@ -1633,7 +1630,6 @@ class Calib59:
     def write_limits(self, on_shelf: bool = False, j2_6a: bool | None = None) -> dict:
         self._validate_calib_on()
         self._require_active()
-        self._stop.clear()
         bus = self.ex.bus
         if not on_shelf:
             raise Calib59Error("先让臂在搁架上（点“臂在搁架上”）才能写限位")
@@ -1641,6 +1637,7 @@ class Calib59:
             raise Calib59Error("臂还在使能保持里（startup_done=True）：写限位要先全部失能、放回搁架")
         if self._busy or self.moving:
             raise Calib59Error("正在忙，先等或按停")
+        self._stop.clear()
         b = self._block()
         if int(b.get("step") or 0) < 6:
             raise Calib59Error("第 6 步结果还没存：先在第 6 步点“存结果”")
@@ -1766,13 +1763,15 @@ class Calib59:
     # ------------------------------------------------------------ 第 8 步：读搁架位置
     def park_read(self, force: bool = False) -> dict:
         self._require_active()
-        self._stop.clear()
         if getattr(self.ex.bus, "startup_done", False):
             raise Calib59Error("读搁架位置前要先全部失能、放回搁架")
         b0 = self._block()
         if not b0.get("write_limits_ok"):
             raise Calib59Error(
                 "第 7 步还没六颗都写成功并回读对上：不能读搁架位置")
+        if self._busy or self.moving:
+            raise Calib59Error("正在忙，先等或按停")
+        self._stop.clear()
         if int(b0.get("step") or 0) < 7:
             raise Calib59Error("第 7 步还没写完：不能读搁架位置")
         self._require_powered_off("读搁架位置")
@@ -1861,7 +1860,6 @@ class Calib59:
     # ------------------------------------------------------------ 第 9 步：核零点
     def check_zero(self, power_cycle_confirmed: bool = False) -> dict:
         self._require_active()
-        self._stop.clear()
         b = self._block()
         if not b.get("write_limits_ok"):
             raise Calib59Error("第 7 步六颗限位还没写成功并回读对上：先重做第 7 步")
@@ -1875,6 +1873,9 @@ class Calib59:
             raise Calib59Error("还没读/存搁架位置（第 8 步）")
         if not power_cycle_confirmed:
             raise Calib59Error("先勾“已经拉空开断电 ≥10 s 再上电”，再核零点")
+        if self._busy or self.moving:
+            raise Calib59Error("正在忙，先等或按停")
+        self._stop.clear()
         saved_seq = b.get("park_saved_connect_seq")
         if saved_seq is None:
             raise Calib59Error("第 8 步以后没有看到总线断开重连：先断电重上电、重新连接")
@@ -1924,7 +1925,11 @@ class Calib59:
         self._stop.set()
         self._last_stop_at = time.monotonic()
         try:
-            if self.moving or self._busy:
+            # 62.2 第 2 条：startup_done 是假（第 0、7 步搁架上的零扭矩那一步）
+            # 不调 hold_all，和基础 stop_all 一致；调用方（motion）自己停住。
+            if (self.moving or self._busy) and (
+                    self.ex.bus is not None
+                    and getattr(self.ex.bus, "startup_done", False)):
                 self._hold_all_now()
         except Exception:  # noqa: BLE001
             pass

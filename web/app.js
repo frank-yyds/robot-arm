@@ -4,7 +4,7 @@ import { TransformControls } from './vendor/TransformControls.js';
 import { nonBlockingConfirm, nbAlert, nbPrompt, spaceMeansStop, isTypingTarget } from './dialog.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
-const WEB_VERSION = '2026-12-17.61';
+const WEB_VERSION = '2026-12-18.62';
 const webverEl = document.getElementById('pill-webver');
 if (webverEl) webverEl.textContent = `网页 v${WEB_VERSION}`;
 
@@ -2795,7 +2795,7 @@ function renderCalib59(c) {
     <div class="m59-section">
       <b>第 1 步：立直、使能</b>
       <label style="margin-left:8px"><input type="checkbox" id="m59-power-cycle"> 已经断电重上电</label>
-      <button class="btn primary" id="m59-enable" style="margin-left:8px" ${(!busy && !READONLY && !c.enabled && c.step0_done && !M59_ENABLING && !M59_COUNTDOWN) ? '' : 'disabled'}>${c.enabled ? '已使能（灰）' : (M59_ENABLING ? '正在使能…' : (M59_COUNTDOWN ? '取消' : '5 秒后使能'))}</button>
+      <button class="btn primary" id="m59-enable" style="margin-left:8px" ${(!busy && !READONLY && !c.enabled && c.step0_done && !M59_ENABLING) ? '' : 'disabled'}>${c.enabled ? '已使能（灰）' : (M59_ENABLING ? '正在使能…' : (M59_COUNTDOWN ? '取消' : '5 秒后使能'))}</button>
       <span class="muted">${c.enabled ? '· 当前已使能保持' : (c.step0_done ? '· 当前未使能' : '· 先做完第 0 步')}</span>
     </div>
     <div class="m59-section">
@@ -3464,9 +3464,4 @@ document.getElementById('btn-hold-disable')?.addEventListener('click', async () 
     const r = await apiPost('/api/hold_failure/disable_joint', { joint: j, confirmed: true });
     log(r.msg || `${j} 已单颗失能`, 'b');
   } catch (e) { log(`单颗失能失败：${e.message || e}`, 'b'); }
-});
-
-
-    log(r.msg || '已继续保持', 'g');
-  } catch (e) { log('继续保持失败：' + (e.message || e), 'b'); }
 });

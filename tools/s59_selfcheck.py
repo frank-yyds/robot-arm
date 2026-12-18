@@ -978,6 +978,80 @@ def s61_1_7_stop_no_hold_when_off() -> None:
     e.disconnect()
 
 
+def s62_3_full_flow_with_sign_change() -> None:
+    print("\n== 62.3 第 1 条：整套不用 mark_all_done（改 J5 sign 以后全流程过） ==")
+    e, b = setup()
+    # 不替换 _require_directions/_require_direction_ok：按真流程走。
+    for n in JOINTS:
+        e.calib59.record_zero(n)
+    time.sleep(1.4)
+    for n in JOINTS:
+        for d in (10.0, -10.0):
+            e.calib59.jog(n, d)
+            wait_idle(e, 25)
+        e.calib59.jog(n, target=0)
+        wait_idle(e, 25)
+    # 改 J5 的 sign，然后 J5 再 ±10°
+    e.calib59.set_sign("J5", -1, clear_measured=True)
+    time.sleep(1.4)
+    for d in (10.0, -10.0):
+        e.calib59.jog("J5", d)
+        wait_idle(e, 25)
+    e.calib59.jog("J5", target=0)
+    wait_idle(e, 25)
+    e.calib59.confirm_signs()
+    # 手填结果存
+    e.calib59.save_results(fake_meas(), fake_limits())
+    b.enabled = False
+    b.startup_done = False
+    e.calib59.write_limits(on_shelf=True)
+    for n, v in {"J1": -90.0, "J2": 86.0, "J3": 4.0, "J4": 90.0, "J5": 0.0, "J6": 0.0}.items():
+        b.q[n] = v
+    e.calib59.park_read(force=True)
+    e.disconnect()
+    e.connect("mock")
+    nb = e.bus
+    nb.enabled = False
+    nb.startup_done = False
+    for n, v in {"J1": -90.0, "J2": 86.0, "J3": 4.0, "J4": 90.0, "J5": 0.0, "J6": 0.0}.items():
+        nb.q[n] = v
+    r = e.calib59.check_zero(True)
+    check("s62_3_full_flow", r.get("ok") is True and not e.calib59.active(),
+          f"ok={r.get('ok')} active={e.calib59.active()} msg={r.get('msg')}")
+    e.disconnect()
+
+
+def s62_2_2_stop_during_step0() -> None:
+    print("\n== 62.2 第 2 条：第 0 步正在写的时候按停（startup_done 假不 hold_all） ==")
+    H.wipe_calibration()
+    e = H.mk_exec()
+    e.connect("mock")
+    b = e.bus
+    b.enabled = False
+    b.startup_done = False
+    calls = {"hold": 0}
+    orig_hold = b.hold_all
+    def hold():
+        calls["hold"] += 1
+        return orig_hold()
+    b.hold_all = hold
+    # 让第 3 颗的时序拖到能按停：把 pos_limits_turns 第一次调用时触发 stop
+    orig_lim = b.motors["J3"].pos_limits_turns
+    def slow():
+        e.stop_all("自检按停")
+        return orig_lim()
+    b.motors["J3"].pos_limits_turns = slow
+    try:
+        e.calib59.start(False)
+        stopped = False
+    except Exception as exc:
+        stopped = "按停" in str(exc)
+    check("s62_2_2_stop_during_step0", stopped and calls["hold"] == 0
+          and not e.calib59.step0_done(),
+          f"stopped={stopped} hold={calls['hold']} step0={e.calib59.step0_done()}")
+    e.disconnect()
+
+
 def main() -> int:
     print(f"59 自检：ARM={cfgmod.machine()}")
     if not calibration.metal():
@@ -1014,6 +1088,8 @@ def main() -> int:
     s61_1_3_zero_sign_invalidates()
     s61_1_7_measure_lost()
     s61_1_7_stop_no_hold_when_off()
+    s62_3_full_flow_with_sign_change()
+    s62_2_2_stop_during_step0()
     if H.FAILS:
         print("\nFAILED:", len(H.FAILS))
         for f in H.FAILS:
