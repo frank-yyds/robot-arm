@@ -243,7 +243,8 @@ t0 = time.time()
 while time.time() - t0 < 90 and e.park_active:
     time.sleep(0.1)
 check("20.9.3 停机完成 startup_done=False", e.park_step.get("phase") == "parked"
-      and e.bus.startup_done is False, e.park_step.get("phase", ""))
+      and e.bus.startup_done is False,
+      f"{e.park_step.get('phase', '')} {e.park_step.get('reason', '')} {str(e.msg)[:120]}")
 close_exec(e)
 
 # ---------------- 20.4 心跳 ----------------

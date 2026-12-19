@@ -333,7 +333,10 @@ def main() -> int:
             if not ex_.bus.startup_done:
                 ex_.bus.enable_all(True, allow_restart=True)
             # 放在接住姿态上（J4 轴高 ≈ 名义接住高度 156，在上限 161 以内）；预停机点是 189.6，太高会被拒
-            pre = [-90.0, 86.0, 4.0, 90.0, 0.0, 0.0]
+            # 64：用配置里的搁架姿态（59.3 第 8 步手放读数；J4 轴高 = 名义接住高度）。
+            # 原来写死 (−90, 86, 4, 90, 0, 0) = 156 mm，是标定前的名义值；实测 h = 149.592 以后上限 154.6，它会被正确地拒
+            pre = [float(v) for v in (ex_.park_cfg.get("poses") or {}).get("park")
+                   or [-90.0, 86.0, 4.0, 90.0, 0.0, 0.0]]
             q = list(pre)
             if q2 is not None:       # 58.1 第 5 条 ⑭：换一个 J4 轴高更高的姿态
                 q[1] = float(q2)
@@ -398,7 +401,10 @@ def main() -> int:
         ex = new_exec()
         zmax = ex.park_drop_z_max()
         def _fk_z(q2_):                      # 按实测六关节 FK 的 J4 轴高（58.1 第 4 条以后判的就是它）
-            return float(ex.robot.fk_frames([-90.0, q2_, 4.0, 90.0, 0.0, 0.0])["link4"][2, 3])
+            _b = [float(v) for v in (ex.park_cfg.get("poses") or {}).get("park")
+                  or [-90.0, 86.0, 4.0, 90.0, 0.0, 0.0]]
+            _b[1] = q2_
+            return float(ex.robot.fk_frames(_b)["link4"][2, 3])
         q2_hi = PARK_Q2_OF_Z(ex.robot, zmax + 7.0)
         while _fk_z(q2_hi) > zmax + 7.0:     # 上限 + 7（161 + 7 = 168），落在 161 < z ≤ 175 里
             q2_hi += 0.1
