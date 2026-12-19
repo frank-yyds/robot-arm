@@ -568,13 +568,15 @@ class JointBus:
         for name in self.order:
             m = self.motors[name]
             c = self.cfg[name]
+            # PC 12-19：切保持前的记录（模式/报警/位置）先读完，再读位置、紧接着写目标——
+            # 读位置和写目标中间不夹别的读（中间隔的时间越短，目标离当前位置越近）
+            _sw = {"name": name,
+                   "before": self._hold_switch_row(m, c, None, None)}
             pos = m.pos_turns()
             if pos is None:
                 self._disable_all_quiet()
                 raise StartupRefused(f"{name} 进入保持前读不到位置；已全部失能")
             hold_ref[name] = c.out_deg(pos)
-            _sw = {"name": name,
-                   "before": self._hold_switch_row(m, c, pos, None)}
             m.set_target_turns(pos)       # 目标=当前位置，不跳变
             time.sleep(0.02)
             m.set_target_turns(pos)       # 再发一次，降低丢包导致切模式阶跃
