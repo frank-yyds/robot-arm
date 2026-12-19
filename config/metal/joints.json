@@ -53,12 +53,12 @@
       "sign": 1,
       "offset_deg": 0.321181,
       "eeprom_limits_deg": [
-        -95.0,
-        95.0
+        -99.0,
+        99.0
       ],
       "soft_limits_deg": [
-        -90.0,
-        90.0
+        -94.0,
+        94.0
       ],
       "eeprom_speed_limit_out_deg_s": 60.0,
       "motion_speed_deg_s": 20.0,
@@ -66,11 +66,11 @@
       "required_current_limit_a": 6.0,
       "current_check_max_a": null,
       "zero_date": "2026-12-19",
-      "note": "41.2 §8：限流改 6 A（探针/空法兰余量约 2×；带爪抓东西之前改 8 A）。容量 = min(额定 22.9, 限流×1.91)，不再按 j2_bracket 取。启动阈值由 j2_bracket 推出：6.5 A（6 A 档）/ 8.5 A（8 A 档）。",
+      "note": "41.2 §8：限流改 6 A（探针/空法兰余量约 2×；带爪抓东西之前改 8 A）。容量 = min(额定 22.9, 限流×1.91)，不再按 j2_bracket 取。启动阈值由 j2_bracket 推出：6.5 A（6 A 档）/ 8.5 A（8 A 档）。 64.1（PC 12-19 放宽，见第六十四节）：三层限位 EEPROM ±99 / 软件 ±94 / 运动中 ±92（实测挡块 +104.263 / −105.092；原来 ±95/±90/±88）。EEPROM 要在真机上用 /api/limits/write 重写（64.1 第 2 条），写完回读 [−9.8679, 9.9321] 圈。",
       "sign_checked": true,
       "safe_limits_deg": [
-        -88.0,
-        88.0
+        -92.0,
+        92.0
       ],
       "j2_bracket": "6A",
       "capacity_j2_rated_nm": 22.9,
@@ -79,11 +79,44 @@
       "_calibrated": false,
       "_calibrated_at": null,
       "eeprom_limits_design_deg": [
-        -95.0,
-        95.0
+        -99.0,
+        99.0
       ],
-      "zero_source": "中点（两头机械限位，47.3 第 3 条 c）",
-      "eeprom_source": "EEPROM 限位已清空（用户 2026-12-15 指令；新方案待 PC 给）"
+      "zero_source": "59.3 手扶立直目测",
+      "eeprom_source": "EEPROM 限位已清空（用户 2026-12-15 指令；新方案待 PC 给）",
+      "limit_relaxed": {
+        "at": "2026-12-19",
+        "by": "PC 12-19 放宽，见第六十四节 64.1",
+        "from": {
+          "eeprom": [
+            -95.0,
+            95.0
+          ],
+          "soft": [
+            -90.0,
+            90.0
+          ],
+          "safe": [
+            -88.0,
+            88.0
+          ]
+        },
+        "to": {
+          "eeprom": [
+            -99.0,
+            99.0
+          ],
+          "soft": [
+            -94.0,
+            94.0
+          ],
+          "safe": [
+            -92.0,
+            92.0
+          ]
+        }
+      },
+      "zero_source_note": "64.3 第 2 条改（原来写“中点（两头机械限位，47.3 第 3 条 c）”，那是旧做法）"
     },
     "J3": {
       "id": 3,
@@ -120,8 +153,9 @@
         -132.0,
         132.0
       ],
-      "zero_source": "中点（两头机械限位，47.3 第 3 条 c）",
-      "eeprom_source": "EEPROM 限位已清空（用户 2026-12-15 指令；新方案待 PC 给）"
+      "zero_source": "59.3 手扶立直目测",
+      "eeprom_source": "EEPROM 限位已清空（用户 2026-12-15 指令；新方案待 PC 给）",
+      "zero_source_note": "64.3 第 2 条改（原来写“中点（两头机械限位，47.3 第 3 条 c）”，那是旧做法）"
     },
     "J4": {
       "id": 4,
@@ -156,8 +190,9 @@
         -140.0,
         140.0
       ],
-      "zero_source": "中点（两头机械限位，47.3 第 3 条 c）",
-      "eeprom_source": "EEPROM 限位已清空（用户 2026-12-15 指令；新方案待 PC 给）"
+      "zero_source": "59.3 手扶立直目测",
+      "eeprom_source": "EEPROM 限位已清空（用户 2026-12-15 指令；新方案待 PC 给）",
+      "zero_source_note": "64.3 第 2 条改（原来写“中点（两头机械限位，47.3 第 3 条 c）”，那是旧做法）"
     },
     "J5": {
       "id": 5,
@@ -192,8 +227,9 @@
         -140.0,
         140.0
       ],
-      "zero_source": "中点（两头机械限位，47.3 第 3 条 c）",
-      "eeprom_source": "EEPROM 限位已清空（用户 2026-12-15 指令；新方案待 PC 给）"
+      "zero_source": "59.3 手扶立直目测",
+      "eeprom_source": "EEPROM 限位已清空（用户 2026-12-15 指令；新方案待 PC 给）",
+      "zero_source_note": "64.3 第 2 条改（原来写“中点（两头机械限位，47.3 第 3 条 c）”，那是旧做法）"
     },
     "J6": {
       "id": 6,
@@ -296,7 +332,7 @@
       "ground": false,
       "reach": false,
       "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
-      "note": "URDF 底座盒（B0+立柱+F1+盖环）；固定不动，不参加离地检查，参加 490 距离"
+      "note": "URDF 底座盒（B0+立柱+F1+盖环）；固定不动，不参加离地检查（这一套只查手腕到 J1 轴 ≤490）"
     },
     {
       "name": "J1_T1大盘",
@@ -315,7 +351,26 @@
       "ground": false,
       "reach": false,
       "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
-      "note": "URDF link1 的 T1 大盘 Ø150 × 8，origin z = −51（原来写成 +51，54.2 第 10 条改）；跟着 J1 转、固定在底座上，不参加离地检查"
+      "note": "URDF link1 的 T1 大盘 Ø150 × 8，origin z = −51（原来写成 +51，54.2 第 10 条改）；跟着 J1 转、固定在底座上，不参加离地检查（这一套只查手腕到 J1 轴 ≤490）"
+    },
+    {
+      "name": "J1电机",
+      "link": "link1",
+      "p0": [
+        0.0,
+        0.0,
+        -40.0
+      ],
+      "p1": [
+        0.0,
+        0.0,
+        40.0
+      ],
+      "r": 54.8,
+      "ground": false,
+      "reach": false,
+      "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
+      "note": "URDF link1 的 J1 电机盒 87×67×80 + 耳板，用沿轴 r = 半对角线 54.8、长 80 的胶囊包住；固定在 J1 轴上、离地不变（PC 按 URDF 算 ≥ 94.6 mm），不参加离地检查"
     },
     {
       "name": "J2电机",
@@ -334,26 +389,7 @@
       "ground": true,
       "reach": false,
       "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
-      "note": "URDF link2 的 J2 电机盒 + 前后墙 + 马鞍板 + B板 + 脚板 + 轮毂整块（零位 local z −42…+78，中心在 J2 轴上）用沿轴 r = 半对角线 43.5、长 80 的胶囊包住；零位离地 58.1（薄板另算，见下）"
-    },
-    {
-      "name": "J2_薄板",
-      "link": "link2",
-      "p0": [
-        0.0,
-        0.0,
-        -42.0
-      ],
-      "p1": [
-        0.0,
-        0.0,
-        78.0
-      ],
-      "r": 62.0,
-      "ground": false,
-      "reach": false,
-      "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
-      "note": "J2 的前后墙/马鞍板/B板/轮毂板（8–16 mm 厚，零位 local z −42…+78）：粗胶囊包它们会把离地压到 17 mm，所以单独一个体、不参加“运动件离地 25 mm”，只参加 490 距离"
+      "note": "URDF link2 的 J2 电机盒 + 前后墙 + 马鞍板 + B板 + 脚板 + 轮毂整块（零位 local z −42…+78，中心在 J2 轴上）用沿轴 r = 半对角线 43.5、长 80 的胶囊包住；零位离地 58.1"
     },
     {
       "name": "上臂铝管",
@@ -466,9 +502,28 @@
       "reach": false,
       "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
       "note": "URDF link5 的 NE30 圆柱，origin (0, −8.9, 79.2)、rpy 翻滚 90° 所以轴沿 y；半径同 J5_NE30"
+    },
+    {
+      "name": "手腕支架_y26",
+      "link": "link5",
+      "p0": [
+        -27.7,
+        26.5,
+        81.5
+      ],
+      "p1": [
+        27.7,
+        26.5,
+        81.5
+      ],
+      "r": 28.2,
+      "ground": true,
+      "reach": false,
+      "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
+      "note": "URDF link5 上 y = 26.5 的四块板（56×6×9.5 ×2、9.5×6×37 ×2，#86/#101 手腕支架），用一个沿 x、长 55.4、r = 28.2 的胶囊包住；58.1 第 6 条补上"
     }
   ],
-  "fence_bodies_note": "52.5 第 3 条 + 54.2 第 10 条：不再手填，改成从金属臂 URDF（855b07ab）的每个 collision 按零位 FK 算出来（tools/fence_bodies_from_urdf.py 生成），一个 collision 一个胶囊；link4、link5 的电机圆柱半径 = wrist.motor_cylinder_r_mm（现在 28.7；v1 装上以后改回 26.1 再重跑 --apply）。底座盒、T1 大盘不参加“运动件离地 25 mm”，但参加 490 水平距离；这一套不参加旧臂那套“每个端点离 J1 轴 ≤480”（41.1：只查手腕 ≤490）。--check 拿 URDF 的 FK 逐件比，不再拿自己的表比。",
+  "fence_bodies_note": "52.5 第 3 条 + 54.2 第 10 条：不再手填，改成从金属臂 URDF（855b07ab）的每个 collision 按零位 FK 算出来（tools/fence_bodies_from_urdf.py 生成），一个 collision 一个胶囊；link4、link5 的电机圆柱半径 = wrist.motor_cylinder_r_mm（现在 28.7；v1 装上以后改回 26.1 再重跑 --apply）。底座盒、T1 大盘不参加“运动件离地 25 mm”；这一套不参加旧臂那套“每个端点离 J1 轴 ≤480”（41.1：只查手腕 ≤490）。--check 拿 URDF 的 collision 逐件比，不再拿自己的表比（FK 和围栏是同一个，不算独立）。",
   "tcp_presets_expected": {
     "flange": 0.0,
     "probe": 90.0,
@@ -569,16 +624,16 @@
         },
         "J2": {
           "eeprom": [
-            -95.0,
-            95.0
+            -99.0,
+            99.0
           ],
           "soft": [
-            -90.0,
-            90.0
+            -94.0,
+            94.0
           ],
           "safe": [
-            -88.0,
-            88.0
+            -92.0,
+            92.0
           ]
         },
         "J3": {
@@ -970,7 +1025,10 @@
         ],
         "at": "2026-12-19T14:28:31"
       },
-      "done_at": "2026-12-19T14:28:31"
+      "done_at": "2026-12-19T14:28:31",
+      "limits_relaxed": {
+        "J2": "2026-12-19 PC 12-19 放宽，见第六十四节 64.1（原 ±95/±90/±88；EEPROM 待真机重写）"
+      }
     },
     "calibrated_at": "2026-12-19T14:28:31"
   }

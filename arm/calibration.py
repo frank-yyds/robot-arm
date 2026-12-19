@@ -97,6 +97,11 @@ def record_missing(raw: dict | None = None) -> dict[str, list[str]]:
     m59 = blk.get("m59")
     if isinstance(m59, dict) and _DATE_RE.match(str(m59.get("done_at") or "")) \
             and m59.get("zero_check_ok"):
+        # 54.1 第 10 条同样管 59 这条路（64 补：原来只有旧的逐颗记录拦“自检生成的值”）
+        if (m59.get("_selfcheck_generated") or m59.get("selfcheck_written")
+                or "自检" in str(m59.get("source") or "")):
+            return {n: ["手填 / 自检写的值（m59）"] for n in (raw.get("joint_order")
+                                                  or ["J1", "J2", "J3", "J4", "J5", "J6"])}
         return {}
     order = raw.get("joint_order") or ["J1", "J2", "J3", "J4", "J5", "J6"]
     out: dict[str, list[str]] = {}

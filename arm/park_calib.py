@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import math
 
+from . import config as cfgmod
+
 # 47.3 第 5 条 c 的常数（实测版 47.0）
 J2_AXIS_Z = 141.6      # 底板 → J2 轴
 A2_A3 = 206.6          # J2 → J3
@@ -42,7 +44,19 @@ Q2Q3_TOL = 3.0
 Q1_TARGET, Q1_TOL = -90.0, 3.0
 H_NOMINAL, H_TOL = 156.0, 6.0
 MIN_ABOVE_LIMIT = 2.5
-DESCENT_MIN_Z = 151.9
+# 64.1 第 3 条（PC 12-19）：下限从 park.json 读（现在 146.0）；这里只是读不到时的缺省
+DESCENT_MIN_Z_DEFAULT = 146.0
+
+
+def descent_min_z() -> float:
+    """停机分步下降的下限：读 park.json 的 descent_min_j4_z，没有就用缺省。"""
+    try:
+        v = (cfgmod.load_park() or {}).get("descent_min_j4_z")
+        if v is not None:
+            return float(v)
+    except Exception:  # noqa: BLE001
+        pass
+    return DESCENT_MIN_Z_DEFAULT
 H3_NOMINAL, H4_NOMINAL, END_TOL = 40.4, 19.6, 5.0
 SUM_NOMINAL, SUM_TOL = 60.0, 2.0
 
@@ -111,9 +125,10 @@ def compute_park(q, h3_mm: float, h4_mm: float) -> dict:
     line(abs(d1) <= Q1_TOL, f"q1 = {q1:.2f}°（= {Q1_TARGET:g} ± {Q1_TOL:g}，偏 {d1:+.2f}）")
     dh = seat - H_NOMINAL
     line(abs(dh) <= H_TOL, f"h = {seat:.2f} mm（和 {H_NOMINAL} 差 {dh:+.2f}，限 ±{H_TOL:g}）")
-    above = seat - DESCENT_MIN_Z
+    z_min = descent_min_z()
+    above = seat - z_min
     line(above >= MIN_ABOVE_LIMIT,
-         f"h − 下限 {DESCENT_MIN_Z} = {above:.2f} mm（要 ≥ {MIN_ABOVE_LIMIT}）")
+         f"h − 下限 {z_min:g} = {above:.2f} mm（要 ≥ {MIN_ABOVE_LIMIT}）")
     line(abs(float(h3_mm) - H3_NOMINAL) <= END_TOL,
          f"H3 那头 {float(h3_mm):.1f} mm（{H3_NOMINAL} ± {END_TOL:g}）")
     line(abs(float(h4_mm) - H4_NOMINAL) <= END_TOL,
@@ -157,7 +172,7 @@ def to_park_cfg(res: dict, base: dict | None = None) -> dict:
     out["shelf"] = sh
     out["nominal_contact_j4_z"] = res["seat_j3_axis_z"]
     out["nominal_contact_j4_z_source"] = "47.3 第 5 条 e：标定的接住高度"
-    out["descent_min_j4_z"] = DESCENT_MIN_Z   # 47.1 d：由 J2 限位定，不随搁架变
+    out["descent_min_j4_z"] = descent_min_z()   # 47.1 d：由 J2 限位定，不随搁架变
     poses = dict(out.get("poses") or {})
     park = list(poses.get("park") or [-90.0, 85.0, 5.0, 90.0, 0.0, 0.0])
     park[0] = res["q"][0]

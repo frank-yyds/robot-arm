@@ -3918,13 +3918,13 @@ class Executor:
         cons = self.park_config().get("park_consistency") or {"ok": True, "problems": []}
         if not cons.get("ok"):
             raise MotionError("停机点配置对不上，拒绝停机：" + "；".join(cons["problems"]))
-        # 54.2 第 7 条：J2 的运动中限位 < 88° 时，停机分步下降的下限（151.9 / J2 87.1°）
+        # 54.2 第 7 条：J2 的运动中限位 < 90° 时（64.1 改，原 88°），停机分步下降的下限（146.0 / J2 88.8°）
         # 超了安全限位；47.3 第 4 条要"停机一直拒绝、告诉 PC 重算下限"。这个标记以前只写
         # 不读，现在真读——真机、mock 都拒。
         j2block = self.j2_descent_blocked()
         if j2block:
             raise MotionError(
-                "J2 的运动中限位 < 88°，停机分步下降的下限 151.9（J2 87.1°）超了："
+                "J2 的运动中限位 < 90°，停机分步下降的下限 146.0（J2 88.8°）超了："
                 "等 PC 重算下降下限再停机（47.3 第 4 条）。" + (f"（记录：{j2block}）" if j2block else ""))
         m = self.planning_motion()
         if m.status.get("busy"):

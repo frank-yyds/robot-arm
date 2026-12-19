@@ -32,8 +32,8 @@
   那是 base 上的体，根本不跟着 J1 转）；
 * `coverage()` 只拿**同一个 link 上**的体去比（原来跨 link 比，link3 的件会被 link1 的体“盖住”）；
 * `--check` 另外按 URDF 的 collision 采样点算一遍：J2、J3 一片姿态里每个 collision 的最低点，
-  和围栏体算出来的离地逐个姿态比——围栏体不许比 URDF 乐观（漏拦），也不许把 URDF 说够高的
-  姿态判成离地不够（假拦）。FK 两边是同一个 RobotModel.fk_frames，**不算独立**（58.1 第 6 条：
+  和围栏体算出来的离地逐个姿态比——围栏体不许比 URDF 乐观（漏拦）；把 URDF 说够高的
+  姿态判成离地不够（假拦）只报个数、不算不过（64.3 第 4 条）。FK 两边是同一个 RobotModel.fk_frames，**不算独立**（58.1 第 6 条：
   执行器的 FK 47.1 时和 PC 对过，这一条不挡，回报里别写“独立”）。
 """
 from __future__ import annotations
@@ -386,8 +386,10 @@ def ground_sweep(bodies: list[dict], ground_mm: float = 25.0) -> dict:
     姿态：J1 = 0、J4–J6 = 0，J2 ∈ −88…88、J3 ∈ −125…125（各 8° 一格）。
     URDF 口径：运动件（link2…link5）每个 collision 采样点的最低 z；
     围栏体口径：Fence.check() 给的 min_ground。
-    过不了的两样：围栏体比 URDF **乐观** > OPT_TOL_MM（漏拦；58.1 第 6 条起判据和这句一致，
-    其中“URDF < 25 而围栏体 ≥ 25”单独列出来）；URDF 说离地够 25 mm、围栏体却判 < 25 mm（假拦）。
+    过不了的（64.3 第 4 条，PC 12-19 定）：围栏体比 URDF **乐观** > OPT_TOL_MM（漏拦；58.1 第 6 条起
+    判据和说明一致，其中“URDF < 25 而围栏体 ≥ 25”单独列出来）。
+    URDF 说离地够 25 mm、围栏体却判 < 25 mm（假拦）**照实报个数，不算不过**——那是胶囊代替圆柱
+    本来就有的保守（J5 = ±90 时沿 y 的胶囊端帽比真实端面多伸一个半径），不会漏放行。
     注意：这里的 FK 和围栏用的是同一个 RobotModel.fk_frames，不算独立（执行器的 FK 47.1 时
     和 PC 对过）；“独立”的只是 collision 的采样点这一路口径。
     """
@@ -489,7 +491,7 @@ def main(argv=None) -> int:
     print(f"  围栏体最乐观的一次：J2 {opt['q2']:+.0f}°、J3 {opt['q3']:+.0f}°，URDF 最低 {opt['urdf']} / "
           f"围栏体 {opt['fence']}（{opt['lowest']}）：围栏体高 {-opt['gap']:+.2f} mm")
     if gs["false_block"]:
-        print("  假拦（URDF 说离地 ≥ 25、围栏体判 < 25）："
+        print(f"  假拦 {len(gs['false_block'])} 个姿态（URDF 说离地 ≥ 25、围栏体判 < 25；保守，照实报、不算不过）："
               + str([(f"J2 {a:+.0f}", f"J3 {b:+.0f}", c, d) for a, b, c, d in gs["false_block"][:8]]))
     else:
         print("  假拦：没有")
@@ -503,7 +505,8 @@ def main(argv=None) -> int:
         print(f"  乐观（围栏体比 URDF 高 > {OPT_TOL_MM} mm）：{len(optimistic)} 个姿态，最大 "
               f"{o['fence_min_ground'] - o['urdf_min_z']:+.2f} mm（J2 {o['q2']:+.0f}°、J3 {o['q3']:+.0f}°、"
               f"J5 {o['q5']:+.0f}°，{o['lowest']}）")
-    ground_ok = not missed_ground and not gs["false_block"] and not optimistic
+    # 64.3 第 4 条：假拦只报个数，不算不过；漏拦、乐观 > OPT_TOL_MM 才算不过
+    ground_ok = not missed_ground and not optimistic
     if missed_ground:
         print("  漏拦（URDF < 25、围栏体判 ≥ 25）："
               + str([(r['q2'], r['q3'], r['urdf_min_z'], r['fence_min_ground']) for r in missed_ground[:8]]))

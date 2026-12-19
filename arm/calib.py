@@ -1292,8 +1292,8 @@ class Calib473:
             over_msg = None
             if self.s.joint == "J2" and not is_remeasure and \
                     self.q_plus is not None and self.q_minus is not None:
-                if (self.q_plus - self.q_minus) / 2.0 < 88.0:
-                    over_msg = ("J2 行程的一半小于 88°：停机分步下降的下限 151.9（J2 87.1°）"
+                if (self.q_plus - self.q_minus) / 2.0 < 90.0:
+                    over_msg = ("J2 行程的一半小于 90°：停机分步下降的下限（64.1：146.0，J2 88.8°）"
                                 "会超，照 47.3 第 4 条的办法照写、但停机一直拒绝、要告诉 PC")
                     self.s._set(msg=msg + "；" + over_msg)
                     return self.snapshot()
@@ -1647,7 +1647,7 @@ class Calib473:
           两头各用“线开始绷紧的角度 − 10°”和 §7 比取较窄，两边可以不一样；
         - 写之前、写之后各读一次位置，差 ≤0.05° 才算写的时候零点没动；
         - 失败：这一颗失能、配置不写、停下（**不**把旧限位写回电机、不存储）；
-        - J2 的运动中限位 < 88°：照写，但标“下限要重算”，停机一直拒绝、告诉 PC。
+        - J2 的运动中限位 < 90°（64.1 改，原 88°）：照写，但标“下限要重算”，停机一直拒绝、告诉 PC。
         """
         _assert_metal_config()
         with self.lock:
@@ -1747,8 +1747,8 @@ class Calib473:
                 self.s._set(stage="error", msg=f"{j} 写限位失败（这一颗已失能，配置没写）：{exc}")
                 raise CalibError(f"{j} 写限位失败（这一颗已失能，配置没写）：{exc}") from None
             j2_low_note = None
-            if j == "J2" and lim["safe_deg"][1] < 88.0:
-                j2_low_note = ("J2 的运动中限位 < 88°：停机分步下降的下限 151.9（J2 87.1°）"
+            if j == "J2" and lim["safe_deg"][1] < 90.0:
+                j2_low_note = ("J2 的运动中限位 < 90°：停机分步下降的下限（64.1：146.0，J2 88.8°）"
                                "超了，停机一直拒绝，要告诉 PC 重算下限")
             _raise_if_stopped(self.s, "写限位", saved=saved)         # 57.3 第 2 条：按停以后不写配置
             self.drop_park_readings(f"{j} 写了 EEPROM 限位")     # 56.2 第 6 条

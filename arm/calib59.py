@@ -34,7 +34,8 @@ MEASURE_ORDER = ("J5", "J4", "J3", "J2")
 DESIGN_TRAVEL = {"J2": 200.0, "J3": 274.0, "J4": 292.0, "J5": 292.0}
 # 59.3 第 5 步：目标给到设计挡块再多 10°。
 MEASURE_TARGET = {"J2": 110.0, "J3": 147.0, "J4": 156.0, "J5": 156.0}
-DESIGN_CAP = {"J1": 140.0, "J2": 95.0, "J3": 132.0, "J4": 140.0,
+# 64.1 第 1 条（PC 12-19 放宽，见第六十四节）：J2 95 → 99（实测挡块 +104.263 / −105.092）
+DESIGN_CAP = {"J1": 140.0, "J2": 99.0, "J3": 132.0, "J4": 140.0,
               "J5": 140.0, "J6": 170.0}
 FIXED_LIMITS = {
     "J1": ([140.0, 140.0], [135.0, 135.0], [133.0, 133.0]),
@@ -47,6 +48,20 @@ JOG_RETURN_SPEED = 5.0
 MEASURE_SPEED = 5.0
 MEASURE_TOL_DEG = 1.0
 INIT_LIMIT_DEG = 300.0
+# 64.1 第 1 条：J2 运动中限位的下限判据 88 → 90（新下限 146.0 对应 J2 88.8°，再留 1°）
+J2_SAFE_MIN_DEG = 90.0
+H_ABOVE_LIMIT_MIN = 2.5
+
+
+def _descent_min_z() -> float:
+    """64.1 第 3 条：停机分步下降的下限，读 park.json 的 descent_min_j4_z（缺就按 PC 12-19 的 146.0）。"""
+    try:
+        v = (cfgmod.load_park() or {}).get("descent_min_j4_z")
+        if v is not None:
+            return float(v)
+    except Exception:  # noqa: BLE001
+        pass
+    return 146.0
 POLL_S = 0.05
 STALL_IGNORE_S = 1.0
 STALL_WINDOW_S = 0.3
@@ -398,9 +413,9 @@ class Calib59:
                                  "text": f"{n} 行程 {travel:.1f}° 和设计 {design:.1f}° 差 >10°（可能碰到了别的东西）"})
             if n == "J2":
                 try:
-                    if float((limits.get("J2") or {}).get("safe", [0, 0])[1]) < 88.0:
+                    if float((limits.get("J2") or {}).get("safe", [0, 0])[1]) < J2_SAFE_MIN_DEG:
                         warnings.append({"joint": "J2", "level": "red",
-                                         "text": "J2 运动中限位小于 88°：停机分步下降的下限要 PC 重算，47.4 先别做"})
+                                         "text": f"J2 运动中限位小于 {J2_SAFE_MIN_DEG:g}°：停机分步下降的下限要 PC 重算，47.4 先别做"})
                 except Exception:  # noqa: BLE001
                     pass
         return warnings
@@ -1562,9 +1577,9 @@ class Calib59:
             entry["travel"] = round(travel, 3)
             entry["design_travel"] = design
             meas[n] = entry
-            if n == "J2" and safe_hi < 88.0:
+            if n == "J2" and safe_hi < J2_SAFE_MIN_DEG:
                 warnings.append({"joint": "J2", "level": "red",
-                                 "text": "J2 运动中限位小于 88°：停机分步下降的下限要 PC 重算，47.4 先别做"})
+                                 "text": f"J2 运动中限位小于 {J2_SAFE_MIN_DEG:g}°：停机分步下降的下限要 PC 重算，47.4 先别做"})
         # 用户手改的结果（最终三层限位）可以覆盖
         saved = (m.get("limits") or {}) if overlay_saved else {}
         for n in JOINTS:
@@ -1789,8 +1804,10 @@ class Calib59:
             warnings.append(f"q1={q1:.2f}° 离 −90° 超过 10°（臂可能没放好）")
         if abs(h - 156.0) > 10.0:
             warnings.append(f"接住高度 h={h:.2f} mm 离 156.0 超过 10 mm（臂可能没放好）")
-        if h - 151.9 < 2.5:
-            warnings.append(f"h−151.9={h - 151.9:.2f} < 2.5：47.4 先别做，告诉 PC")
+        # 64.1 第 3 条：下限从 park.json 读（PC 12-19 定 146.0），不写死 151.9
+        z_min = _descent_min_z()
+        if h - z_min < H_ABOVE_LIMIT_MIN:
+            warnings.append(f"h−{z_min:g}={h - z_min:.2f} < {H_ABOVE_LIMIT_MIN:g}：47.4 先别做，告诉 PC")
         raw = self._raw()
         blk = raw.setdefault("calibration", {})
         m59 = dict(blk.get("m59") or {})

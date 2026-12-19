@@ -37,7 +37,7 @@ PROGS=(
   trend_guard_check.py task39_selfcheck.py gravity_drag_selfcheck.py
   park_v5_selfcheck.py
   s52_selfcheck.py s54_selfcheck.py s55_selfcheck.py s56_selfcheck.py
-  s57_selfcheck.py s58_selfcheck.py s59_selfcheck.py
+  s57_selfcheck.py s58_selfcheck.py s59_selfcheck.py s64_selfcheck.py
 )
 case "$ARM" in
   old|metal) ;;

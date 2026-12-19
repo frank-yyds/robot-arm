@@ -228,6 +228,9 @@ def s54_1() -> None:
         try:
             for n in (raw.get("joints") or {}):
                 (raw.setdefault("calibration", {})[n] or {})["_selfcheck_generated"] = True
+            # 64：59 标定以后门槛只看 calibration.m59（done_at + zero_check_ok），
+            # 旧的逐颗记录不看；所以 m59 这一块也打上标记（门槛对这一块也拦）
+            (raw.setdefault("calibration", {}).setdefault("m59", {}))["_selfcheck_generated"] = True
             (cfgmod.CONFIG_DIR / "joints.json").write_text(
                 json.dumps(raw, ensure_ascii=False), encoding="utf-8")
             st = calibration.status()
@@ -436,10 +439,21 @@ def s54_2() -> None:
     fp = Motion.shelf_footprint(pk2)
     inside = lambda x, y: Motion._inside_footprint((x, y, 0.0), fp)
     if METAL:
-        check("s54_2_9_footprint 金属臂：(40,−303) 在内、(0,−343) 在外、x ±55、y ±30",
-              inside(40, -303) and not inside(0, -343) and not inside(60, -303)
-              and inside(0, -320),
-              f"fp={ {k: fp[k] for k in ('cx', 'cy', 'half_along', 'half_side')} }")
+        # 64：点不写死。标定前中心 (0, −306.2)、bxf 90 / byf 40；59.3 第 8 步用臂量过以后
+        # 中心、转角都会变，所以按配置里的外形算（半宽 = 配置/2 + 余量 10），点相对中心取。
+        sh_ = (pk2.get("shelf") or {})
+        cx_, cy_ = (sh_.get("center") or [0.0, 0.0])[:2]
+        hx_, hy_ = fp["half_side"], fp["half_along"]
+        ok9 = (abs(hx_ - (float(sh_["bxf"]) / 2 + 10.0)) < 1e-6
+               and abs(hy_ - (float(sh_["byf"]) / 2 + 10.0)) < 1e-6
+               and inside(cx_, cy_)                      # 中心：在内
+               and inside(cx_ + hx_ - 5, cy_)            # 横向离边 5 mm：在内
+               and not inside(cx_ + hx_ + 5, cy_)        # 横向出界 5 mm：在外
+               and inside(cx_, cy_ - hy_ + 5)            # 沿管离边 5 mm：在内
+               and not inside(cx_, cy_ - hy_ - 5))       # 沿管出界 5 mm：在外
+        check("s54_2_9_footprint 金属臂：半宽 = 配置外形/2+10；中心在内、离边 5 mm 在内、出界 5 mm 在外",
+              ok9, f"fp={ {k: fp[k] for k in ('cx', 'cy', 'half_along', 'half_side')} } "
+                   f"center={sh_.get('center')} bxf={sh_.get('bxf')} byf={sh_.get('byf')}")
 
     # ---- 54.2 第 10 条：围栏体从 URDF 算 ----
     import subprocess
