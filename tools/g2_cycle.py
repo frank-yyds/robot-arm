@@ -65,13 +65,21 @@ class ParkNotDone(RuntimeError):
 
 
 def _parked_q_model(b) -> dict:
-    """mock 里“臂停在搁架上”的读数：按当前配置的 poses.park（52.4 第 10 条）。"""
+    """mock 里“臂停在搁架上”的读数：断电以前 mock 停在哪就在哪（存过的话）；
+    没存过按当前配置的 poses.park（52.4 第 10 条）。
+
+    67.1：原来一律用 poses.park（J4 = 90），断电重上电以后臂就“跳”回去了；真机上臂
+    断电以后还在停机放下的地方，所以这里把断电前的读数存下来（`b._mock_q_at_off`）。
+    """
+    q = getattr(b, "_mock_q_at_off", None)
     try:
-        pk = b.e.park_config()
-        q = (pk.get("poses") or {}).get("park") or [0.0] * 6
+        if not q:
+            pk = b.e.park_config()
+            q = (pk.get("poses") or {}).get("park") or [0.0] * 6
+            q = {f"J{i + 1}": float(q[i]) for i in range(6)}
     except Exception:  # noqa: BLE001
-        q = [0.0] * 6
-    return {f"J{i + 1}": float(q[i]) for i in range(6)}
+        q = {f"J{i + 1}": 0.0 for i in range(6)}
+    return {k: float(v) for k, v in dict(q).items()}
 
 
 def now_s() -> float:
@@ -283,11 +291,10 @@ class Cycle:
                 self.log(f"  停机步骤：{ph}" + (f"（z={ps.get('z')}）"
                                                if ps.get("z") is not None else ""))
             # 54.3 第 3 条：在"要开始失能"这一刻记一次读数（那时臂已在搁架上）
-            if q_before is None and str(ph).startswith("disabled_"):
-                try:
-                    q_before = b.q_actual()
-                except Exception:  # noqa: BLE001
-                    q_before = None
+            # 58.2 第 2 条同类：现读（state 里的 q 在失能以后是预演的 0，拿它比等于没比）；
+            # 读不到就是 None，下面 _park_ok 按“判据缺一项”判不过
+            if q_before is None and (ph == "at_park" or str(ph).startswith("disabled_")):
+                q_before = b.q_now()
             # 52.4 第 1 条：catch_failed 也是结束（原来不在结束集合里，会等满 600 s）
             if ph in PARK_END:
                 break
@@ -313,7 +320,7 @@ class Cycle:
         if self.args.mode == "mock":
             q_after = [0.0] * 6
         else:
-            q_after = b.q_actual()
+            q_after = b.q_now()
         rec["q_after_disable"] = q_after
         # I₁ ≤ 0.5·I₀
         try:
@@ -346,10 +353,7 @@ class Cycle:
         if self.args.mode == "mock":
             rec["q_after_disable"] = [0.0] * 6
         else:
-            try:
-                rec["q_after_disable"] = b.q_actual()
-            except Exception:  # noqa: BLE001
-                rec["q_after_disable"] = None
+            rec["q_after_disable"] = b.q_now()
         rec["q_before_disable"] = q_before
         verdict, why = self._park_ok(b, rec)
         rec["ok"] = verdict
@@ -366,17 +370,11 @@ class Cycle:
         self.log(f"失能后静置 {SETTLE_S:.0f} s，看前臂是否翘头……")
         q_a = None
         if self.args.mode != "mock":
-            try:
-                q_a = b.q_actual()
-            except Exception:  # noqa: BLE001
-                q_a = None
+            q_a = b.q_now()
         time.sleep(SETTLE_S if not self.args.auto else 1.0)
         rec["settle_s"] = SETTLE_S
         if self.args.mode != "mock" and q_a is not None:
-            try:
-                q_b = b.q_actual()
-            except Exception:  # noqa: BLE001
-                q_b = None
+            q_b = b.q_now()
             if q_b is not None:
                 rec["settle_drift_deg"] = [round(float(y) - float(x), 3)
                                            for x, y in zip(q_a, q_b)]
@@ -445,6 +443,10 @@ class Cycle:
         if self.args.mode == "mock":
             self.log("mock：模拟断电（不走 ECB 断电检测）")
             lat = cfgmod.load_disabled_latch() or {}
+            try:
+                b._mock_q_at_off = dict(b.e.bus.q)      # 臂断电以后还在这儿
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 b.e.disconnect()
             except Exception:  # noqa: BLE001
@@ -584,24 +586,22 @@ class Cycle:
                 raise RuntimeError("10 分钟内网页上没有完成使能：停在这一步（臂还在搁架上）")
             self.take_back(b, "使能")
         # 58.2 第 3 条：state 有推送延迟（刚使能那一拍还可能是 q=0 的旧缓存，mock 里就比出过
-        # 90° 的假差）。先等状态刷新过至少一轮，再等六颗都有位置、而且两次相邻的读数
-        # 都不是全 0（预演的 q=0 就是那个旧缓存），才拿来比对。
+        # 90° 的假差）。先等状态刷新过至少一轮，再等六颗都有位置、而且不是全 0
+        # （预演的 q=0 就是那个旧缓存），才拿来比对。
         time.sleep(0.6)
         t0 = now_s()
-        prev = None
         while now_s() - t0 < 5.0:
             st = b.state()
             q_now = [j.get("out_deg") for j in (st.get("joints") or [])]
             fresh = (st.get("startup_done") and len(q_now) == 6
                      and all(v is not None for v in q_now)
-                     and not all(abs(float(v)) < 1e-6 for v in q_now)
-                     and q_now != prev)
+                     and not all(abs(float(v)) < 1e-6 for v in q_now))
             if fresh:
                 break
-            prev = q_now
             time.sleep(0.1)
         else:
-            raise RuntimeError("使能以后 5 s 内 state 里六颗的位置还没刷新：这一轮没过")
+            raise RuntimeError("使能以后 5 s 内 state 里六颗的位置还没刷新：这一轮没过"
+                               f"（startup_done={st.get('startup_done')} q={[j.get('out_deg') for j in st.get('joints') or []]}）")
         chk = ((st.get("park") or {}).get("check") or {})
         rec["park_check"] = {"ok": chk.get("ok"), "max_diff_deg": chk.get("max_diff_deg"),
                              "reason": chk.get("reason")}
@@ -620,7 +620,7 @@ class Cycle:
             if j.get("pos_invalid"):
                 bad.append(f"{j.get('name')} 读数异常")
         if bad:
-            raise RuntimeError("离开搁架前有问题：" + "，".join(bad))
+            raise RuntimeError("离开搁架前有报警 / 没使能 / 读数异常：" + "，".join(bad))
         self.log("离开搁架（J2 单独抬到 30° → 收拢点）")
         q0 = b.q_actual()
         rec["q_before_unpark"] = q0

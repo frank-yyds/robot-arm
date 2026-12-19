@@ -112,12 +112,14 @@ class WaitTimeout(StopByRule):
                          f"{timeout_s / 60:.0f} 分钟内没有回话（问的是：{asked}）")
 
 
-def ask_input(text: str, timeout_s: float = USER_WAIT_S) -> str:
-    """input() 带超时（第零节"等用户不超过 10 分钟"）。
+def ask_input(text: str, timeout_s: float | None = None) -> str:
+    """input() 带超时（第零节"等用户不超过 10 分钟"）。timeout_s 不写就用现在的 USER_WAIT_S。
 
     stdin 有 fileno（终端 / 管道）时用 select 等到点；没有 fileno（自检里喂的 StringIO）
     就退回普通 input()。EOF 照旧抛 EOFError，由调用方处理。
     """
+    if timeout_s is None:
+        timeout_s = USER_WAIT_S
     try:
         fd = sys.stdin.fileno()
     except Exception:  # noqa: BLE001
@@ -252,8 +254,18 @@ class Batcher:
             except EOFError:
                 ans = ""
             if ans not in ("接管", "强制接管", "takeover"):
-                raise RuntimeError(
-                    f"控制权在 {owner} 手里，脚本没有去抢（52.4 第 2 条）：先在网页上处理")
+                # 58.2 第 1 条：用户照提示在网页上点了“只查看”（或关了标签）→ 控制权已经空出来，
+                # 接着往下拿（原来还要重跑一次脚本）
+                try:
+                    if (self.state().get("control") or {}).get("owner"):
+                        raise RuntimeError(
+                            f"控制权在 {owner} 手里，脚本没有去抢（52.4 第 2 条）：先在网页上处理")
+                except RuntimeError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    raise RuntimeError(f"控制权在 {owner} 手里，脚本没有去抢（52.4 第 2 条）：先在网页上处理"
+                                       f"（再读状态失败：{exc}）") from None
+                self.notes.append(f"控制权：用户在网页上点了“只查看”，{owner} 交出以后脚本拿到")
             try:
                 j = self._post("/api/takeover", {"client_id": self.client_id,
                                                  "config_version": str(s.get("config_version") or ""),
@@ -504,7 +516,7 @@ class Batcher:
         self.token = ""
         self._save_token("")
 
-    def ask(self, text: str, accept, where: str, timeout_s: float = USER_WAIT_S) -> str:
+    def ask(self, text: str, accept, where: str, timeout_s: float | None = None) -> str:
         """问用户一句，只收 accept 里的词（55.3 第 8 条）；超过 timeout_s 没回话抛 WaitTimeout。"""
         try:
             ans = ask_input(text, timeout_s)
@@ -515,7 +527,9 @@ class Batcher:
                              f"输入的是“{ans}”，要“{'/'.join(accept)}”")
         return ans
 
-    def take_back_after_web(self, what: str, timeout_s: float = USER_WAIT_S) -> None:
+    def take_back_after_web(self, what: str, timeout_s: float | None = None) -> None:
+        if timeout_s is None:
+            timeout_s = USER_WAIT_S
         """58.2 第 1 条：用户在网页上做完这一步以后点“只查看”；脚本只读 state 等控制权
         空出来（不要控制权也能读），再拿回。网页一直不交出来 → WaitTimeout。"""
         if self.e is not None:
@@ -568,6 +582,18 @@ class Batcher:
             except Exception as exc:  # noqa: BLE001
                 text += f"；交出控制权没做成：{exc}"
         return text
+
+    def q_now(self):
+        """现读一次六颗位置（不走 state 缓存；读不到返回 None）。"""
+        try:
+            r = self.e.park_read_q_now() if self.e is not None else self._post("/api/park/read_q", {})
+        except Exception:  # noqa: BLE001
+            return None
+        q = (r or {}).get("q")
+        if not (r or {}).get("ok") or not isinstance(q, list) or len(q) != 6 \
+                or any(v is None for v in q):
+            return None
+        return [float(v) for v in q]
 
     def park_verify_off(self) -> dict:
         """58.2 第 2 条：提示“可以断电”以前现读一次（六颗电源、startup_done、位置对 parked_q、
@@ -2101,6 +2127,16 @@ def run_mock(args) -> dict:
     # 金属臂是 −90，G2 靠 confirmed=True 盖住了这 182°，“mock 全过”说明不了流程）。
     pk = e.park_config()
     q_park = [float(v) for v in ((pk.get("poses") or {}).get("park") or [0.0] * 6)]
+    # 67.1：真机配置里 59.3 第 8 步存的 parked_q（“手放”，腕是垂着的，J4 = 57.9）和
+    # poses.park（J4 = 90）差 32°。mock 从搁架启动要比对的就是这份 parked_q，所以起始姿态
+    # 用它（没有才用 poses.park）；否则第一步“离开搁架”就被启停比对拦下（carry/64 上就是这样）。
+    from arm.executor import _parked_q_list
+    q_hand = _parked_q_list(pk)
+    src = "poses.park"
+    if q_hand:
+        q_park = q_hand
+        src = "park.json 的 parked_q（手放）"
+    print(f"[g1] mock 起始姿态：{src} {q_park}", flush=True)
     start = {f"J{i + 1}": q_park[i] for i in range(6)}
     e.bus.q.update(start)
     e.bus.target.update(start)

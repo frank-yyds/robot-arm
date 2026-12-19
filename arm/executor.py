@@ -717,6 +717,19 @@ class Executor:
                 pass
         return {"ok": True}
 
+    def park_read_q_now(self) -> dict:
+        """现读一次六颗位置（只读，不走 state 的缓存）。G2 的失能前后漂移用：停机以后
+        `startup_done` 是假，/api/state 里的 q 是预演的 0，不能拿它比。"""
+        if self.bus is None:
+            return {"ok": False, "q": None, "reason": "没连执行器"}
+        try:
+            st = self.bus.read_all(full=False)
+            q = [None if st.get(n) is None else st[n].out_deg for n in self.robot.joint_names]
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "q": None, "reason": f"读位置出错：{exc}"}
+        return {"ok": all(v is not None for v in q), "q": q,
+                "reason": "" if all(v is not None for v in q) else "有读不到的"}
+
     def park_verify_off(self) -> dict:
         """58.2 第 2 条：提示"可以断电"以前**现读一次**臂现在的样子。
 
@@ -6058,6 +6071,9 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/yield":
                 # 58.2 第 1 条：只查看——交出控制权，不停任何东西（忙的时候拒）
                 return self._json(200, {"ok": True, **EXEC.yield_control(str(body.get("token") or ""))})
+            if p == "/api/park/read_q":
+                # 58.2 第 2 条同类：现读一次位置（只读，不要控制权）
+                return self._json(200, EXEC.park_read_q_now())
             if p == "/api/park/verify_off":
                 # 58.2 第 2 条：断电前现读六颗电源 / 位置（只读）
                 EXEC.require_control(body)
