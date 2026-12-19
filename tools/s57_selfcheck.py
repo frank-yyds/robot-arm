@@ -227,8 +227,13 @@ def s57_2_1_on_shelf() -> None:
     check("s57_2_1a_z_lim z 上限 = 搁架上沿 + 30（不写死）",
           abs(hit["z_lim"] - (top + SHELF_OVERHEAD_CLEAR_MM)) < 1e-6, f"{hit['z_lim']} = {top} + {SHELF_OVERHEAD_CLEAR_MM}")
     fp = hit["footprint"]
-    check("s57_2_1a_footprint_real_config 判定区中心是配置里的搁架中心 (0, −303)，不是默认的 (0, 0)",
-          abs(fp["cx"]) < 1e-6 and abs(fp["cy"] + 303.0) < 0.01, f"center=({fp['cx']}, {fp['cy']})")
+    # 64：59.3 第 8 步量过以后搁架中心是 (5.416, −302.952)，不再写死 (0, −303)；
+    # 判“等于配置里的中心、而且离设计位置 (0, −303) 不超过 10 mm”，不是默认的 (0, 0)
+    _c = [float(v) for v in ((e.park_cfg.get("shelf") or {}).get("center") or [0.0, -303.0])[:2]]
+    check("s57_2_1a_footprint_real_config 判定区中心 = 配置里的搁架中心（离设计位置 (0, −303) ≤ 10 mm），不是默认的 (0, 0)",
+          abs(fp["cx"] - _c[0]) < 1e-6 and abs(fp["cy"] - _c[1]) < 1e-6
+          and abs(_c[0]) <= 10.0 and abs(_c[1] + 303.0) <= 10.0,
+          f"center=({fp['cx']}, {fp['cy']})")
     q_air = [-90.0, 20.0, 20.0, 90.0, 0.0, 0.0]
     hit2 = e._shelf_zone_hit(q_air)
     check("s57_2_1a_air_not_on_shelf 臂抬起来的姿态不算在搁架上", not hit2["on"], f"on={hit2['on']} names={hit2['names'][:4]}")

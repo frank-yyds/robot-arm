@@ -136,7 +136,10 @@ def s54_1() -> None:
 
     # ---- 54.1 第 4 条：设零时只写 Homing + 宽限位，不写限流 ----
     wide = {n: _measure_limits(n) for n in ("J1", "J2", "J3", "J4", "J5", "J6")}
-    want = {"J1": 160.0, "J2": 110.0, "J3": 147.0, "J4": 156.0, "J5": 155.0, "J6": 185.0}
+    # 64：J2 的设计半行程改成实测 104.63（PC 12-19 放宽），宽限位跟着是 114.63；其余照旧
+    from arm.calib import JOINT_MECH as _JM
+    want = {"J1": 160.0, "J2": round(float(_JM["J2"]["design_deg"]) + 10.0, 2),
+            "J3": 147.0, "J4": 156.0, "J5": 155.0, "J6": 185.0}
     check("s54_1_4_measure_wide 六颗的测量用宽限位（机械限位外 10°）",
           all(abs(wide[n][1] - want[n]) < 1e-9 for n in want), str({n: wide[n][1] for n in want}))
     check("s54_1_4_measure_wide_not_config 这一组不记进配置",
