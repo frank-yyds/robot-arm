@@ -421,6 +421,9 @@ class JointBus:
                   "warnings": [], "chain": {}}
         positions: dict[str, float] = {}
         hold_ref: dict[str, float] = {}
+        # 64.3 第 1 条：每颗“切保持前后”的位置/目标/模式/报警，走完（或中途被拒）由执行器写进 events
+        report["hold_switch"] = []
+        self._startup_report_partial = report
 
         # ---- 1) J6→J1：零扭矩使能 + 读核 ----
         for name in reversed(self.order):
@@ -491,6 +494,10 @@ class JointBus:
             report["zero_torque"].append({
                 "name": name, "mode": mode,
                 "current_a": None if cur is None else round(cur, 3),
+                "alarm": tel.error,            # 64.3 第 1 条：零扭矩使能后（清过一次）的报警码
+                "pos_deg": round(c.out_deg(pos), 3),
+                "pos_before_deg": (None if pos_before is None
+                                   else round(c.out_deg(pos_before), 3)),
             })
             report["enabled"].append({
                 "name": name, "pos_turns": round(pos, 5),
@@ -566,6 +573,8 @@ class JointBus:
                 self._disable_all_quiet()
                 raise StartupRefused(f"{name} 进入保持前读不到位置；已全部失能")
             hold_ref[name] = c.out_deg(pos)
+            _sw = {"name": name,
+                   "before": self._hold_switch_row(m, c, pos, None)}
             m.set_target_turns(pos)       # 目标=当前位置，不跳变
             time.sleep(0.02)
             m.set_target_turns(pos)       # 再发一次，降低丢包导致切模式阶跃
@@ -586,6 +595,8 @@ class JointBus:
             acc_deg_s2 = prof["acc_deg_s2"]
             dec_deg_s2 = prof["dec_deg_s2"]
             self._targets[name] = c.out_deg(pos)
+            _sw["after"] = self._hold_switch_row(m, c, m.pos_turns(), pos)
+            report["hold_switch"].append(_sw)
             for item in report["enabled"]:
                 if item["name"] == name:
                     item["profile_deg_s"] = round(vel_deg_s, 2)
@@ -625,6 +636,20 @@ class JointBus:
         report["msg"] = "零扭矩使能/读核/成链检查通过；已切 S 曲线保持"
         self.startup_report = report
         return report
+
+    def _hold_switch_row(self, m, c, pos, target_turns) -> dict:
+        """64.3 第 1 条：切保持前/后这一颗的位置、目标、模式、报警（读不到写 None，不猜）。"""
+        def _safe(fn, default=None):
+            try:
+                return fn()
+            except Exception:  # noqa: BLE001
+                return default
+        mode = _safe(m.mode)
+        alarm = _safe(lambda: m.error(timeout=0.1, retries=1))
+        pos2 = pos if pos is not None else _safe(m.pos_turns)
+        return {"pos_deg": None if pos2 is None else round(c.out_deg(pos2), 3),
+                "target_deg": None if target_turns is None else round(c.out_deg(target_turns), 3),
+                "mode": mode, "alarm": alarm}
 
     def try_takeover(self) -> dict:
         """30.6 第 4 条：重连时六颗还使能着 → “接管”，不跑启动序列。

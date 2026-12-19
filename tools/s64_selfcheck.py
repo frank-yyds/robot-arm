@@ -130,6 +130,71 @@ def main() -> int:
           and "假拦 " in out and "不算不过" in out,
           " | ".join(x.strip()[:60] for x in out.strip().splitlines()[-5:]))
 
+    print("\n== 64.3 第 1 条：使能报告进 events、非零报警触发快照 ==")
+    import json as _json
+    import os as _os
+    import time as _time
+    import tempfile as _tf
+    from arm.executor import Executor as _Ex
+    rd = _tf.mkdtemp(prefix="s64_runs_")
+    ex = _Ex({"bind_host": "127.0.0.1", "bind_port": 0, "ecb_ip": "", "idle_park_s": 3600,
+              "push_hz": 10, "state_push_hz": 10, "runs_dir": rd})
+    ex.connect("mock")
+    ev_path = ex.session.events_path
+    # (1) 报告格式化：mock 的 enable_all 不出真机那份报告，这里照 JointBus.enable_all 的格式造一份
+    rep = {"elapsed_s": 3.2, "warnings": ["J2 限流 4.00 A ≠ 要求 6.00 A（启动不改写，记录）"],
+           "zero_torque": [{"name": "J4", "mode": 1, "current_a": 0.0, "alarm": 0x0200,
+                            "pos_deg": 0.006, "pos_before_deg": 0.007}],
+           "hold_switch": [{"name": "J4",
+                            "before": {"pos_deg": 0.006, "target_deg": None, "mode": 1, "alarm": 0x0200},
+                            "after": {"pos_deg": 0.006, "target_deg": 0.006, "mode": 6, "alarm": 0x0200}}]}
+    ex._log_enable_report(rep, "成功")
+    ex._log_enable_report({"zero_torque": [{"name": "J6", "mode": 1, "alarm": None,
+                                            "pos_deg": 1.0, "pos_before_deg": None}]},
+                          "被拒（J6 启动核对不合格）")
+    _time.sleep(0.5)                      # 事件是攒着落盘的（0.1 s 一批），等一下再读
+    ev = [_json.loads(l) for l in open(ev_path, encoding="utf-8") if l.strip()]
+    er = [e for e in ev if e["kind"] == "enable_report"]
+    j4 = " ".join(e["text"] for e in er if e.get("joint") == "J4")
+    j2 = " ".join(e["text"] for e in er if e.get("joint") == "J2")
+    j6 = [e["text"] for e in er if e.get("joint") == "J6" and "被拒" not in e["text"]]
+    heads = [e["text"] for e in er if not e.get("joint")]
+    check("s64_3_1_enable_report 每次使能写一条总览 + 每颗一条（零扭矩后 / 切保持前后 的位置、目标、模式、报警）",
+          len(er) >= 14 and "用时 3.2 s" in heads[0] and "J2 限流 4.00 A" in heads[0]
+          and "零扭矩使能后 模式 1 报警 0x0200 位置 0.006°（使能前 0.007°）" in j4
+          and "切保持前 位置 0.006° 模式 1 报警 0x0200" in j4
+          and "切保持后 位置 0.006° 目标 0.006° 模式 6 报警 0x0200" in j4
+          and "切保持 没走到这一颗" in j2
+          and "报警 读不到" in j6[0] and "使能前 None°" in j6[0]
+          and any("使能被拒（J6 启动核对不合格）" in h for h in heads),
+          f"enable_report 事件 {len(er)} 条；首条：{heads[0][:90]}")
+    # (2) 非零报警 → 事故快照（直接调状态回读那一拍）
+    # mock 总线没有 read_status（状态回读那一拍只在真机总线上跑），这里照它的返回格式喂进去
+    import types as _types
+    ex._last_states = {n: _types.SimpleNamespace(mode=6, error=0, enabled=True, mode_read_at=0.0)
+                       for n in ex.bus.order}
+    ex.bus.read_status = lambda timeout=0.08: {
+        n: {"mode": 6, "error": (0x0004 if n == "J3" else 0), "power": 1} for n in ex.bus.order}
+    ex._last_status_at = 0.0
+    ex.bus.startup_done = True
+    from unittest import mock as _mock
+    with _mock.patch("arm.executor.JointBus", object):      # 那一拍只对真机总线跑；mock 总线放进去
+        ex._status_tick(ex._last_states)
+    _time.sleep(0.2)
+    inc_dir = ex.session.incidents_dir
+    incs = sorted((d.name, sorted(_os.listdir(inc_dir / d.name)))
+                  for d in _os.scandir(inc_dir) if d.is_dir()) if inc_dir.exists() else []
+    trig = ""
+    if incs:
+        trig = (inc_dir / incs[-1][0] / "trigger.json").read_text(encoding="utf-8")
+    ev2 = [_json.loads(l) for l in open(ev_path, encoding="utf-8") if l.strip()]
+    chg = [e["text"] for e in ev2 if e["kind"] == "alarm_change" and e.get("joint") == "J3"]
+    check("s64_3_1_alarm_incident 任一颗报非零报警 → 记 alarm_change 事件 + 存一份事故快照（trigger 里带原文）",
+          bool(incs) and "报警码非 0" in trig and "0x0004" in trig
+          and any("0x0004" in c for c in chg),
+          f"快照 {len(incs)} 份 {incs[-1][1] if incs else ''}；事件 {chg[:1]}")
+    ex.disconnect()
+
     print(f"\n结果：{len(FAILS)} 条没过" if FAILS else "\n结果：过（0 条没过）")
     for f in FAILS:
         print("  没过：" + f)

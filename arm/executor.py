@@ -1417,9 +1417,14 @@ class Executor:
                             f"{'—' if prev_err is None else f'0x{int(prev_err):04X}'}）",
                             joint=n)
                         if int(row["error"]):
+                            # 64.3 第 1 条：原来传了 incident() 没有的 joint= 参数，每次 TypeError
+                            # 被下面的 except 吞掉——报警事件一直在记、快照一次没存（12-19 两次报警都没有）
                             self.session.incident(
-                                "报警码非 0", joint=n,
-                                detail={"报警": f"0x{int(row['error']):04X}"})
+                                "报警码非 0",
+                                detail={"报警": f"0x{int(row['error']):04X}",
+                                        "原文": f"{n} 报警 0x{int(row['error']):04X}（上一拍 "
+                                                f"{'—' if prev_err is None else f'0x{int(prev_err):04X}'}）"},
+                                joints={n: f"0x{int(row['error']):04X}"})
                     except Exception:  # noqa: BLE001
                         pass
             if row.get("power") is not None:
@@ -2334,9 +2339,8 @@ class Executor:
             raise MotionError("零扭矩拖动中，先锁定保持")
         if self.calib.active:
             raise MotionError("16.3 校准会话还在：先结束它")
-        rep = self.bus.enable_all(
-            bool(confirmed_supported), bool(power_cycle_confirmed),
-            allow_restart=False, calibration_mode=True)
+        rep = self._enable_all_logged(bool(confirmed_supported), bool(power_cycle_confirmed),
+                                      calibration_mode=True)
         self.calib59.note_enabled()
         self.pending = None
         self.preview = None
@@ -2345,6 +2349,55 @@ class Executor:
         self.msg = "标定模式已使能（J6→J1），S 曲线保持；现在点动/记零/对方向"
         return {"ok": True, "report": rep, "msg": self.msg,
                 "startup_done": bool(getattr(self.bus, "startup_done", False))}
+
+    def _enable_all_logged(self, confirmed_supported: bool, power_cycle_confirmed: bool,
+                           allow_restart: bool = False, calibration_mode: bool = False) -> dict:
+        """64.3 第 1 条：每次使能（成功或被拒）都把启动序列的报告写进 events。"""
+        self.bus._startup_report_partial = {}
+        try:
+            rep = self.bus.enable_all(confirmed_supported, power_cycle_confirmed,
+                                      allow_restart=allow_restart,
+                                      calibration_mode=calibration_mode)
+        except Exception as exc:  # noqa: BLE001
+            self._log_enable_report(None, f"被拒（{exc}）")
+            raise
+        self._log_enable_report(rep, "成功")
+        return rep
+
+    def _log_enable_report(self, rep: dict | None, outcome: str) -> None:
+        """64.3 第 1 条：每次使能把启动序列的报告写进 events（每颗切保持前后的位置、目标、模式、报警）。
+
+        outcome = "成功" 或拒绝/失败的原文。被拒在中途时 rep 是 enable_all 留下的那份部分报告。
+        """
+        if not self.recorder:
+            return
+        rep = rep or getattr(self.bus, "_startup_report_partial", None) or {}
+
+        def fa(v):       # 报警码：None 写“读不到”
+            return "读不到" if v is None else f"0x{int(v):04X}"
+        try:
+            zt = {r.get("name"): r for r in (rep.get("zero_torque") or [])}
+            self.recorder.command(
+                "enable_report",
+                f"使能{outcome}；用时 {rep.get('elapsed_s')} s；零扭矩使能到 {len(zt)} 颗；"
+                f"切保持 {len(rep.get('hold_switch') or [])} 颗"
+                + ("；警告：" + "；".join(rep.get("warnings") or []) if rep.get("warnings") else ""))
+            for n in self.bus.order:
+                z = zt.get(n) or {}
+                sw = next((x for x in (rep.get("hold_switch") or []) if x.get("name") == n), None)
+                parts = [f"零扭矩使能后 模式 {z.get('mode')} 报警 {fa(z.get('alarm'))} "
+                         f"位置 {z.get('pos_deg')}°（使能前 {z.get('pos_before_deg')}°）"]
+                if sw:
+                    b, a = sw.get("before") or {}, sw.get("after") or {}
+                    parts.append(f"切保持前 位置 {b.get('pos_deg')}° 模式 {b.get('mode')} "
+                                 f"报警 {fa(b.get('alarm'))}")
+                    parts.append(f"切保持后 位置 {a.get('pos_deg')}° 目标 {a.get('target_deg')}° "
+                                 f"模式 {a.get('mode')} 报警 {fa(a.get('alarm'))}")
+                else:
+                    parts.append("切保持 没走到这一颗")
+                self.recorder.command("enable_report", "；".join(parts), joint=n)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _require_gate(self, what: str) -> None:
         """52.1 第 1 条：所有会写电机的入口都先调它。"""
@@ -6203,13 +6256,14 @@ class Handler(BaseHTTPRequestHandler):
                 # 52.3 第 3 条：不再按 park_stop 标记自动给 allow_restart——
                 # 六颗都失能（含正常停机）就走完整启动序列；中途中止、还带着
                 # park_stop 标记的，enable_all 自己会拒绝并提示“全部失能/断电”。
-                rep = EXEC.bus.enable_all(
+                rep = EXEC._enable_all_logged(
                     bool(body.get("confirmed_supported")),
                     bool(body.get("power_cycle_confirmed")),
                     # 55.2 第 4 条：只有正常停机走完（park_result == "parked"）才可以不断电再使能；
-                # 停机中途中止、disable_failed、失能那一段按了停、就地失能都要断电。
-                allow_restart=bool((EXEC.bus.latch_status() or {}).get("park_stop")
-                                   and (EXEC.park_step or {}).get("park_result") == "parked"))
+                    # 停机中途中止、disable_failed、失能那一段按了停、就地失能都要断电。
+                    allow_restart=bool((EXEC.bus.latch_status() or {}).get("park_stop")
+                                       and (EXEC.park_step or {}).get("park_result") == "parked"))
+                # 35.2 第 4 条：启动前只读到的 0x1C/0x1D/0x1E 记进会话
                 # 35.2 第 4 条：启动前只读到的 0x1C/0x1D/0x1E 记进会话
                 try:
                     pb = (rep or {}).get("profile_before") or {}
