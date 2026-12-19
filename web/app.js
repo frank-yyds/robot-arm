@@ -2605,6 +2605,15 @@ function calib59QText(n) {
     ? Number(j.out_deg).toFixed(2) + '°' : '—';
 }
 
+// 64.3 第 7 条：第 3、4 步表格"当前"那一格，报警码不是 0 时在读数后面用红字写"报警 0x____"（和日志一样四位）
+function calib59QHtml(n) {
+  const j = ((STATE && STATE.joints) || []).find((x) => x.name === n);
+  const err = j ? Number(j.error) : 0;
+  const alarm = (Number.isFinite(err) && err !== 0)
+    ? ` <span style="color:#ff6b6b">报警 0x${err.toString(16).toUpperCase().padStart(4, '0')}</span>` : '';
+  return calib59QText(n) + alarm;
+}
+
 function calib59Signature(c) {
   if (!c) return 'null';
   return JSON.stringify({
@@ -2630,7 +2639,7 @@ function updateCalib59Live(c) {
   if (!c) return;
   for (const n of M59_JOINTS) {
     const el = document.getElementById('m59-q-' + n);
-    if (el) el.textContent = calib59QText(n);
+    if (el) el.innerHTML = calib59QHtml(n);
   }
 }
 
@@ -2708,7 +2717,7 @@ function renderCalib59(c) {
     const tried = (dt.plus ? '+10✓ ' : '') + (dt.minus ? '−10✓' : '');
     return `<tr>
       <td><b>${n}</b></td>
-      <td><span id="m59-q-${n}">${calib59QText(n)}</span></td>
+      <td><span id="m59-q-${n}">${calib59QHtml(n)}</span></td>
       <td>${jog(-5, '−5')}${jog(-1, '−1')}${jog(1, '+1')}${jog(5, '+5')}
           <button class="btn tiny" data-m59-jog="${n}" data-delta="10" ${bigOk}>+10</button>
           <button class="btn tiny" data-m59-jog="${n}" data-delta="-10" ${bigOk}>−10</button>
@@ -2787,7 +2796,7 @@ function renderCalib59(c) {
     </div>
     <div class="calib-note" style="margin-top:6px">
       第 1 步使能前，一只手把臂扶直，另一只手点“5 秒后使能”，倒计时后立刻去扶住手腕 J5/J6；
-      六颗进保持后慢慢松手。使能后先看第 2 步说明。
+      六颗进保持后慢慢松手。使能后六颗都是"使能"、没有报警，就直接做第 3 步。
     </div>
     ${c.idle_reminder ? '<div class="calib-note warn">已经 10 分钟没操作：没有自动动作、没有失能，请扶好臂。</div>' : ''}
 
@@ -2802,8 +2811,8 @@ function renderCalib59(c) {
       <span class="muted">${c.enabled ? '· 当前已使能保持' : (c.step0_done ? '· 当前未使能' : '· 先做完第 0 步')}</span>
     </div>
     <div class="m59-section">
-      <b>第 2 步：使能又报 0x0200</b>
-      <span class="muted">停下，把报警前 1 s 的位置/目标/模式报 PC；断电重上电，臂整个放搁架上再使能一次；
+      <span style="color:#888"><b style="color:#888;font-weight:normal">第 2 步（只有使能时报了 0x0200 才看）</b>
+      如果第 1 步使能时有一颗报 0x0200：停下，把报警前 1 s 的位置/目标/模式报 PC；断电重上电，臂整个放搁架上再使能一次；
       还报就停下等 PC；不报就用 ±5° 点动把臂立起来。</span>
     </div>
     <div class="m59-section">

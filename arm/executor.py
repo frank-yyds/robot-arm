@@ -6568,6 +6568,11 @@ def main(argv=None) -> int:
     except cfgmod.MachineNotSelected as exc:
         print(f"✗ 不启动：{exc}", file=sys.stderr)
         return 2
+    # 66 第 3 条：旧臂已经拆了。真机模式下 --arm old 不启动（mock 不管）；connect() 里还有一道
+    if arm == "old" and not args.mock:
+        print("✗ 不启动：旧臂已经拆了，用 --arm metal（真机模式下不启动 --arm old；mock 不受影响）",
+              file=sys.stderr)
+        return 2
     print(f"配置：{arm}（{cfgmod.CONFIG_DIR}/，URDF {cfgmod.URDF.name}）", flush=True)
     # 54.2 第 16 条：启动日志里写明读的是哪个 executor.json（两套臂都是 config/executor.json）
     print(f"执行器配置：{cfgmod.executor_path()}", flush=True)
