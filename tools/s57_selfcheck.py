@@ -315,6 +315,9 @@ def s57_2_6_7_9_10() -> None:
     bus = e.bus
     saved = bus.current_limit_readback.get("J2")
     bus.current_limit_readback["J2"] = None
+    # 58.1 第 1 条：入口先要六颗确认失能、startup_done 假，不然先被“臂在保持”拦下
+    bus.disable_all(True, "自检：先全部失能")
+    bus.startup_done = False
     try:
         msg = raises(lambda: e.write_limits_all(), "回读不到")
     finally:

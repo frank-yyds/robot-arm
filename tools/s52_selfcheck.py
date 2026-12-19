@@ -850,8 +850,15 @@ def s52_5() -> None:
         now = FB.build()
         key = lambda r: (r["name"], r["link"], [round(float(v), 3) for v in r["p0"]],
                          [round(float(v), 3) for v in r["p1"]], round(float(r["r"]), 3))
-        # 60.3 第 3 条：围栏体要等 59 标定配置并进来以后再 --apply；先登记“等 59 标完”。
-        print("SKIP  52.5-3 fence_bodies 等 59 标完（围栏体照 58.1 第 6 条）")
+        # 58.1 第 6 条：59 标完、--apply 做过，配置里的围栏体要和 URDF 算出来的一致。
+        import subprocess as _sp
+        _r2 = _sp.run([sys.executable, str(ROOT / "tools" / "fence_bodies_from_urdf.py"), "--check"],
+                      capture_output=True, text=True, env={**_os.environ, "ARM_CONFIG": ARM})
+        cfg_now = raw.get("fence_bodies") or []
+        check("52.5-3 fence_bodies 配置里的围栏体和 URDF 算出来的一致（--apply 做过）",
+              [key(r) for r in cfg_now] == [key(r) for r in now]
+              and "和算出来的一致" in _r2.stdout,
+              f"配置 {len(cfg_now)} 个 / 算出来 {len(now)} 个；--check 退出 {_r2.returncode}")
         by = {r["name"]: r for r in now}
         import numpy as _np
         from arm.kinematics import RobotModel as _RM

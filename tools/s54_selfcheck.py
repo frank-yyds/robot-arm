@@ -447,10 +447,12 @@ def s54_2() -> None:
                         "--check"], capture_output=True, text=True,
                        env={**os.environ, "ARM_CONFIG": ARM})
     if METAL:
-        # 60.3 第 3 条：围栏体要等 59 标定的配置并进来以后才 --apply；
-        # 现在先登记“等 59 标完”，不把这项当成本轮代码失败。
-        print("SKIP  s54_2_10_fence_urdf 等 59 标完（围栏体照 58.1 第 6 条，"
-              "标定配置并进来以后再 --apply）")
+        # 58.1 第 6 条：59 标完、--apply 做过，这一项恢复成真检查（--check 退出码 + 输出）。
+        tail = (r.stdout or "").strip().splitlines()[-6:]
+        check("s54_2_10_fence_urdf 围栏体和 URDF 算出来的一致、没有大件没盖住、离地比对过（--check 退出 0）",
+              r.returncode == 0 and "没被围栏体盖住的大件：无" in r.stdout
+              and "一致" in r.stdout and "离地比对不过" not in r.stdout,
+              " | ".join(x.strip() for x in tail)[:230])
 
     # ---- 54.2 第 11 条：逆变器温度 1 Hz ----
     esrc = (ROOT / "arm" / "executor.py").read_text(encoding="utf-8")

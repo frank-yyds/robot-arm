@@ -31,9 +31,10 @@
 * J1 电机那一坨（URDF link1 的盒）挂到 **link1** 上，单独一个体（原来被当成让底座盒盖住了——
   那是 base 上的体，根本不跟着 J1 转）；
 * `coverage()` 只拿**同一个 link 上**的体去比（原来跨 link 比，link3 的件会被 link1 的体“盖住”）；
-* `--check` 另外用 URDF 的 FK 独立算一遍：J2、J3 一片姿态里每个 collision 的最低点，
+* `--check` 另外按 URDF 的 collision 采样点算一遍：J2、J3 一片姿态里每个 collision 的最低点，
   和围栏体算出来的离地逐个姿态比——围栏体不许比 URDF 乐观（漏拦），也不许把 URDF 说够高的
-  姿态判成离地不够（假拦）。
+  姿态判成离地不够（假拦）。FK 两边是同一个 RobotModel.fk_frames，**不算独立**（58.1 第 6 条：
+  执行器的 FK 47.1 时和 PC 对过，这一条不挡，回报里别写“独立”）。
 """
 from __future__ import annotations
 
@@ -43,6 +44,8 @@ import math
 import sys
 from pathlib import Path
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
@@ -51,6 +54,7 @@ from arm.kinematics import RobotModel  # noqa: E402
 
 # URDF 的 collision 里哪几件算“运动件”（要参加离地 25 mm），以及哪几件固定不动
 GROUND_NO = {"base", "link1"}          # 底座盒、T1 大盘：固定/贴在底座上，不参加离地
+OPT_TOL_MM = 0.5                        # 围栏体比 URDF 乐观多少以内算一致
 
 
 def _u(v: float) -> float:
@@ -175,6 +179,15 @@ SPECS = [
     ("J6_NE30", "link5", (0.0, -8.9, 79.2), "y", 64.8, "wrist", True,
      "URDF link5 的 NE30 圆柱，origin (0, −8.9, 79.2)、rpy 翻滚 90° 所以轴沿 y；"
      "半径同 J5_NE30"),
+    # 58.1 第 6 条：link5 上 y = 26.5 那一串板（两块 56×6×9.5 的横板 z 56…107、中间两块
+    # 9.5×6×37 的竖板，#86/#101 手腕支架的一部分）。原来没有体：J5 = ±90 时它是全臂最低的件，
+    # --check 报“围栏体比 URDF 乐观 10.9 mm / URDF < 25 而围栏体 ≥ 25”。四块板合起来是
+    # x ±28、y ±3、z 51.25…107.25 的框：胶囊沿 x（最宽方向）放，r = √(3² + 27.75²) ≈ 27.9 取 28.2
+    # 包住 8 个角；J5 转 90° 以后竖直方向是 z，胶囊只比板子多 28.2 − 27.75 ≈ 0.5 mm
+    # （沿 z 放的话端帽要多伸 24 mm，J5 = ±90 的姿态会多出一片假拦）。
+    ("手腕支架_y26", "link5", (0.0, 26.5, 81.5), "x", 55.4, 28.2, True,
+     "URDF link5 上 y = 26.5 的四块板（56×6×9.5 ×2、9.5×6×37 ×2，#86/#101 手腕支架），"
+     "用一个沿 x、长 55.4、r = 28.2 的胶囊包住；58.1 第 6 条补上"),
 ]
 
 
@@ -249,6 +262,14 @@ def coverage(bodies: list[dict]) -> list[dict]:
     """
     robot = RobotModel(cfgmod.URDF, cfgmod.tcp_presets())
     frames = robot.fk_frames([0.0] * 6)
+    inv = {k: np.linalg.inv(v) for k, v in frames.items()}
+
+    def _into(target: str, src: str, p):
+        """58.1 第 6 条：src link 局部的点换到 target link 的局部坐标
+        （原来直接拿 link3 局部的点去比 link2 的胶囊，没加 J3 原点 z 206.6）。"""
+        T = inv[target] @ frames[src]
+        return [float(sum(T[i][k] * p[k] for k in range(3)) + T[i][3]) for i in range(3)]
+
     rows = []
     for c in _parse_links(Path(cfgmod.URDF)):
         link = c["link"]
@@ -280,6 +301,8 @@ def coverage(bodies: list[dict]) -> list[dict]:
                     continue
             ok = True
             for p in ends:
+                if bl != link:
+                    p = _into(bl, link, p)        # 同轴例外：换到上一级 link 的坐标再比
                 # 点到线段距离
                 a0, a1 = b["p0"], b["p1"]
                 v = [a1[i] - a0[i] for i in range(3)]
@@ -363,8 +386,10 @@ def ground_sweep(bodies: list[dict], ground_mm: float = 25.0) -> dict:
     姿态：J1 = 0、J4–J6 = 0，J2 ∈ −88…88、J3 ∈ −125…125（各 8° 一格）。
     URDF 口径：运动件（link2…link5）每个 collision 采样点的最低 z；
     围栏体口径：Fence.check() 给的 min_ground。
-    过不了的两样：围栏体比 URDF **乐观** > 0.5 mm（漏拦）；URDF 说离地够 25 mm、
-    围栏体却判 < 25 mm（假拦）。
+    过不了的两样：围栏体比 URDF **乐观** > OPT_TOL_MM（漏拦；58.1 第 6 条起判据和这句一致，
+    其中“URDF < 25 而围栏体 ≥ 25”单独列出来）；URDF 说离地够 25 mm、围栏体却判 < 25 mm（假拦）。
+    注意：这里的 FK 和围栏用的是同一个 RobotModel.fk_frames，不算独立（执行器的 FK 47.1 时
+    和 PC 对过）；“独立”的只是 collision 的采样点这一路口径。
     """
     from arm.fence import Fence
     robot = RobotModel(cfgmod.URDF, cfgmod.tcp_presets())
@@ -372,7 +397,9 @@ def ground_sweep(bodies: list[dict], ground_mm: float = 25.0) -> dict:
     cols = [c for c in _parse_links(Path(cfgmod.URDF)) if c["link"] not in GROUND_NO]
     pts = [(c["link"], c["kind"], c["origin"], _collision_points(c)) for c in cols]
     rows = []
-    poses = [[0.0, float(j2), float(j3), 0.0, 0.0, 0.0]
+    # 58.1 第 6 条：原来只扫 J4–J6 = 0；加 J5 = ±90 两组（手腕件翻下来的时候）
+    poses = [[0.0, float(j2), float(j3), 0.0, float(j5), 0.0]
+             for j5 in (0.0, 90.0, -90.0)
              for j2 in range(-88, 89, 8) for j3 in range(-125, 126, 8)]
     worst_opt = None     # 围栏体最乐观（离 URDF 最近）的一次
     most_cons = None     # 围栏体最保守的一次
@@ -388,7 +415,7 @@ def ground_sweep(bodies: list[dict], ground_mm: float = 25.0) -> dict:
                 if z < z_urdf:
                     z_urdf, low = z, f"{link}/{kind}@{[round(v, 1) for v in origin]}"
         f_min = float(fence.check(q, "flange", 0.0, False, None).min_ground_mm)
-        rows.append({"q2": q[1], "q3": q[2], "urdf_min_z": round(z_urdf, 1),
+        rows.append({"q5": q[4], "q2": q[1], "q3": q[2], "urdf_min_z": round(z_urdf, 1),
                      "fence_min_ground": round(f_min, 1), "lowest": low})
         gap = z_urdf - f_min
         if worst_opt is None or gap < worst_opt["gap"]:
@@ -398,12 +425,15 @@ def ground_sweep(bodies: list[dict], ground_mm: float = 25.0) -> dict:
             most_cons = {"q2": q[1], "q3": q[2], "gap": round(gap, 2)}
         if z_urdf >= ground_mm and f_min < ground_mm:
             false_block.append((q[1], q[2], round(z_urdf, 1), round(f_min, 1)))
+    # 58.1 第 6 条：说明里写的是“围栏体比 URDF 乐观 > 0.5 mm 算不过”，判据照说明
+    # （原来只判跨没跨过 25 mm 这一条）。
+    optimistic = [r for r in rows if r["fence_min_ground"] - r["urdf_min_z"] > OPT_TOL_MM]
     lowest = min(rows, key=lambda r: r["urdf_min_z"])
     return {"n_poses": len(rows), "rows": rows,
             "urdf_lowest": lowest,
             "most_conservative": max(rows, key=lambda r: r["urdf_min_z"] - r["fence_min_ground"]),
             "worst_optimistic": worst_opt,
-            "false_block": false_block}
+            "false_block": false_block, "optimistic": optimistic}
 
 
 def _same(a: list[dict], b: list[dict]) -> bool:
@@ -446,12 +476,13 @@ def main(argv=None) -> int:
     same = _same(cur, now) and not missed
     print(f"配置里的 fence_bodies {'和算出来的一致' if _same(cur, now) else '和算出来的不一样'}"
           + ("" if not missed else "；而且有 collision 没被盖住"))
-    # 55.2 第 12 条：另外用 URDF 的 FK 独立算一遍离地，和围栏体比
+    # 55.2 第 12 条 / 58.1 第 6 条：另外按 URDF collision 采样点算一遍离地，和围栏体比（FK 不独立）
     gs = ground_sweep(now)
     opt = gs["worst_optimistic"]
-    print(f"离地（URDF 的 FK 独立算，{gs['n_poses']} 个姿态，J2 −88…88 / J3 −125…125）：")
+    print(f"离地（按 URDF 的 collision 采样点算，{gs['n_poses']} 个姿态，J2 −88…88 / J3 −125…125，"
+          "J5 = 0 / +90 / −90）：")
     print(f"  URDF 运动件最低点 {gs['urdf_lowest']['urdf_min_z']} mm（J2 {gs['urdf_lowest']['q2']:+.0f}°、"
-          f"J3 {gs['urdf_lowest']['q3']:+.0f}°，{gs['urdf_lowest']['lowest']}）")
+          f"J3 {gs['urdf_lowest']['q3']:+.0f}°、J5 {gs['urdf_lowest']['q5']:+.0f}°，{gs['urdf_lowest']['lowest']}）")
     mc = gs["most_conservative"]
     print(f"  围栏体最保守的一次：J2 {mc['q2']:+.0f}°、J3 {mc['q3']:+.0f}°，URDF {mc['urdf_min_z']} / "
           f"围栏体 {mc['fence_min_ground']}（差 {mc['urdf_min_z'] - mc['fence_min_ground']:.1f}）")
@@ -466,7 +497,13 @@ def main(argv=None) -> int:
     # 两者之间只是保守的程度（围栏体是粗胶囊，薄板/耳板没建模），照实报，不算不过。
     missed_ground = [r for r in gs["rows"]
                      if r["urdf_min_z"] < 25.0 and r["fence_min_ground"] >= 25.0]
-    ground_ok = not missed_ground and not gs["false_block"]
+    optimistic = gs["optimistic"]
+    if optimistic:
+        o = max(optimistic, key=lambda r: r["fence_min_ground"] - r["urdf_min_z"])
+        print(f"  乐观（围栏体比 URDF 高 > {OPT_TOL_MM} mm）：{len(optimistic)} 个姿态，最大 "
+              f"{o['fence_min_ground'] - o['urdf_min_z']:+.2f} mm（J2 {o['q2']:+.0f}°、J3 {o['q3']:+.0f}°、"
+              f"J5 {o['q5']:+.0f}°，{o['lowest']}）")
+    ground_ok = not missed_ground and not gs["false_block"] and not optimistic
     if missed_ground:
         print("  漏拦（URDF < 25、围栏体判 ≥ 25）："
               + str([(r['q2'], r['q3'], r['urdf_min_z'], r['fence_min_ground']) for r in missed_ground[:8]]))
@@ -483,9 +520,9 @@ def main(argv=None) -> int:
             "52.5 第 3 条 + 54.2 第 10 条：不再手填，改成从金属臂 URDF（855b07ab）的每个 collision "
             "按零位 FK 算出来（tools/fence_bodies_from_urdf.py 生成），一个 collision 一个胶囊；"
             "link4、link5 的电机圆柱半径 = wrist.motor_cylinder_r_mm（现在 28.7；v1 装上以后改回 "
-            "26.1 再重跑 --apply）。底座盒、T1 大盘不参加“运动件离地 25 mm”，但参加 490 水平距离；"
+            "26.1 再重跑 --apply）。底座盒、T1 大盘不参加“运动件离地 25 mm”；"
             "这一套不参加旧臂那套“每个端点离 J1 轴 ≤480”（41.1：只查手腕 ≤490）。"
-            "--check 拿 URDF 的 FK 逐件比，不再拿自己的表比。")
+            "--check 拿 URDF 的 collision 逐件比，不再拿自己的表比（FK 和围栏是同一个，不算独立）。")
         path = (Path(args.out) if args.out else cfgmod.CONFIG_DIR / "joints.json")
         cfgmod.guard_write(path)
         tmp = path.with_suffix(".json.tmp")

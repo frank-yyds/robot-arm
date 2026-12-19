@@ -1137,9 +1137,12 @@ function updateUI(s) {
   const latS = s.disabled_latch || {};
   // 55.2 第 4 条：只在 park_result == "parked"（正常停机走完）时才说“不用断电”；
   // 停机中途中止、disable_failed、失能那一段按了停、就地失能都要断电。
-  const parkedOnly = !!latS.park_stop && !latS.disabled_latch && s.park_result === 'parked';
+  // 58.1 第 7 条：state 里只有 s.park.park_result（原来读顶层同名字段，永远是 undefined，
+  // 正常停机走完也叫用户拉空开）。
+  const parkResult = String(((s.park || {}).park_result) || '');
+  const parkedOnly = !!latS.park_stop && !latS.disabled_latch && parkResult === 'parked';
   const parkStopOnly = parkedOnly;
-  const stopNotParked = !!latS.park_stop && !latS.disabled_latch && s.park_result !== 'parked';
+  const stopNotParked = !!latS.park_stop && !latS.disabled_latch && parkResult !== 'parked';
   $('btn-enable').disabled = !s.connected || !owner || s.startup_done || busy || dragActive || stale;
   const psNote = document.getElementById('parkstop-note');
   if (psNote) {

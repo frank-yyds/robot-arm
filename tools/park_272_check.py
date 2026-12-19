@@ -42,6 +42,7 @@ def _use_temp_calibrated_if_metal():
 _use_temp_calibrated_if_metal()
 from arm import config as cfgmod  # noqa: E402
 from arm.executor import Executor  # noqa: E402
+from arm.motion import park_q2_of_z as PARK_Q2_OF_Z  # noqa: E402
 
 PREREQ = {"gripper_empty": True, "workspace_clear": True, "shelf_ready": True}
 METAL = cfgmod.machine() == "metal"
@@ -325,17 +326,17 @@ def main() -> int:
         "⑩附加（30.5-3）：使能过再全部失能 → 置真锁存（要断电重上电）",
         bool(ok10), f"latch={lat10.get('disabled_latch')} park_stop={lat10.get('park_stop')}"))
 
-    ok = all(c[1] for c in checks)
-    for name, passed, detail in checks:
-        print(f"  {'过' if passed else '没过'}：{name}\n        （{detail}）")
+    # 58.1 第 5 条：汇总挪到最后，⑪–⑬（以及后面加的用例）一起计入结果和退出码
     if METAL:
         # ---------- ⑪（55.2 第 5 条 / 55.2 第 8 条）金属臂的就地失能：回读、置真锁存、上限按配置、dq1 ≤ 1.5
-        def _at_pre(ex_, dq1=0.0):
+        def _at_pre(ex_, dq1=0.0, q2=None):
             if not ex_.bus.startup_done:
                 ex_.bus.enable_all(True, allow_restart=True)
             # 放在接住姿态上（J4 轴高 ≈ 名义接住高度 156，在上限 161 以内）；预停机点是 189.6，太高会被拒
             pre = [-90.0, 86.0, 4.0, 90.0, 0.0, 0.0]
             q = list(pre)
+            if q2 is not None:       # 58.1 第 5 条 ⑭：换一个 J4 轴高更高的姿态
+                q[1] = float(q2)
             q[0] = float(q[0]) + dq1
             ex_.bus.set_targets_q({n: float(v) for n, v in zip(ex_.bus.order, q)}, confirm=False)
             ex_.bus.target = {n: float(v) for n, v in zip(ex_.bus.order, q)}
@@ -393,6 +394,51 @@ def main() -> int:
             ok13, f"ok={r.get('ok')} err={str(r.get('err'))[:70]} startup_done={ex.bus.startup_done}"))
         ex.disconnect()
 
+        # ---------- ⑭（58.1 第 5 条）接住高度 161 < z ≤ 175 → 拒绝（⑤ 把允差放到 64，测不到这一条）
+        ex = new_exec()
+        zmax = ex.park_drop_z_max()
+        def _fk_z(q2_):                      # 按实测六关节 FK 的 J4 轴高（58.1 第 4 条以后判的就是它）
+            return float(ex.robot.fk_frames([-90.0, q2_, 4.0, 90.0, 0.0, 0.0])["link4"][2, 3])
+        q2_hi = PARK_Q2_OF_Z(ex.robot, zmax + 7.0)
+        while _fk_z(q2_hi) > zmax + 7.0:     # 上限 + 7（161 + 7 = 168），落在 161 < z ≤ 175 里
+            q2_hi += 0.1
+        _at_pre(ex, q2=q2_hi)
+        ex.park_step.update({"phase": "descending"})
+        try:
+            ex.park_drop(confirmed=True)
+            r = {"ok": True}
+        except Exception as exc:  # noqa: BLE001
+            r = {"ok": False, "err": str(exc)}
+        ok14 = (not r.get("ok")) and "太高" in str(r.get("err")) and ex.bus.startup_done
+        checks.append((
+            "⑭金属臂就地失能：J4 轴高在上限和 175 之间（161 < z ≤ 175）→ 拒绝，臂还使能着",
+            ok14, f"ok={r.get('ok')} err={str(r.get('err'))[:80]} startup_done={ex.bus.startup_done}"))
+
+        ex.disconnect()
+
+        # ---------- ⑮（58.1 第 3 条）就地失能有一颗电源读不到 → 记 disable_failed、startup_done 假
+        ex = new_exec()
+        zmax = ex.park_drop_z_max()
+        _at_pre(ex)
+        ex.park_step.update({"phase": "descending"})
+        _m4 = ex.bus.motors["J4"]          # 只让 J4 的电源回读丢（55.5 第 1 条：丢应答）；位置还要能读
+        ex.bus.motors["J4"] = type("M", (), {
+            "power": staticmethod(lambda timeout=None, retries=None: None),
+            "__getattr__": staticmethod(lambda k: getattr(_m4, k))})()
+        ex.bus.startup_done = True
+        r15 = ex.park_drop(confirmed=True)
+        ok15 = ((not r15.get("ok")) and not ex.bus.startup_done
+                and (ex.park_step or {}).get("park_result") == "disable_failed"
+                and "拉空开" in str(r15.get("msg")))
+        checks.append((
+            "⑮金属臂就地失能：J4 电源读不到 → 没失能完记 disable_failed、startup_done 置假、提示拉空开",
+            ok15, f"ok={r15.get('ok')} park_result={(ex.park_step or {}).get('park_result')} "
+                  f"startup_done={ex.bus.startup_done} msg={str(r15.get('msg'))[:60]}"))
+        ex.disconnect()
+
+    ok = all(c[1] for c in checks)
+    for name, passed, detail in checks:
+        print(f"  {'过' if passed else '没过'}：{name}\n        （{detail}）")
     print("结果：", "过" if ok else "没过")
     return 0 if ok else 1
 

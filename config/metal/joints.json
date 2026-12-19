@@ -266,7 +266,7 @@
    "ground": false,
    "reach": false,
    "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
-   "note": "URDF 底座盒（B0+立柱+F1+盖环）；固定不动，不参加离地检查，参加 490 距离"
+   "note": "URDF 底座盒（B0+立柱+F1+盖环）；固定不动，不参加离地检查（这一套只查手腕到 J1 轴 ≤490）"
   },
   {
    "name": "J1_T1大盘",
@@ -285,7 +285,26 @@
    "ground": false,
    "reach": false,
    "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
-   "note": "URDF link1 的 T1 大盘 Ø150 × 8，origin z = −51（原来写成 +51，54.2 第 10 条改）；跟着 J1 转、固定在底座上，不参加离地检查"
+   "note": "URDF link1 的 T1 大盘 Ø150 × 8，origin z = −51（原来写成 +51，54.2 第 10 条改）；跟着 J1 转、固定在底座上，不参加离地检查（这一套只查手腕到 J1 轴 ≤490）"
+  },
+  {
+   "name": "J1电机",
+   "link": "link1",
+   "p0": [
+    0.0,
+    0.0,
+    -40.0
+   ],
+   "p1": [
+    0.0,
+    0.0,
+    40.0
+   ],
+   "r": 54.8,
+   "ground": false,
+   "reach": false,
+   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
+   "note": "URDF link1 的 J1 电机盒 87×67×80 + 耳板，用沿轴 r = 半对角线 54.8、长 80 的胶囊包住；固定在 J1 轴上、离地不变（PC 按 URDF 算 ≥ 94.6 mm），不参加离地检查"
   },
   {
    "name": "J2电机",
@@ -304,26 +323,7 @@
    "ground": true,
    "reach": false,
    "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
-   "note": "URDF link2 的 J2 电机盒 + 前后墙 + 马鞍板 + B板 + 脚板 + 轮毂整块（零位 local z −42…+78，中心在 J2 轴上）用沿轴 r = 半对角线 43.5、长 80 的胶囊包住；零位离地 58.1（薄板另算，见下）"
-  },
-  {
-   "name": "J2_薄板",
-   "link": "link2",
-   "p0": [
-    0.0,
-    0.0,
-    -42.0
-   ],
-   "p1": [
-    0.0,
-    0.0,
-    78.0
-   ],
-   "r": 62.0,
-   "ground": false,
-   "reach": false,
-   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
-   "note": "J2 的前后墙/马鞍板/B板/轮毂板（8–16 mm 厚，零位 local z −42…+78）：粗胶囊包它们会把离地压到 17 mm，所以单独一个体、不参加“运动件离地 25 mm”，只参加 490 距离"
+   "note": "URDF link2 的 J2 电机盒 + 前后墙 + 马鞍板 + B板 + 脚板 + 轮毂整块（零位 local z −42…+78，中心在 J2 轴上）用沿轴 r = 半对角线 43.5、长 80 的胶囊包住；零位离地 58.1"
   },
   {
    "name": "上臂铝管",
@@ -436,9 +436,28 @@
    "reach": false,
    "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
    "note": "URDF link5 的 NE30 圆柱，origin (0, −8.9, 79.2)、rpy 翻滚 90° 所以轴沿 y；半径同 J5_NE30"
+  },
+  {
+   "name": "手腕支架_y26",
+   "link": "link5",
+   "p0": [
+    -27.7,
+    26.5,
+    81.5
+   ],
+   "p1": [
+    27.7,
+    26.5,
+    81.5
+   ],
+   "r": 28.2,
+   "ground": true,
+   "reach": false,
+   "_source": "gluon_2l6_metal.urdf（855b07ab）× 零位 FK；tools/fence_bodies_from_urdf.py 生成",
+   "note": "URDF link5 上 y = 26.5 的四块板（56×6×9.5 ×2、9.5×6×37 ×2，#86/#101 手腕支架），用一个沿 x、长 55.4、r = 28.2 的胶囊包住；58.1 第 6 条补上"
   }
  ],
- "fence_bodies_note": "52.5 第 3 条 + 54.2 第 10 条：不再手填，改成从金属臂 URDF（855b07ab）的每个 collision 按零位 FK 算出来（tools/fence_bodies_from_urdf.py 生成），一个 collision 一个胶囊；link4、link5 的电机圆柱半径 = wrist.motor_cylinder_r_mm（现在 28.7；v1 装上以后改回 26.1 再重跑 --apply）。底座盒、T1 大盘不参加“运动件离地 25 mm”，但参加 490 水平距离；这一套不参加旧臂那套“每个端点离 J1 轴 ≤480”（41.1：只查手腕 ≤490）。--check 拿 URDF 的 FK 逐件比，不再拿自己的表比。",
+ "fence_bodies_note": "52.5 第 3 条 + 54.2 第 10 条：不再手填，改成从金属臂 URDF（855b07ab）的每个 collision 按零位 FK 算出来（tools/fence_bodies_from_urdf.py 生成），一个 collision 一个胶囊；link4、link5 的电机圆柱半径 = wrist.motor_cylinder_r_mm（现在 28.7；v1 装上以后改回 26.1 再重跑 --apply）。底座盒、T1 大盘不参加“运动件离地 25 mm”；这一套不参加旧臂那套“每个端点离 J1 轴 ≤480”（41.1：只查手腕 ≤490）。--check 拿 URDF 的 collision 逐件比，不再拿自己的表比（FK 和围栏是同一个，不算独立）。",
  "tcp_presets_expected": {
   "flange": 0.0,
   "probe": 90.0,

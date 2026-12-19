@@ -2570,8 +2570,15 @@ class Executor:
                     "已经失能过：按 27.2 第 3 条这一次上电里不再使能。"
                     "请拉空开断电后重上电")
             if lat.get("park_stop"):
-                raise MotionError("上一步是正常停机（臂在搁架上）：先点“离开搁架”，"
-                                  "或者点“使能”重新走一遍启动序列")
+                # 58.1 第 7 条 / 55.2 第 4 条：park_stop 只说明失能走过停机流程那一条路；
+                # 只有 park_result == "parked"（六颗回读都是失能）才是正常停机走完。
+                res = str((self.park_step or {}).get("park_result") or "")
+                if res == "parked":
+                    raise MotionError("上一步是正常停机（臂在搁架上）：先点“离开搁架”，"
+                                      "或者点“使能”重新走一遍启动序列")
+                raise MotionError(
+                    f"上一次停机没有正常走完（{res or '结果不明'}）：先看一眼实物，"
+                    "再拉空开断电 ≥10 s、重新上电后启动")
             raise MotionError("还没完成启动/使能，不能执行")
         if self.park_block:
             if self._force("park_block"):
@@ -4080,7 +4087,8 @@ class Executor:
         """27.2 第 4 条：停机中途停在搁架上方时，就地失能、让臂落到搁架上。
 
         只在这种情况下开放：停机序列在第 3–6 步里停住/中止、q1 和教的 q1 差 ≤2°、
-        按实测关节角算出的 J4 轴高 ≤175 mm。按 J6→J1 每颗隔 0.5 s 失能；
+        按实测关节角 FK 算出的 J4 轴高 ≤上限（58.1 第 4 条：不按 q2 近似）。
+        按 J6→J1 每颗隔 0.5 s 失能；
         这时不做 18.3 第 7 条“其余关节变化 >1° 就重新使能”（本来就要让它滑进 V 槽）。
         """
         if not confirmed:
@@ -4120,7 +4128,12 @@ class Executor:
         # 47.4 第一次停机量出实测以后 PC 再定。
         self._require_gate("就地失能")
         z_max = self.park_drop_z_max()
-        z = park_z_of_q2(self.robot, float(q[1]))
+        # 58.1 第 4 条：J4 轴高按**实测六关节**用 FK 算（原来只按 q2、默认前臂水平；
+        # q3 偏的时候 J4 实际更高、掉得更远）。moving_pre / aborted 这些 phase 也走同一条。
+        try:
+            z = float(self.robot.fk_frames(q)["link4"][2, 3])
+        except Exception as exc:  # noqa: BLE001
+            raise MotionError(f"按实测角 FK 算不出 J4 轴高：{exc}") from exc
         if z > z_max:
             raise MotionError(
                 f"按实测角算出的 J4 轴高 {z:.1f} mm > {z_max:.1f} mm：太高，落到搁架上会撞，拒绝"
@@ -4130,6 +4143,9 @@ class Executor:
         order = list(self.park_cfg.get("disable_order") or
                      ["J6", "J5", "J4", "J3", "J2", "J1"])
         not_off = ""
+        # 58.1 第 3 条：第一条失能命令发出去以前就把 startup_done 置假
+        # （disable_one 抛异常的出口也不再留在“六颗使能保持”的启动态）
+        self.bus.startup_done = False
         for name in order:
             ok = False
             try:
@@ -4154,12 +4170,22 @@ class Executor:
             self._save_park_state_safe(self.park_state)
         except Exception:  # noqa: BLE001
             pass
-        self.park_step.update({"phase": "dropped_onto_shelf",
-                              "park_result": "dropped_onto_shelf",
+        # 58.1 第 3 条：没失能完的就地失能记 disable_failed，不是 dropped_onto_shelf
+        drop_result = "dropped_onto_shelf" if not not_off else "disable_failed"
+        self.park_step.update({"phase": drop_result,
+                              "park_result": drop_result,
                               "disabled": list(disabled), "z": round(z, 1),
                               "q": [round(float(v), 2) for v in q]})
         if not_off:
-            self.msg = ("就地失能没做完：" + not_off + f"（已发失能 {','.join(disabled)}）")
+            self.msg = ("就地失能没做完：" + not_off + f"（已发失能 {','.join(disabled)}）。"
+                        "这次上电不再使能：请拉空开断电。")
+            if self.recorder:
+                try:
+                    self.recorder.command(
+                        "park_drop", "就地失能没做完：" + not_off
+                        + f"（已发失能 {','.join(disabled)}）")
+                except Exception:  # noqa: BLE001
+                    pass
             return {"ok": False, "disabled": disabled, "q1_diff_deg": round(dq1, 2),
                     "z": round(z, 1), "z_max": round(z_max, 1),
                     "msg": self.msg}
@@ -4296,6 +4322,8 @@ class Executor:
                 if un:
                     tail += "；保持未确认：" + "，".join(
                         f"{x.get('name')}({x.get('reason')})" for x in un)
+                # 58.1 第 2 条：按停也是停机线程的非 parked 出口，一样清令牌
+                self.clear_force_tokens(f"新中止：停机按停（{why}）")
                 with m._lock:
                     m.status.update({"busy": False, "phase": "aborted",
                                      "reason": why})
@@ -4372,6 +4400,8 @@ class Executor:
                                                "contact_z": round(z, 2)})
                         self.msg = (detail + "。已原地保持，没有往下失能。"
                                     "确认接触正常以后可以直接再按“停机”重做，或点“恢复”。")
+                        # 58.1 第 2 条：停机线程的每个非 parked 结束出口都清令牌
+                        self.clear_force_tokens("新中止：停机接触高度比对不过")
                         if un:
                             self.msg += "；保持未确认：" + "，".join(
                                 f"{x.get('name')}({x.get('reason')})" for x in un)
@@ -4397,6 +4427,8 @@ class Executor:
                     self.msg = (f"搁架没接住：I₀ {i0.get('J2')} A，降到 z={z:.1f} 时 J2 电流 "
                                 f"{lowest} A（要 ≤{ratio:g}·I₀）。已回预停机点保持，没有失能。"
                                 "检查搁架位置/垫片后可以直接再按“停机”重做，或点“恢复”。")
+                    # 58.1 第 2 条：停机线程的每个非 parked 结束出口都清令牌
+                    self.clear_force_tokens("新中止：停机搁架没接住")
                     return
                 # 再多走一步让搁架接实，然后读 I₁
                 check_stop()
@@ -4425,6 +4457,9 @@ class Executor:
                 # 6：按序失能，每颗之后检查其余还使能的关节
                 order = list(self.park_cfg.get("disable_order") or
                              ["J6", "J5", "J4", "J3", "J2", "J1"])
+                # 58.1 第 3 条：失能命令一发出去，startup_done 一律置假（失能可能没成功，
+                # 这次上电里不能再使能；后面每一颗回读确认）
+                self.bus.startup_done = False
                 for name in order:
                     check_stop()
                     raw_before = self.bus.read_positions_turns()
@@ -4435,6 +4470,8 @@ class Executor:
                                                "disabled": list(disabled)})
                         self.msg = (f"停机在失能 {name} 前读不到它的位置，"
                                     "已停在保持、没有继续失能")
+                        # 58.1 第 2 条：停机线程的每个非 parked 结束出口都清令牌
+                        self.clear_force_tokens("新中止：停机失能前读不到位置")
                         if disabled:
                             self.bus.startup_done = False
                         return
@@ -4457,6 +4494,8 @@ class Executor:
                         self.msg = (f"停机失能失败：{name} 没失能完（回读 "
                                     f"{'读不到' if not off_now else '电源仍为 1'}）。"
                                     "其余照现状保持，**不要断电**；请看一眼实物再处理。")
+                        # 58.1 第 2 条：停机线程的每个非 parked 结束出口都清令牌
+                        self.clear_force_tokens(f"新中止：停机失能失败（{name}）")
                         self.bus.startup_done = False
                         return
                     disabled.append(name)
@@ -4477,6 +4516,8 @@ class Executor:
                         self.msg = (f"失能 {name} 时这些关节动了 {moved}°，"
                                     f"已把 {name} 重新使能到保持并停止停机流程；"
                                     "请检查支撑后再处理。")
+                        # 58.1 第 2 条：停机线程的每个非 parked 结束出口都清令牌
+                        self.clear_force_tokens(f"新中止：停机失能时关节动了（{name}）")
                         self.bus.startup_done = False
                         return
                     self.park_step["phase"] = f"disabled_{name}"
@@ -4497,6 +4538,8 @@ class Executor:
                     self.park_step["park_result"] = "disable_failed"
                     self.msg = ("停机失能失败：六颗里 " + "、".join(still)
                                 + " 回读还是使能着的。臂还在保持，**不要断电**；请看一眼实物。")
+                    # 58.1 第 2 条：停机线程的每个非 parked 结束出口都清令牌
+                    self.clear_force_tokens("新中止：停机失能失败（回读仍使能）")
                     return
                 if pending_contact:
                     try:
@@ -5068,6 +5111,27 @@ class Executor:
         self._require_gate("/api/limits/write")
         if not self.bus or not self.motion:
             raise MotionError("还没连接")
+        # 58.1 第 1 条：臂在保持时不能写限位（写限位要逐颗零扭矩使能，保持着的臂
+        # 有一颗被切 0 A 就会松掉，J2、J3 会掉）。入口要求 startup_done 是假、
+        # 六颗都**确认**失能（power() 回读是 0；读不到就拒，不当成失能）。
+        if getattr(self.bus, "startup_done", False):
+            raise MotionError("臂在保持（startup_done 是真）：先停机回搁架、全部失能再写限位")
+        _still_on = []
+        for _n in self.bus.order:
+            try:
+                _pw = self.bus.motors[_n].power()
+            except Exception as exc:  # noqa: BLE001
+                raise MotionError(
+                    f"{_n} 电源状态读不到（{exc}）：判不了是不是失能，拒绝写限位。"
+                    "先停机回搁架、全部失能再写") from exc
+            if _pw != 0:
+                _still_on.append(
+                    _n + ("（电源仍使能）" if _pw == 1 else "（电源读不到）"))
+        if _still_on:
+            raise MotionError(
+                "、".join(_still_on) + "：没有六颗都确认失能，"
+                "不写限位（臂在保持时写限位会让一颗松掉）。"
+                "先停机回搁架、全部失能再写")
         if self.config_stale:
             raise MotionError(self.config_stale_msg or "配置已变，请重新连接")
         if self.calib.active or self.motion.status.get("busy"):
@@ -5114,7 +5178,14 @@ class Executor:
         for name in self.bus.order:
             m = self.bus.motors[name]
             c = self.bus.cfg[name]
-            was_on = m.power() == 1
+            # 58.1 第 1 条：入口已经确认六颗都失能；循环里再读一次，读不到（None）
+            # 或又使能着就停下，把这次使能过的失能、报原文，不接着切电流模式
+            _pw = m.power()
+            if _pw != 0:
+                raise MotionError(
+                    f"{name} 电源状态 {'读不到' if _pw is None else _pw}："
+                    "和入口确认不一致，停下不写；臂可能有人在保持，请先看实物")
+            was_on = False
             if not was_on:
                 state_changed = True
                 try:
