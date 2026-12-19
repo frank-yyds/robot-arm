@@ -747,7 +747,7 @@ def s52_4() -> None:
     check("52.4-2 unpark 不传 confirmed=True（默认 False）",
           "def unpark(self, confirmed: bool = False)" in src)
     check("52.4-2 拿控制权不代用户确认（强制接管前等用户输入）",
-          "脚本没有去抢" in src and 'input("    先在那个网页上点' in src)
+          "脚本没有去抢" in src and 'ask_input("先在那个网页上点' in src)
     # 按停回拉：从结构化字段取，J1 不丢
     import g1_batch as G
     b = G.Batcher(execu=None, base_url="http://127.0.0.1:9")
@@ -763,7 +763,7 @@ def s52_4() -> None:
           "q_cur = list(self.b.q_actual() or q)" in src)
     check("52.4-4 --jog-manual 真的跳过（不再直接走到 q0−5）",
           "脚本跳过点动" in src)
-    check("52.4-5 每批开头等用户输入“开始”", "BATCH_PLAN" in src and 'input("    说“开始”再动' in src)
+    check("52.4-5 每批开头等用户输入“开始”", "BATCH_PLAN" in src and 'self.b.ask("说要做什么了；“开始”再动' in src)
     check("52.4-5 停机前提三项不在脚本侧代勾（park 不再带 prereq）",
           'self.b.park()' in src and '"prereq": {"gripper_empty": True' not in src)
     check("52.4-6 异常也先写报告（run 里接 Exception）",

@@ -282,11 +282,24 @@ def _install_hooks():
 
     def execute(self, q_target):
         sas = getattr(self, "_stop_after_s", None)
-        if sas and H.press_at is None:
-            H.press_at = now_s() + float(sas) * 0.4
+        if H.press_at is None:
+            if sas:
+                H.press_at = now_s() + float(sas) * 0.4
+            elif getattr(H, "press_leg", False):
+                # 真机那条路的按停那一步：脚本不下发“定时自停”，等人点 → 走到一半（约 3 s）时点
+                H.press_at = now_s() + 3.0
+                H.press_leg = False
         return orig_exec(self, q_target)
 
     G.Batcher.execute = execute
+
+    orig_trip = G.G1Runner.trip_leg
+
+    def trip_leg(self, group, trip, leg_name, q_from, q_to):
+        H.press_leg = (leg_name == "去" and trip == 5 and not getattr(self.args, "press_sim", False))
+        return orig_trip(self, group, trip, leg_name, q_from, q_to)
+
+    G.G1Runner.trip_leg = trip_leg
 
     orig_state = G.Batcher.state
 
@@ -666,6 +679,7 @@ def _reset_for_run(page: Page, q_park, answer_rule, user_wait_s=None):
     H.ecb.set()
     H.q_at_off = None
     H.press_at = None
+    H.press_leg = False
     H.ctrlc_at = None
     H.logs = []
     H.next_web = None

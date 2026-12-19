@@ -559,7 +559,7 @@ def s54_3() -> None:
     check("s54_3_2_judge_first G2 先判（_park_ok 在“可以断电”那句之前）",
           0 <= _i_ok < _i_log, f"_park_ok@{_i_ok} 可以断电@{_i_log}")
     check("s54_3_3_q_before 失能前才读 q_before（不在姿态 C 时读）",
-          "q_before is None and str(ph).startswith" in body)
+          'q_before is None and (ph == "at_park" or str(ph).startswith("disabled_"))' in body)
 
     # ---- 54.3 第 4 条：不代用户确认 ----
     check("s54_3_4_no_confirm G2 真机下不代填 confirmed_supported",
