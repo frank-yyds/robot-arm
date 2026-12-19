@@ -195,6 +195,29 @@ def main() -> int:
           f"快照 {len(incs)} 份 {incs[-1][1] if incs else ''}；事件 {chg[:1]}")
     ex.disconnect()
 
+    print("\n== 64.2 第 2 条：空闲提示照实说使能着还是失能着 ==")
+    e = new_exec()
+    _pk = cfgmod.load_park()
+    _q = list(_pk["poses"]["park"])
+    for n, v in zip(e.bus.order, _q):
+        e.bus.q[n] = float(v)
+    e.bus.target = {n: float(v) for n, v in zip(e.bus.order, _q)}
+    e.bus.startup_done = True
+    e.idle_park_s = 1.0
+    e._last_op_at = _time.monotonic() - 100.0
+    e._idle_tick()
+    m_on = str(e.msg)
+    e.bus.disable_all(True, "自检：先全部失能")
+    e.bus.startup_done = False
+    e._last_op_at = _time.monotonic() - 100.0
+    e._idle_triggered = False                 # 这条只记一次；第二次调用前清掉
+    e._idle_tick()
+    m_off = str(e.msg)
+    check("s64_2_2_idle_text 臂在搁架上、六颗使能着 → 提示写“还使能保持着（电源=1）…先点紧急全部失能再拉空开”；失能着 → 写“六颗失能着”",
+          "还使能保持着" in m_on and "失能着），不做动作" not in m_on
+          and "失能着" in m_off and "还使能保持着" not in m_off, f"使能着：{m_on[:70]} | 失能着：{m_off[:40]}")
+    e.disconnect()
+
     print(f"\n结果：{len(FAILS)} 条没过" if FAILS else "\n结果：过（0 条没过）")
     for f in FAILS:
         print("  没过：" + f)

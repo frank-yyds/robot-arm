@@ -1817,8 +1817,13 @@ class Executor:
                 if time.monotonic() - getattr(self, "_last_op_at",
                                               time.monotonic()) >= limit:
                     self._idle_triggered = True
-                    self.msg = ("空闲 10 分钟：臂在搁架上（失能着），不做动作" if on_shelf
-                                else "空闲 10 分钟：六颗失能着，不做动作")
+                    # 64.2 第 2 条：臂在搁架上但六颗还使能保持着时，原文也写“失能着”
+                    # （12-19 14:40 就是这样，用户照着这句话以为可以直接拉空开）——照实说
+                    if disabled:
+                        self.msg = "空闲 10 分钟：六颗失能着，不做动作"
+                    else:
+                        self.msg = ("空闲 10 分钟：臂在搁架上，六颗**还使能保持着**（电源=1），不做动作；"
+                                    "不用了先点“紧急全部失能”再拉空开")
                     self._idle_log("idle_on_shelf", self.msg)
                     self._idle_report(self.msg)
                 return
@@ -1863,7 +1868,11 @@ class Executor:
         if on_shelf:
             # 52.3 第 4 条：臂在搁架上（失能着）时，空闲不动作。以前这里会再发一次
             # 全部失能（等于在锁存上再加一笔），现在只记一条。
-            text = "空闲 10 分钟：臂在搁架上（失能着），不做动作"
+            if getattr(self.bus, "startup_done", False):
+                text = ("空闲 10 分钟：臂在搁架上，六颗**还使能保持着**（电源=1），不做动作；"
+                        "不用了先点“紧急全部失能”再拉空开")
+            else:
+                text = "空闲 10 分钟：臂在搁架上（六颗失能着），不做动作"
             self.msg = text
             self._idle_log("idle_on_shelf", text)
             return
