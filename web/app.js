@@ -4,7 +4,7 @@ import { TransformControls } from './vendor/TransformControls.js';
 import { nonBlockingConfirm, nbAlert, nbPrompt, spaceMeansStop, isTypingTarget } from './dialog.js';
 
 // 每次改网页都同时改这里和 web/version.json；刷新后右上角应显示这个版本
-const WEB_VERSION = '2026-12-18.62';
+const WEB_VERSION = '2026-12-19.67';
 const webverEl = document.getElementById('pill-webver');
 if (webverEl) webverEl.textContent = `网页 v${WEB_VERSION}`;
 
@@ -689,6 +689,7 @@ let RECOVER_TOKEN = '';   // 心跳失败后保留旧 token，先尝试原 token
 let EXEC_MODE = 'preview';
 let STATE = null;
 let READONLY = true;
+let VIEW_ONLY = false;    // 58.2 第 1 条：点了“只查看”——不心跳、不自动抢回控制权，只看
 let CLIENT_ID = sessionStorage.getItem('arm-client-id') || '';
 if (!CLIENT_ID) {
   CLIENT_ID = 'web-' + Math.random().toString(16).slice(2, 10);
@@ -710,7 +711,7 @@ async function getJSON(url) {
 // 39.3 第 1 条：命令（可能等几秒的那种）往返期间，执行器暂停“控制方心跳断了”的判定，
 // 否则网页自己发一个等 5 s 的 POST 就会被当成心跳断、原地保持。
 // 只对会动臂/要等的命令打暂停；心跳和状态轮询不打。
-const HB_PAUSE_SKIP = new Set(['/api/heartbeat', '/api/acquire', '/api/release',
+const HB_PAUSE_SKIP = new Set(['/api/heartbeat', '/api/acquire', '/api/release', '/api/yield',
   '/api/stop', '/api/hb_pause', '/api/touch', '/api/mark']);
 function hbPauseId() {
   return 'hb-' + Math.random().toString(16).slice(2, 10) + '-' + Date.now().toString(36);
@@ -821,6 +822,7 @@ async function tryAcquire() {
     RECOVER_TOKEN = '';
     sessionStorage.setItem('arm-token', TOKEN);
     READONLY = false;
+    VIEW_ONLY = false;
     EXEC_MODE = r.exec_mode || EXEC_MODE;
     if (acquireTimer) { clearInterval(acquireTimer); acquireTimer = null; }
     log('取得控制权', 'g');
@@ -836,7 +838,7 @@ async function tryAcquire() {
             client_id: CLIENT_ID, config_version: CONFIG_VERSION,
             ...((TOKEN || RECOVER_TOKEN) ? { token: TOKEN || RECOVER_TOKEN } : {}),
           });
-          TOKEN = r.token; RECOVER_TOKEN = ''; READONLY = false;
+          TOKEN = r.token; RECOVER_TOKEN = ''; READONLY = false; VIEW_ONLY = false;
           sessionStorage.setItem('arm-token', TOKEN);
           clearInterval(acquireTimer); acquireTimer = null;
           log('拿到控制权', 'g');
@@ -873,7 +875,7 @@ async function pollState() {
 }
 
 async function heartbeat() {
-  if (!TOKEN) return;
+  if (!TOKEN || VIEW_ONLY) return;
   try {
     await postRaw('/api/heartbeat', { token: TOKEN });
   } catch (e) {
@@ -962,7 +964,7 @@ function applyState(s) {
   }
   // 没有控制方或控制方心跳已老化：尝试拿回来
   const c = s.control || {};
-  if (!TOKEN && (c.owner === null ||
+  if (!TOKEN && !VIEW_ONLY && (c.owner === null ||
       (c.stale_s > 0 && c.age_s !== null && c.age_s > c.stale_s))) {
     const last = window.__lastAcquireTry || 0;
     if (!ACQUIRING && Date.now() - last > 2000) {
@@ -1229,12 +1231,24 @@ function updateUI(s) {
     roNote.style.display = (!owner && other) ? 'block' : 'none';
     if (other) {
       const age = c && c.age_s != null ? `，最后一次心跳 ${c.age_s}s 前` : '';
-      roNote.textContent = `只读：控制权在 ${other}${age}。`
+      roNote.textContent = VIEW_ONLY ? `只查看：控制权在 ${other}${age}。`
+        + '这一页不控制、关掉也不停任何东西；要控制就点左侧“重新取得控制权”。'
+        : `只读：控制权在 ${other}${age}。`
         + '关掉那个页面（会自动释放），或者点左侧“强制夺取控制权”直接拿过来。';
     }
   }
   // 控制权按钮：别人占着才可以点（点它本来也不会成功，提示用）；
   // 真的想抢就点下面的“强制夺取控制权”
+  // 58.2 第 1 条：“只查看”交出控制权、不停任何东西；运动/停机/拖动/校准进行中是灰的。
+  // 只查看中“重新取得控制权”可点（真正能不能拿到由执行器定：脚本还占着就拿不到）。
+  {
+    const vo = $('btn-viewonly');
+    if (vo) {
+      const inMotion = !!(s.busy || dragActive);
+      vo.disabled = !owner || inMotion || READONLY;
+      vo.title = inMotion ? '运动 / 停机进行中不能交出控制权' : '交出控制权，不停任何东西（脚本就能接着拿）';
+    }
+  }
   $('btn-acquire').disabled = !owner;
   if ($('btn-takeover')) {
     $('btn-takeover').disabled = false;
@@ -1645,9 +1659,29 @@ $('btn-prog-replay')?.addEventListener('click', () => replayProgram(false));
 // 按钮
 // ---------------------------------------------------------------------------
 $('btn-acquire').addEventListener('click', async () => {
+  VIEW_ONLY = false;
   await tryAcquire();
   if (!READONLY) log('已取得控制权', 'g');
   else log('没拿到：控制权还在别人手里；要直接拿过来就点“强制夺取控制权”', 'w');
+});
+
+// 58.2 第 1 条：只查看——交出控制权，不停任何东西（执行器在忙的时候也会拒）
+$('btn-viewonly').addEventListener('click', async () => {
+  const t = TOKEN;
+  if (!t) { VIEW_ONLY = true; READONLY = true; updateModeUI(); return; }
+  VIEW_ONLY = true;            // 先立起来：下面那一下心跳不再发、也不会自动抢回
+  try {
+    await postRaw('/api/yield', { token: t });
+    TOKEN = '';
+    RECOVER_TOKEN = '';
+    sessionStorage.removeItem('arm-token');
+    READONLY = true;
+    log('只查看：控制权已交出，没有停任何东西。要控制就点“重新取得控制权”', 'g');
+  } catch (e) {
+    VIEW_ONLY = false;
+    log('只查看没做成：' + e.message, 'b');
+  }
+  updateModeUI();
 });
 
 // 强制夺取控制权：不验证 token，点两次确认后无条件拿到（臂在动时会拒绝）

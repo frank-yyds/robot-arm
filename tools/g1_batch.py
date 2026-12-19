@@ -39,6 +39,7 @@
 from __future__ import annotations
 
 import argparse
+import threading
 import copy
 import os
 import json
@@ -98,6 +99,47 @@ class StopByRule(Exception):
         self.where = where
         self.detail = detail
         super().__init__(f"[{where}] {rule}：{detail}")
+
+
+USER_WAIT_S = 600.0      # 第零节"等用户不超过 10 分钟"（58.2 第 8 条）
+
+
+class WaitTimeout(StopByRule):
+    """等用户回话超过了 USER_WAIT_S。臂交给执行器的空闲规则，脚本不发停机（58.2 第 8 条）。"""
+
+    def __init__(self, where: str, asked: str, timeout_s: float = USER_WAIT_S):
+        super().__init__("等用户超时", where,
+                         f"{timeout_s / 60:.0f} 分钟内没有回话（问的是：{asked}）")
+
+
+def ask_input(text: str, timeout_s: float = USER_WAIT_S) -> str:
+    """input() 带超时（第零节"等用户不超过 10 分钟"）。
+
+    stdin 有 fileno（终端 / 管道）时用 select 等到点；没有 fileno（自检里喂的 StringIO）
+    就退回普通 input()。EOF 照旧抛 EOFError，由调用方处理。
+    """
+    try:
+        fd = sys.stdin.fileno()
+    except Exception:  # noqa: BLE001
+        fd = None
+    if fd is None:
+        return input("    " + text).strip()
+    import select
+    t0 = now_s()
+    print("    " + text + f"（最多等 {timeout_s / 60:g} 分钟）", end="", flush=True)
+    while True:
+        left = timeout_s - (now_s() - t0)
+        if left <= 0:
+            print("", flush=True)
+            raise WaitTimeout("等用户回话", text, timeout_s)
+        r, _, _ = select.select([sys.stdin], [], [], min(left, 1.0))
+        if not r:
+            continue
+        line = sys.stdin.readline()
+        if line == "":
+            print("", flush=True)
+            raise EOFError
+        return line.strip()
 
 
 class LegResult:
@@ -206,7 +248,7 @@ class Batcher:
             owner = s["control"].get("owner")
             print(f"\n>>> 控制权在 {owner} 手里（通常是开着的网页）。")
             try:
-                ans = input("    先在那个网页上点“只查看”/关掉标签；或者在这里输入“接管”强制夺取：").strip()
+                ans = ask_input("先在那个网页上点“只查看”/关掉标签；或者在这里输入“接管”强制夺取：")
             except EOFError:
                 ans = ""
             if ans not in ("接管", "强制接管", "takeover"):
@@ -299,6 +341,9 @@ class Batcher:
         """后台每 0.1 s 续心跳：脚本等待运动/等用户按停的时候也不能让心跳断。"""
         if self.e is not None:
             return
+        # 58.2 第 5 条：交出控制权时停、拿回时只起一个（原来每拿回一次多起一个）
+        if self._hb_thread is not None and self._hb_thread.is_alive():
+            return
         import threading
 
         def loop():
@@ -317,6 +362,10 @@ class Batcher:
             self._hb_stop.set()
         except Exception:  # noqa: BLE001
             pass
+        th = self._hb_thread
+        if th is not None and th is not threading.current_thread():
+            th.join(timeout=2.0)
+        self._hb_thread = None
 
     def ecb_alive(self) -> bool:
         """G2 断电/上电检测：直接打一帧 ECB 枚举（0x00/0x02），有应答 = 通电。
@@ -438,6 +487,94 @@ class Batcher:
             self._save_token("")
         except Exception:  # noqa: BLE001
             pass
+
+    def yield_control(self) -> None:
+        """58.2 第 1 条：交出控制权、**不停任何东西**（网页那边就能点了）。
+
+        先停心跳线程（58.2 第 5 条：不停的话会和交出撞上、又用旧 token 拿回去）；
+        执行器在运动 / 停机进行中会拒，这里照实抛出去。
+        """
+        if self.e is not None or not self.token:
+            return
+        self.stop_heartbeat_thread()
+        try:
+            self._post("/api/yield", {"token": self.token})
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"交出控制权失败：{exc}；网页上的按钮点不了") from exc
+        self.token = ""
+        self._save_token("")
+
+    def ask(self, text: str, accept, where: str, timeout_s: float = USER_WAIT_S) -> str:
+        """问用户一句，只收 accept 里的词（55.3 第 8 条）；超过 timeout_s 没回话抛 WaitTimeout。"""
+        try:
+            ans = ask_input(text, timeout_s)
+        except EOFError:
+            ans = ""
+        if ans not in accept:
+            raise StopByRule("用户没有确认", where,
+                             f"输入的是“{ans}”，要“{'/'.join(accept)}”")
+        return ans
+
+    def take_back_after_web(self, what: str, timeout_s: float = USER_WAIT_S) -> None:
+        """58.2 第 1 条：用户在网页上做完这一步以后点“只查看”；脚本只读 state 等控制权
+        空出来（不要控制权也能读），再拿回。网页一直不交出来 → WaitTimeout。"""
+        if self.e is not None:
+            return
+        print(f"\n>>> 网页上“{what}”做完了：请在网页上点“只查看”（交出控制权，不停任何东西），"
+              f"脚本拿回控制权（最多等 {timeout_s / 60:g} 分钟）。", flush=True)
+        t0 = now_s()
+        nxt = t0 + 60.0
+        while True:
+            if now_s() - t0 >= timeout_s:
+                raise WaitTimeout("拿回控制权", "网页上点“只查看”", timeout_s)
+            st = self._state_once()
+            if not (st.get("control") or {}).get("owner"):
+                break
+            if now_s() >= nxt:
+                nxt = now_s() + 60.0
+                print("    仍在等网页点“只查看”……", flush=True)
+            time.sleep(0.5)
+        self.acquire()
+        if not self.token:
+            raise RuntimeError("控制权空出来了，但脚本没拿到")
+        self.start_heartbeat_thread()
+        print("    脚本已拿回控制权", flush=True)
+
+    def note_park_id(self) -> None:
+        """58.2 第 1 条：交出控制权**之前**先记下现在的 park_id——只认以后才开始的那一次停机
+        （用户手快、脚本还没交出就点了停机，也不会把这一次当成旧的等满 15 分钟）。"""
+        if getattr(self, "_park_id0", None) is not None:
+            return
+        try:
+            self._park_id0 = (self.park_step() or {}).get("park_id")
+        except Exception:  # noqa: BLE001
+            self._park_id0 = None
+
+    def hand_to_idle(self) -> str:
+        """58.2 第 8 条：等用户超时——写报告、交出控制权（不在运动中才交；在运动中先等它停），
+        由执行器的空闲规则接手。**脚本自己不发停机**（真机下不代用户确认，52.4）。"""
+        st = self.state()
+        idle = st.get("idle") or {}
+        what = "回零位保持" if idle.get("action") == "home" else "自动停机回搁架"
+        text = (f"等用户超时，臂交给空闲规则：{float(idle.get('limit_s') or 600):.0f} s 没操作就{what}"
+                f"（还剩 {idle.get('remaining_s')} s；停机没成功以前不要断电）")
+        print("\n>>> " + text, flush=True)
+        if self.e is None and self.token:
+            t0 = now_s()
+            while now_s() - t0 < 180.0 and self.busy():
+                time.sleep(0.2)
+            try:
+                self.yield_control()
+            except Exception as exc:  # noqa: BLE001
+                text += f"；交出控制权没做成：{exc}"
+        return text
+
+    def park_verify_off(self) -> dict:
+        """58.2 第 2 条：提示“可以断电”以前现读一次（六颗电源、startup_done、位置对 parked_q、
+        park_id、park_result）。只读，不写电机。"""
+        if self.e is not None:
+            return self.e.park_verify_off()
+        return self._post("/api/park/verify_off", {})
 
     # ---- 状态 ----
     def q_at_stop(self) -> list[float] | None:
@@ -619,17 +756,12 @@ class Batcher:
         print(f"\n>>> 被拦下（{where}）：{detail}", flush=True)
         if self.e is not None:
             raise StopByRule("被拦下", where, detail)
+        # 55.3 第 8 条 / 58.2 第 7 条：只收“继续”（原来 go / c / y / yes 都算）；最多等 10 分钟
         while True:
-            try:
-                ans = input("    在网页上处理完以后，输入“继续”再往下走（其它键 = 停）：").strip()
-            except EOFError:
-                ans = ""
-            if ans in ("继续", "继续。", "go", "c", "y", "yes", "Y"):
-                if not self.blocking():
-                    return
-                print("    还有拦截：" + self.blocking(), flush=True)
-                continue
-            raise StopByRule("用户没有说继续", where, detail)
+            self.ask("在网页上处理完以后，输入“继续”再往下走（其它输入 = 停）：", ("继续",), where)
+            if not self.blocking():
+                return
+            print("    还有拦截：" + self.blocking(), flush=True)
 
     def plan(self, q_target) -> tuple[list[dict], float]:
         """只规划：返回分段和这一段的写入速度（=|位移|/T，最大的那颗）。"""
@@ -830,10 +962,7 @@ class Batcher:
                   "你点完以后脚本自动往下看结果。", flush=True)
             # 55.3 第 1 条：记下提示这一刻的停机 id，只认以后才开始的那一次（上一轮的 parked 不算）
             self.pending_park_manual = True
-            try:
-                self._park_id0 = (self.park_step() or {}).get("park_id")
-            except Exception:  # noqa: BLE001
-                self._park_id0 = None
+            self.note_park_id()
             return
         self._post("/api/park", body)
 
@@ -842,24 +971,27 @@ class Batcher:
         t0 = now_s()
         id0 = getattr(self, "_park_id0", None)
         id_new = None
-        while now_s() - t0 < timeout:
-            r = self.park_result()
-            # 55.3 第 1 条：先等这一次开始（park_id 变了），再等它的结果
-            if id_new is None:
-                if r.get("park_id") in (None, id0):
-                    time.sleep(0.5)
-                    continue
-                id_new = r.get("park_id")
-            if r.get("park_id") != id_new:
-                raise StopByRule("停机结果的 id 变了", "收尾",
-                                 f"等的是第 {id_new} 次停机，state 里是第 {r.get('park_id')} 次")
-            res = str(r.get("park_result") or r.get("phase") or "")
-            if res in ("parked", "catch_failed", "contact_mismatch", "dropped_onto_shelf",
-                       "disable_failed", "disable_aborted", "aborted", "error"):
-                return r
-            time.sleep(0.5)
-        raise StopByRule("等用户在网页上停机超时", "收尾",
-                         f"{timeout:.0f} s 内没看到停机结果（state.park.park_result 一直是空）")
+        try:
+            while now_s() - t0 < timeout:
+                r = self.park_result()
+                # 55.3 第 1 条：先等这一次开始（park_id 变了），再等它的结果
+                if id_new is None:
+                    if r.get("park_id") in (None, id0):
+                        time.sleep(0.5)
+                        continue
+                    id_new = r.get("park_id")
+                if r.get("park_id") != id_new:
+                    raise StopByRule("停机结果的 id 变了", "收尾",
+                                     f"等的是第 {id_new} 次停机，state 里是第 {r.get('park_id')} 次")
+                res = str(r.get("park_result") or r.get("phase") or "")
+                if res in ("parked", "catch_failed", "contact_mismatch", "dropped_onto_shelf",
+                           "disable_failed", "disable_aborted", "aborted", "error"):
+                    return r
+                time.sleep(0.5)
+            raise StopByRule("等用户在网页上停机超时", "收尾",
+                             f"{timeout:.0f} s 内没看到停机结果（state.park.park_result 一直是空）")
+        finally:
+            self._park_id0 = None
 
     def park_result(self) -> dict:
         """52.3 第 6 条：停机最后到了哪一步（park_step.park_result）+ 关键数。"""
@@ -975,20 +1107,12 @@ class G1Runner:
 
     def check_temp(self, where: str) -> None:
         t = self.b.temps()
-        # 54.2 第 11 条：逆变器温度是 1 Hz 读的，"多久以前读到的"从 state 取
-        try:
-            _st = self.b.state()
-            _age = _st.get("inverter_temp_age_s")
-        except Exception:  # noqa: BLE001
-            _age = None
         self.temp_log.append({"at": where, "time": time.strftime("%H:%M:%S"),
                               "motor": t["motor"], "inverter": t["inverter"]})
         # 52.4 第 7 条：读不到（None）算“读不到”，停下（原来 None 直接放过 60 ℃ 判据）
         unread = {n: v for n, v in t["motor"].items() if v is None}
         # 54.2 第 11 条：逆变器温度现在 1 Hz、只在空闲/保持里读，运动中读不到是正常的
         # （不是故障）；只有"连续 10 s 都读不到"才停。电机温度照旧，None 就是读不到。
-        unread_inv = {n: v for n, v in (t.get("inverter") or {}).items() if v is None}
-        unread_inv = {} if (_age is not None and float(_age) <= TEMP_INV_LOST_S) else unread_inv
         if unread:
             raise StopByRule("温度读不到", where,
                              f"电机温度 {list(unread)} 读不到")
@@ -996,12 +1120,22 @@ class G1Runner:
                if v is not None and float(v) >= TEMP_LIMIT_C}
         inv = t.get("inverter") or {}
         # 54.2 第 11 条：执行器改成 1 Hz、只在空闲/保持里读逆变器温度；G1 用最近一次
-        # 读到的值，"连续 10 s 读不到"才停（原来 None 直接放过）。
-        age = _age
-        if (all(v is None for v in inv.values())
-                and (age is None or float(age) > TEMP_INV_LOST_S)):
+        # 读到的值。
+        # 58.2 第 4 条：**任何一颗**连续 10 s 读不到就停（原来要六颗全是 None 才停）。
+        # 每颗各记一个“从什么时候开始读不到”，读到数就清掉。
+        now_t = now_s()
+        since = getattr(self, "_inv_none_since", None) or {}
+        self._inv_none_since = since
+        for n, v in inv.items():
+            if v is None:
+                since.setdefault(n, now_t)
+            else:
+                since.pop(n, None)
+        lost = sorted(n for n, t1 in since.items() if now_t - t1 >= TEMP_INV_LOST_S)
+        if lost:
             raise StopByRule(f"逆变器温度连续 {TEMP_INV_LOST_S:.0f} s 读不到", where,
-                             f"inverter_temp={inv} age={age}")
+                             f"{lost} 读不到：{ {n: inv.get(n) for n in lost} }；"
+                             f"已读不到 { {n: round(now_t - since[n], 1) for n in lost} } s")
         hot_inv = {n: v for n, v in inv.items()
                    if v is not None and float(v) >= TEMP_INV_LIMIT_C}
         if hot or hot_inv:
@@ -1016,6 +1150,14 @@ class G1Runner:
             return self.b._post("/api/move_joints", {"q": list(q_to), "preview": True})
         except Exception:  # noqa: BLE001
             return None
+
+    def _note_trace(self, path) -> None:
+        """这一批用过的 trace 文件（58.2 第 4 条：峰峰值按所有 trace 算）。"""
+        if not path:
+            return
+        lst = self.__dict__.setdefault("_batch_trace_paths", [])
+        if path not in lst:
+            lst.append(path)
 
     # ---- 一段 ----
     def do_seg(self, batch: str, joint: str, q_target, where: str) -> LegResult | None:
@@ -1055,6 +1197,7 @@ class G1Runner:
             self.b.start_trace(hz=200, seconds=30.0)
             tr_started = True
             tr_path = (self.b.state().get("trace") or {}).get("path")
+            self._note_trace(tr_path)
             try:
                 self.b.poll_hold(True)
             except Exception:  # noqa: BLE001
@@ -1074,6 +1217,7 @@ class G1Runner:
                 time.sleep(0.05)
                 self.b.start_trace(hz=200, seconds=30.0)
                 tr_path = (self.b.state().get("trace") or {}).get("path")
+                self._note_trace(tr_path)
                 tr_t0 = now_s()
             except Exception:  # noqa: BLE001
                 pass
@@ -1220,49 +1364,88 @@ class G1Runner:
         plan = BATCH_PLAN.get(name, "")
         print(f"\n=== 第 {name} 批开始：{plan}", flush=True)
         if not getattr(self.args, "auto_go", False) and self.b.e is None:
-            try:
-                ans = input("    说“开始”再动（其它输入 = 停）：").strip()
-            except EOFError:
-                ans = ""
-            if ans not in ("开始", "go", "y", "yes", "Y"):
-                raise StopByRule("用户没说开始", f"第 {name} 批前", ans or "（没有输入）")
+            # 55.3 第 8 条：只收“开始”（第零节第 18 条）；最多等 10 分钟
+            self.b.ask("说要做什么了；“开始”再动（其它输入 = 停）：", ("开始",), f"第 {name} 批前")
         self.batch_name = name
         self.batch_t0 = now_s()
+        self._batch_trace_paths = []
+        self._inv_none_since = {}
         self.batch_stat = {"legs": 0, "max_back": 0.0, "max_back_at": "",
                            "max_lag": 0.0, "max_lag_at": "", "resend": 0,
                            "alarms": 0, "aborted": 0}
 
-    def j5j6_peak(self) -> dict:
-        """52.4 第 8 条：J5、J6 自己的目标不变时，位置的峰峰值（帧率按推送 20 Hz 估）。
+    def j5j6_peak(self, paths=None) -> dict:
+        """52.4 第 8 条 + 58.2 第 4 条：J5、J6 **自己的目标不变**时位置的峰峰值，
+        按**这一批所有的 trace 文件**算（原来只读最后一个）。
 
-        执行器没给原始序列，这里退一步用 trace 文件（scripts 里开着 200 Hz 的 trace）；
-        读不到就返回 None，报告里写“没量”。用户看到抖动时按“标记”记一笔。
+        每个 trace 里按目标值分段：目标一直是同一个值的那一段里取 max − min；
+        各文件、各段里最大的那个写进报告。读不到就返回 None，报告里写“没量”。
         """
         out = {}
+        paths = [p for p in (paths if paths is not None else self._batch_traces()) if p]
         try:
             tr = ((self.b.state().get("trace") or {}).get("path"))
         except Exception:  # noqa: BLE001
             tr = None
-        if not tr:
-            return {"J5": None, "J6": None, "note": "没有 trace 文件，峰峰值没量"}
+        if tr and tr not in paths:
+            paths.append(tr)
+        if not paths:
+            return {"J5": None, "J6": None, "note": "没有 trace 文件，峰峰值没量", "traces": []}
         try:
             import csv as _csv
 
-            vals = {"J5": [], "J6": []}
-            with open(tr, "r", encoding="utf-8", errors="replace") as fh:
-                for row in _csv.reader(fh):
-                    if len(row) < 5 or row[3] not in vals:
-                        continue
-                    try:
-                        vals[row[3]].append(float(row[4]))
-                    except Exception:  # noqa: BLE001
-                        pass
-            for n, vs in vals.items():
-                out[n] = None if not vs else round(max(vs) - min(vs), 3)
-            out["note"] = f"trace = {tr}"
+            peaks = {"J5": 0.0, "J6": 0.0}
+            n_rows = {"J5": 0, "J6": 0}
+            for tr_path in paths:
+                p = Path(tr_path)
+                if not p.is_file():
+                    continue
+                run: dict[str, list] = {}
+                last_tgt: dict[str, str] = {}
+
+                def flush(n):
+                    vs = run.pop(n, None)
+                    if not vs:
+                        return
+                    n_rows[n] += len(vs)
+                    peaks[n] = max(peaks[n], max(vs) - min(vs))
+
+                with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                    rd = _csv.reader(fh)
+                    cols = None
+                    for row in rd:
+                        if not row or row[0].startswith("#"):
+                            continue
+                        if cols is None:
+                            cols = row
+                            continue
+                        d = dict(zip(cols, row))
+                        n = d.get("joint")
+                        if n not in peaks:
+                            continue
+                        try:
+                            pos = float(d.get("pos_deg"))
+                        except Exception:  # noqa: BLE001
+                            continue
+                        tgt = d.get("target_deg")
+                        if tgt != last_tgt.get(n):        # 目标变了：前面那一段收尾
+                            flush(n)
+                            run[n] = []
+                            last_tgt[n] = tgt
+                        run[n].append(pos)
+                for n in list(run):
+                    flush(n)
+            for n in peaks:
+                out[n] = round(peaks[n], 3) if n_rows[n] else None
+            out["n_samples"] = n_rows
+            out["traces"] = [str(x) for x in paths]
+            out["note"] = f"{len(paths)} 个 trace 文件，按目标值分段取最大"
         except Exception as exc:  # noqa: BLE001
-            return {"J5": None, "J6": None, "note": f"读 trace 失败：{exc}"}
+            return {"J5": None, "J6": None, "note": f"读 trace 失败：{exc}", "traces": []}
         return out
+
+    def _batch_traces(self) -> list:
+        return list(getattr(self, "_batch_trace_paths", None) or [])
 
     def end_batch(self, temp_note: str = ""):
         t = self.b.temps()
@@ -1616,7 +1799,7 @@ class G1Runner:
         _ans3 = ""
         if self.b.e is None and not getattr(self.args, "auto_go", False):
             try:
-                _ans3 = input("    六个关节是不是连续转、有没有异响？（说完按回车）").strip()
+                _ans3 = ask_input("六个关节是不是连续转、有没有异响？（说完按回车）")
             except EOFError:
                 _ans3 = ""
         self.notes.append(f"第3批结束时问了用户顺不顺/异响（用户说：{_ans3 or '____'}）")
@@ -1638,10 +1821,7 @@ class G1Runner:
         if not self.args.jog_api:
             print("\n>>> 第 4 批（--jog-manual）：请用户在网页上逐颗点动 +5° / −5°，"
                   "点完在终端输入“继续”", flush=True)
-            try:
-                input("    点完输入“继续”：")
-            except EOFError:
-                pass
+            self.b.ask("点完输入“继续”：", ("继续",), "第4批")
             self.notes.append("第4批 --jog-manual：脚本跳过点动，由用户在网页上做")
             self.end_batch()
             return
@@ -1671,18 +1851,18 @@ class G1Runner:
         self.begin_batch("收尾 停机回搁架")
         if self.b.e is None:
             # 55.3 第 2 条：脚本占着控制权时网页的“停机”是灰的——先交出去
-            self.notes.append("收尾停机：控制权先交给网页（真机由用户在网页上点）")
-            self.b.release()
+            self.notes.append("收尾停机：控制权先交给网页（只查看，不停东西；真机由用户在网页上点）")
             print("\n>>> 收尾停机：前提三项请**在网页上勾**（脚本不再代勾）；"
                   "网页上点“停机”以后脚本自动往下看结果。", flush=True)
             # 55.3 第 8 条：只收“继续”（EOF、回车都算没确认 → 停）
+            # 58.2 第 6 条：先等它静下来再交出（运动尾巴还 busy 时交出会被拒）
+            self.b.wait_idle(20.0)
+            # 58.2 第 1 条：交出以前先记下 park_id（用户手快先点了停机，也不能把这一次当成旧的）
+            self.b.note_park_id()
+            self.b.yield_control()
             if not self.args.auto_go:
-                try:
-                    ans = input("    看过搁架、可以停了就输入“继续”：").strip()
-                except EOFError:
-                    ans = ""
-                if ans != "继续":
-                    raise StopByRule("用户没有确认收尾停机", "收尾", f"输入的是“{ans}”")
+                # 55.3 第 8 条：只收“继续”；最多等 10 分钟
+                self.b.ask("看过搁架、可以停了就输入“继续”：", ("继续",), "收尾")
         try:
             # 52.4 第 5 条 + 54.3 第 1 条：真机脚本**不发停机**（前提三项要用户在网页上勾），
             # 只请用户去点、然后脚本看 state；mock 的“网页”就是脚本自己，按下三项。
@@ -1694,19 +1874,42 @@ class G1Runner:
                 self.b.park()
                 self.notes.append("收尾停机：请用户在网页上点（脚本没发这条请求）")
                 res = self.b.wait_manual_park(900.0)
-                # 停机走完（六颗失能）以后脚本再拿回控制权，把报告收完
-                self.b.acquire()
                 self.notes.append(f"停机结果：第 {res.get('park_id')} 次，"
                                   f"{res.get('park_result') or res.get('phase')}")
                 self.end_batch()
                 if str(res.get("park_result") or res.get("phase")) != "parked":
                     raise StopByRule("收尾停机没成功（臂还在保持，**不要断电**）", "收尾",
                                      str(res.get("reason") or res.get("park_result")))
+                # 58.2 第 1 条：停机走完（parked）以后，请用户在网页上点“只查看”，脚本再拿控制权。
+                # 58.2 第 7 条：拿不回来照实记，不改写成“收尾停机被拒”——停机结果还在，
+                # 下面“断电前现读”不要控制权也能做。
+                try:
+                    self.b.take_back_after_web("停机")
+                except WaitTimeout:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self.notes.append(f"拿回控制权失败（停机结果不受影响）：{exc}")
+                    print(f"\n>>> 拿回控制权失败：{exc}；停机结果照实记，下面只读 state 核一遍", flush=True)
+                # 58.2 第 2 条：提示断电以前现读一次（六颗电源、startup_done、位置对 parked_q、
+                # park_id、park_result）；有一条不对就写“不要断电”，这一轮算没过。
+                vo = self.b.park_verify_off()
+                self.report["verify_off"] = vo
+                if not vo.get("ok"):
+                    raise StopByRule("停机以后现读不过（臂可能还在保持，**不要断电**）", "收尾",
+                                     "；".join(vo.get("reasons") or []))
+                self.notes.append(f"断电前现读（58.2 第 2 条）：六颗电源 {vo.get('power')}、"
+                                  f"startup_done={vo.get('startup_done')}、"
+                                  f"和 parked_q 每颗差 {vo.get('diff_deg')}、"
+                                  f"park_id={vo.get('park_id')}、park_result={vo.get('park_result')}"
+                                  "：可以断电")
+                print("\n>>> 停机以后现读：六颗电源都是 0、失能着、位置和 parked_q 每颗 <1°、"
+                      "还是这一次的 parked：**可以断电**", flush=True)
                 return
         except Exception as exc:  # noqa: BLE001
-            self.notes.append(f"收尾停机被拒：{exc}")
+            # 58.2 第 7 条：照实写是哪一步出的问题（原来一律写成“收尾停机被拒”）
+            self.notes.append(f"收尾停机这一步停下：{type(exc).__name__}：{exc}")
             self.end_batch()
-            raise StopByRule("收尾停机被拒", "收尾", str(exc)) from None
+            raise
         t0 = now_s()
         phase = None
         while now_s() - t0 < 600.0:
@@ -1726,6 +1929,15 @@ class G1Runner:
         if phase != "parked":
             raise StopByRule("收尾停机没成功（臂的状态请按原文处理）", "收尾",
                              f"{phase}：{res.get('reason') or self.b.phase_reason()}")
+        # 58.2 第 2 条：断电前现读（mock 走同一个函数）
+        vo = self.b.park_verify_off()
+        self.report["verify_off"] = vo
+        if not vo.get("ok"):
+            raise StopByRule("停机以后现读不过（臂可能还在保持，**不要断电**）", "收尾",
+                             "；".join(vo.get("reasons") or []))
+        self.notes.append(f"断电前现读（58.2 第 2 条）：六颗电源 {vo.get('power')}、"
+                          f"startup_done={vo.get('startup_done')}、和 parked_q 每颗差 {vo.get('diff_deg')}"
+                          f"：可以断电")
 
     # ---- 汇总 ----
     def run(self):
@@ -1761,12 +1973,26 @@ class G1Runner:
             self.check_temp("第4批 之后")
             self.finish_park()
             self.report["result"] = "完成"
+        except WaitTimeout as wt:
+            # 58.2 第 8 条：等用户超过 10 分钟——写报告、交出控制权（脚本不发停机），
+            # 臂交给执行器的空闲规则；屏幕和报告里都写明
+            self.report["result"] = "等用户超时（臂交给空闲规则）"
+            self.report["stop"] = {"rule": wt.rule, "where": wt.where, "detail": wt.detail}
+            print(f"\n!!! {wt}")
+            self.notes.append(f"停止规则：{wt}")
+            self.notes.append(self.b.hand_to_idle())
         except StopByRule as rule:
             self.report["result"] = "停止规则触发"
             self.report["stop"] = {"rule": rule.rule, "where": rule.where,
                                    "detail": rule.detail}
             print(f"\n!!! 停止规则触发：{rule}")
             self.notes.append(f"停止规则：{rule}")
+        except KeyboardInterrupt:
+            # 58.2 第 7 条：按 Ctrl-C 也要把报告写盘（原来直接 return，报告没有）
+            self.report["result"] = "用户按了 Ctrl-C（脚本停了）"
+            print("\n>>> 收到 Ctrl-C：G1 脚本停了。执行器照旧在保持；"
+                  "**不要断电**，先看实物，再决定继续、停机还是扶持停机。", flush=True)
+            self.notes.append("Ctrl-C：脚本停了。执行器照旧在保持；停机没成功以前**不要断电**")
         except Exception as exc:  # noqa: BLE001
             # 52.4 第 6 条：任何异常（规划失败、执行失败、停机被拒、读状态失败）都先把
             # 已经做完的段、按停、温度记录写盘，再退出（print 同步写文件，见 run_main）

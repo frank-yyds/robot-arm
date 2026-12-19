@@ -697,6 +697,86 @@ class Executor:
             self.msg = "控制权已释放"
         return {"ok": True}
 
+    def yield_control(self, token: str) -> dict:
+        """58.2 第 1 条：网页"只查看"——交出控制权，**不停任何东西**。
+
+        release() 在忙的时候会 stop_all（关网页/刷新照旧走它）；这里正在运动、停机、
+        拖动、校准时拒绝（网页上那个按钮那时是灰的，这里再拦一道）。
+        """
+        if not (self.token and token == self.token):
+            raise AuthError("token 无效或控制权已释放")
+        if self.is_busy():
+            raise MotionError("正在运动 / 停机 / 校准：现在不能交出控制权（先等它停）")
+        self.owner = None
+        self.token = None
+        self.msg = "控制权已交出（只查看）：没有停任何东西"
+        if self.session:
+            try:
+                self.session.event("control_yield", "控制权已交出（只查看），没有停任何东西")
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True}
+
+    def park_verify_off(self) -> dict:
+        """58.2 第 2 条：提示"可以断电"以前**现读一次**臂现在的样子。
+
+        六颗 `power()` 都是 0（读不到算不过）、`startup_done` 是假、q 和 parked_q
+        每颗差 < 1°、park_id 还是这一次、park_result 还是 parked。只读，不写电机。
+        """
+        names = list(self.robot.joint_names)
+        out = {"power": {}, "q": None, "startup_done": None, "parked_q": None,
+               "park_id": None, "park_result": None, "ok": False, "reasons": []}
+        why = out["reasons"]
+        if self.bus is None:
+            why.append("没连执行器")
+            return out
+        for n in names:
+            try:
+                m = self.bus.motors.get(n)
+                out["power"][n] = None if m is None else m.power(timeout=0.25)
+            except Exception:  # noqa: BLE001
+                out["power"][n] = None
+        bad = [f"{n}={out['power'][n]}" for n in names if out["power"].get(n) != 0]
+        if bad:
+            why.append("电源不是 0（读不到写 None）：" + "、".join(bad))
+        out["startup_done"] = bool(getattr(self.bus, "startup_done", False))
+        if out["startup_done"]:
+            why.append("startup_done 还是真")
+        try:
+            st = self.bus.read_all(full=False)
+            q = [None if st.get(n) is None else st[n].out_deg for n in names]
+        except Exception:  # noqa: BLE001
+            q = [None] * 6
+        out["q"] = q
+        # 52.3 第 6 条：parked_q 以 18.3 第 7 步写进 park_state.json 的为准，没有再用 park.json 里“手放”的
+        parked = (self.park_state or {}).get("parked_q")
+        if not parked:
+            try:
+                parked = _parked_q_list(self.park_cfg)
+            except Exception:  # noqa: BLE001
+                parked = None
+        parked = [float(v) for v in parked] if parked else None
+        out["parked_q"] = parked
+        if not parked:
+            why.append("parked_q 没写")
+        elif any(v is None for v in q):
+            why.append("现在的位置读不到：" + "、".join(n for n, v in zip(names, q) if v is None))
+        else:
+            diffs = {n: round(abs(float(a) - float(b)), 3) for n, a, b in zip(names, q, parked)}
+            out["diff_deg"] = diffs
+            big = {n: d for n, d in diffs.items() if d >= 1.0}
+            if big:
+                why.append(f"现在的位置和 parked_q 差 ≥1°：{big}")
+        ps = dict(self.park_step or {})
+        out["park_id"] = ps.get("park_id")
+        out["park_result"] = ps.get("park_result")
+        if not ps.get("park_id"):
+            why.append("state 里没有这一次的 park_id")
+        if ps.get("park_result") != "parked":
+            why.append(f"park_result 是 {ps.get('park_result')}（不是 parked）")
+        out["ok"] = not why
+        return out
+
     def _watchdog(self):
         while not self._watch_stop.is_set():
             try:
@@ -1228,8 +1308,9 @@ class Executor:
             now_t = time.monotonic()
             last_t = getattr(self, "_inv_temp_at", 0.0)
             moving = bool((self.motion.status or {}).get("busy")) if self.motion else False
-            if (isinstance(self.bus, JointBus) and not moving
-                    and now_t - last_t >= INV_TEMP_EVERY_S):
+            # 67.1：mock 总线也走（它报固定 40 ℃）——G1 走 HTTP 连 mock 执行器时这项才有数
+            if ((isinstance(self.bus, JointBus) or getattr(self.bus, "is_mock", False))
+                    and not moving and now_t - last_t >= INV_TEMP_EVERY_S):
                 self._inv_temp_at = now_t
                 got = self.bus.read_inverter_temps()
                 # 55.3 第 4 条：{J: None} 是真值，原来照样刷新“最后读到”的时刻，10 s 规则永远不触发。
@@ -2197,6 +2278,8 @@ class Executor:
                      "park_phase": str((self.park_step or {}).get("phase") or "")},
             # 54.2 第 16 条：读的是哪个 executor.json（原来只在 /api/config 里，state 没有）
             "executor_json": str(cfgmod.executor_path()),
+            # 58.2 第 1 条：整机的“忙”（运动/停机线程/校准/扫描/示教程序）——网页“只查看”按它变灰
+            "busy": bool(self.is_busy()),
             "park": {**self.park_config(),
                      "step": dict(self.park_step),
                      "check": self._park_check(q),
@@ -5972,6 +6055,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, r)
             if p == "/api/release":
                 return self._json(200, EXEC.release(str(body.get("token") or "")))
+            if p == "/api/yield":
+                # 58.2 第 1 条：只查看——交出控制权，不停任何东西（忙的时候拒）
+                return self._json(200, {"ok": True, **EXEC.yield_control(str(body.get("token") or ""))})
+            if p == "/api/park/verify_off":
+                # 58.2 第 2 条：断电前现读六颗电源 / 位置（只读）
+                EXEC.require_control(body)
+                return self._json(200, EXEC.park_verify_off())
             if p == "/api/hb_pause":
                 # 52.1 第 6 条：要控制方的 token；按 id 开始/结束，最多 5 s
                 EXEC.require_token(body)

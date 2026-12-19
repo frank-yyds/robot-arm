@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from arm import config as cfgmod  # noqa: E402
+from g1_batch import WaitTimeout, ask_input  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SETTLE_S = 30.0          # 全部失能后静置多少秒，看前臂翘不翘头
@@ -115,40 +116,43 @@ class Cycle:
 
     # ---------------- 55.3 第 2、8 条：要用户在网页上做的那一步 ----------------
     def _ask(self, text: str, accept=("继续",)) -> str:
-        """真机下问用户；只收 accept 里的那几个词（EOF、回车、别的都算没确认 → 停）。"""
+        """真机下问用户；只收 accept 里的那几个词（EOF、回车、别的都算没确认 → 停）。
+        58.2 第 8 条：最多等 10 分钟，到了抛 WaitTimeout（由 one_cycle 接住）。"""
         if self.args.mode == "mock" or self.args.auto:
             return accept[0]
         try:
-            ans = input("    " + text).strip()
+            ans = ask_input(text)
         except EOFError:
             ans = ""
+        except WaitTimeout as wt:
+            raise RuntimeError(f"{wt.detail}：停在这一步") from wt
         if ans not in accept:
             raise RuntimeError(f"用户没有确认（输入的是“{ans}”，要“{'/'.join(accept)}”）：停在这一步")
         return ans
 
     def hand_to_web(self, b, what: str) -> None:
         """55.3 第 2 条：脚本占着控制权时网页的按钮是灰的。要用户在网页上点的那一步，
-        脚本先把控制权交回去（网页刷新一下或点“拿回控制权”就能点）。"""
-        self.log(f"把控制权交给网页：{what}")
-        self.out["notes"].append(f"控制权交给网页：{what}")
-        try:
-            b.release()
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f"释放控制权失败：{exc}；网页上的按钮点不了") from exc
+        脚本先把控制权交回去。
 
-    def take_back(self, b, what: str) -> None:
-        """用户在网页上做完以后拿回控制权（网页那边先点“只查看”，或者在这里输入“接管”）。"""
-        self._ask(f"网页上“{what}”做完了、网页点了“只查看”（或关掉）以后，输入“继续”：")
+        58.2 第 6 条：先等运动静下来再交（尾巴还 busy 时交出会被拒）；
+        58.2 第 1 条：交出用“只查看”那条路（`/api/yield`），**不停任何东西**——
+        原来 release 在忙的时候会 stop_all，停机每轮都被停在半路。
+        """
         try:
-            b.acquire()
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f"拿回控制权失败：{exc}") from exc
-        if not getattr(b, "token", ""):
-            raise RuntimeError("没有拿到控制权：停在这一步")
-        try:
-            b.start_heartbeat_thread()
+            b.wait_idle(20.0)
         except Exception:  # noqa: BLE001
             pass
+        self.log(f"把控制权交给网页（只查看，不停东西）：{what}")
+        self.out["notes"].append(f"控制权交给网页：{what}")
+        try:
+            b.yield_control()
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"交出控制权失败：{exc}；网页上的按钮点不了") from exc
+
+    def take_back(self, b, what: str) -> None:
+        """58.2 第 1 条：用户在网页上做完（停机走完 / 使能做完）以后点“只查看”，
+        脚本只读 state 等控制权空出来再拿回；网页一直不交出来就等用户超时。"""
+        b.take_back_after_web(what)
         self.log("脚本已拿回控制权")
 
     # ---------------- 各步 ----------------
@@ -229,11 +233,12 @@ class Cycle:
         self.log("执行 18.3 停机（J6→J1 依次失能落到搁架）……")
         print("\n>>> 停机前提三项（夹爪里没有东西 / 工作区已清空 / 搁架已放好）"
               "请在网页上勾好，再在终端输入“继续”", flush=True)
+        # 58.2 第 1 条：交出控制权**之前**先取 park_id（原来交出在取之前）
         id0 = (b.park_step() or {}).get("park_id")
         if self.args.mode != "mock":
-            # 55.3 第 2 条：停机由用户在网页上点（三项也在网页上勾）。脚本先交出控制权。
+            # 55.3 第 2 条：停机由用户在网页上点（三项也在网页上勾）。脚本先交出控制权，
+            # 然后只读 state 等停机走完；走完（parked）以后再请用户点“只查看”、拿回控制权。
             self.hand_to_web(b, "请在网页上勾三项、点“停机”")
-            self._ask("在网页上勾好三项、点“停机”以后，网页点“只查看”，这里输入“继续”：")
         rec: dict = {"phases": []}
         # 姿态 C 那一段还没完全落定（state 里 busy 还在）时停机会被“正在运动，先按停”拒掉；
         # 先等它静下来（最多 20 s）
@@ -261,8 +266,6 @@ class Cycle:
             time.sleep(0.2)
         else:
             raise ParkNotDone("（没开始）", "提示以后 5 分钟内停机没有开始（park_id 没变）：用户没有点，或者被拒了")
-        if self.args.mode != "mock":
-            self.take_back(b, "停机已经开始")
         rec["park_id"] = id_new
         t0 = now_s()
         last_phase = None
@@ -292,6 +295,17 @@ class Cycle:
         ps_final = b.park_step() or {}
         rec.update({"final_phase": last_phase, "park_result": ps_final.get("park_result"),
                     "park_step": ps_final, "q_before_disable": q_before})
+        # 58.2 第 1 条：停机走完以后才拿回控制权（停机进行中不许交出，也不许拿）。
+        # 58.2 第 7 条同类：拿不回来照实写，停机结果和“不要断电”那句不丢——
+        # 下面的现读不要控制权也能做。
+        if self.args.mode != "mock":
+            try:
+                self.take_back(b, "停机")
+            except WaitTimeout:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self.out["notes"].append(f"拿回控制权失败（停机结果照实记）：{exc}")
+                self.log(f"拿回控制权失败：{exc}；停机结果照实记，下面只读 state 核一遍")
         # 55.3 第 1 条：结果必须是这一次（park_id 对得上）的；上一轮的 parked 不算
         if ps_final.get("park_id") != id_new:
             raise ParkNotDone(last_phase or "（空）",
@@ -388,12 +402,25 @@ class Cycle:
         if not i1 or i1.get("J2") is None:
             return False, "I₁ 没读/读不到（判据缺一项）"
         # mock 没有“失能以后臂会掉一点”的物理，q_after_disable 是 [0]*6，这一项只能在真机判
-        if (not self.args.mode == "mock") and rec.get("q_after_disable") \
-                and isinstance(rec.get("q_before_disable"), list):
-            drift = [abs(float(a) - float(c)) for a, c in
-                     zip(rec["q_before_disable"], rec["q_after_disable"])]
+        if self.args.mode != "mock":
+            qb, qa = rec.get("q_before_disable"), rec.get("q_after_disable")
+            # 58.2 第 2 条：q_before 拿不到算“判据缺一项”，不过（原来悄悄跳过）
+            if not (isinstance(qb, list) and len(qb) == 6 and all(v is not None for v in qb)):
+                return False, "失能前的位置没读到（判据缺一项）"
+            if not (isinstance(qa, list) and len(qa) == 6 and all(v is not None for v in qa)):
+                return False, "失能后的位置没读到（判据缺一项）"
+            drift = [abs(float(a) - float(c)) for a, c in zip(qb, qa)]
             if max(drift) >= 1.0:
                 return False, f"失能时有的关节变了 {round(max(drift), 2)}°（要 <1°）"
+        # 58.2 第 2 条：提示“可以断电”之前**现读一次**——六颗 power 都是 0（读不到算不过）、
+        # startup_done 假、q 和 parked_q 每颗差 <1°、park_id 还是这一次、park_result 还是 parked
+        try:
+            vo = b.park_verify_off()
+        except Exception as exc:  # noqa: BLE001
+            return False, f"断电前现读失败：{exc}"
+        rec["verify_off"] = vo
+        if not vo.get("ok"):
+            return False, "断电前现读不过：" + "；".join(vo.get("reasons") or [])
         try:
             # 52.3 第 6 条：/api/state 的 park.parked_q 是执行器 18.3 第 7 步写下的读数
             st = b.state()
@@ -440,7 +467,8 @@ class Cycle:
             raise RuntimeError(f"确认执行器断开失败：{exc}") from None
         # 52.4 第 9 条：脚本**不删锁存文件**；断电重上电后照 16.4 第 1 条启动，
         # 启动比对照常做、不自动填 confirmed_supported。
-            return {"power_off_s": 0.0, "latch_before": lat, "mock": True}
+            # （67.1 顺手：这里原来多着一句 return {..., "mock": True}——真机一轮都没等断电就返回、
+            #   lat 没定义还会抛 NameError，后面等 ECB 的代码成了死代码。删掉。）
         self.log("请现在拉直流空开断电（脚本在等 ECB 连续 10 s 没应答）")
         t0 = now_s()
         ok = False
@@ -555,13 +583,44 @@ class Cycle:
             else:
                 raise RuntimeError("10 分钟内网页上没有完成使能：停在这一步（臂还在搁架上）")
             self.take_back(b, "使能")
-        st = b.state()
+        # 58.2 第 3 条：state 有推送延迟（刚使能那一拍还可能是 q=0 的旧缓存，mock 里就比出过
+        # 90° 的假差）。先等状态刷新过至少一轮，再等六颗都有位置、而且两次相邻的读数
+        # 都不是全 0（预演的 q=0 就是那个旧缓存），才拿来比对。
+        time.sleep(0.6)
+        t0 = now_s()
+        prev = None
+        while now_s() - t0 < 5.0:
+            st = b.state()
+            q_now = [j.get("out_deg") for j in (st.get("joints") or [])]
+            fresh = (st.get("startup_done") and len(q_now) == 6
+                     and all(v is not None for v in q_now)
+                     and not all(abs(float(v)) < 1e-6 for v in q_now)
+                     and q_now != prev)
+            if fresh:
+                break
+            prev = q_now
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("使能以后 5 s 内 state 里六颗的位置还没刷新：这一轮没过")
         chk = ((st.get("park") or {}).get("check") or {})
         rec["park_check"] = {"ok": chk.get("ok"), "max_diff_deg": chk.get("max_diff_deg"),
                              "reason": chk.get("reason")}
         self.log(f"启动比对：{rec['park_check']}")
         rec["enabled"] = [j.get("enabled") for j in (st.get("joints") or [])]
         rec["alarms"] = [j.get("error") for j in (st.get("joints") or [])]
+        # 58.2 第 3 条：离开搁架以前先判——启动比对要过、六颗都要使能着、没有报警
+        if rec["park_check"].get("ok") is not True:
+            raise RuntimeError(f"启动比对没过：{rec['park_check']}")
+        bad = []
+        for j in st.get("joints") or []:
+            if int(j.get("error") or 0) != 0:
+                bad.append(f"{j.get('name')}=0x{int(j.get('error') or 0):04X}")
+            if j.get("enabled") is not True:
+                bad.append(f"{j.get('name')} 没使能（{j.get('enabled')}）")
+            if j.get("pos_invalid"):
+                bad.append(f"{j.get('name')} 读数异常")
+        if bad:
+            raise RuntimeError("离开搁架前有问题：" + "，".join(bad))
         self.log("离开搁架（J2 单独抬到 30° → 收拢点）")
         q0 = b.q_actual()
         rec["q_before_unpark"] = q0
@@ -571,7 +630,18 @@ class Cycle:
         except Exception as exc:  # noqa: BLE001
             b.await_user_go(f"离开搁架被拒：{exc}", "离开搁架")
             b.unpark(confirmed=False)
-        b.wait_idle(180.0)
+        waited = b.wait_idle(180.0)
+        rec["unpark_wait"] = waited
+        if waited != "idle":
+            raise RuntimeError(f"离开搁架没走完（wait_idle={waited}：{b.phase_reason()}）：这一轮没过")
+        st = b.state()
+        ph2 = str((st.get("motion") or {}).get("phase") or "")
+        if ph2 in ("aborted", "error"):
+            raise RuntimeError(f"离开搁架被中止（{ph2}：{b.phase_reason()}）：这一轮没过")
+        bad = [f"{j.get('name')}=0x{int(j.get('error') or 0):04X}" for j in st.get("joints") or []
+               if int(j.get("error") or 0) != 0]
+        if bad:
+            raise RuntimeError(f"离开搁架后有报警：{bad}：这一轮没过")
         q1 = b.q_actual()
         rec["q_after_unpark"] = q1
         return rec
@@ -588,6 +658,18 @@ class Cycle:
             rec["steps"]["power_on"] = self.step_power_on(b)
             rec["steps"]["unpark"] = self.step_unpark(b)
             rec["ok"] = True
+        except WaitTimeout as exc:
+            # 58.2 第 8 条：等用户超过 10 分钟——写报告、交出控制权（不在运动中才交），
+            # 臂交给执行器的空闲规则；**脚本自己不发停机**。
+            rec["error"] = str(exc)
+            rec["no_power_off"] = True
+            msg = f"第 {i} 轮等用户超时（{exc}）。臂交给执行器的空闲规则；脚本没有发停机。"
+            print(f"\n>>> {msg}", flush=True)
+            self.log(msg)
+            try:
+                self.out["notes"].append(b.hand_to_idle())
+            except Exception as exc2:  # noqa: BLE001
+                self.out["notes"].append(f"交给空闲规则时出错：{exc2}")
         except ParkNotDone as exc:
             # 52.4 第 1 条：停机没成功 → **不许叫用户断电**。执行器保持连接，
             # 屏幕写“停机没成功（__），臂还在保持，不要断电”，等用户。
@@ -628,7 +710,15 @@ class Cycle:
             raise RuntimeError("真机下不能用 --auto：它会跳过“已断电”“已上电”和 30 s 静置")
         b = self.batcher()
         # 55.3 第 8 条：第 1 次循环之前先要一句“开始”（mock / --auto 不问）
-        self._ask("真机 G2 要开始了：人坐在直流空开旁、看清楚臂周围了，输入“开始”：", ("开始",))
+        try:
+            self._ask("真机 G2 要开始了：人坐在直流空开旁、看清楚臂周围了，输入“开始”：", ("开始",))
+        except RuntimeError as exc:
+            if "分钟内没有回话" not in str(exc):
+                raise
+            self.out["result"] = "等用户超时（臂交给空闲规则）"
+            self.out["notes"].append(str(exc))
+            print(f"\n>>> {exc} 臂交给执行器的空闲规则（还没开始动臂）。", flush=True)
+            return self.out
         try:
             for i in range(1, int(self.args.cycles) + 1):
                 self.log(f"===== 第 {i}/{self.args.cycles} 轮 =====")
@@ -675,13 +765,18 @@ def todo_md(rep: dict) -> str:
             L.append(f"- 接触高度 z={p.get('contact_z')}；I₀={p.get('I0')}；"
                      f"I₁={p.get('I1')}；I₁/I₀={p.get('I1_over_I0')}")
             L.append(f"- 静置 {p.get('settle_s')} s 漂移：{p.get('settle_drift_deg')}")
+            vo = p.get("verify_off") or {}
+            if vo:
+                L.append(f"- 断电前现读（58.2 第 2 条）：{'过' if vo.get('ok') else '不过'}；电源 {vo.get('power')}；"
+                         f"startup_done={vo.get('startup_done')}；和 parked_q 每颗差 {vo.get('diff_deg')}；"
+                         f"park_id={vo.get('park_id')}；{vo.get('reasons') or ''}")
         po = st.get("power_off") or {}
         if po:
             L.append(f"- 断电确认用时 {po.get('power_off_s')} s；"
                      f"断电前锁存 {po.get('latch_before')}")
         pu = st.get("unpark") or {}
         if pu:
-            L.append(f"- 启动比对：{pu.get('park_check')}；离开搁架 "
+            L.append(f"- 启动比对：{pu.get('park_check')}；离开搁架等到了 {pu.get('unpark_wait')}；"
                      f"{pu.get('q_before_unpark')} → {pu.get('q_after_unpark')}")
         L.append("")
     L.append("## 备注")
