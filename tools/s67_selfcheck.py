@@ -383,6 +383,22 @@ def put_on_shelf(e: Executor, q: list[float]):
     e._on_shelf = True
 
 
+def _clear_mock_off_if_hold(e: Executor):
+    """G1 正常段收尾停机（mock）把六颗 off 了（disabled_latch 之后同一次上电不再使能）。
+    下一段的 _reset_for_run 要模拟“断电重上电以后又使能了”：清掉 off 和 hold_all 的状态。"""
+    b = getattr(e, "bus", None)
+    if b is None:
+        return
+    for n in list(getattr(b, "order", [])):
+        pass
+    try:
+        b.off.clear()
+        b.enabled = True
+        b.startup_done = True
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def run_script_in_thread(fn, *a, **k):
     box = {}
 
@@ -444,7 +460,7 @@ def api_tests(page: Page):
     settle(e)
     page.token = ""
 
-    print("\n== 58.2 第 2 条：断电前现读（park_verify_off）==")
+    print("\n== 58.2 第 2 条 + 68.1 第 2、3 条：断电前现读（park_verify_off）、G2 的 _park_ok ==")
     e.park_state = {"parked_q": [float(v) for v in e.motion.read_q()], "valid": True}
     e.bus.enabled = True
     e.bus.off.clear()
@@ -458,55 +474,77 @@ def api_tests(page: Page):
     e.bus.startup_done = False
     e.park_step = {"park_id": 7, "park_result": "parked", "phase": "parked"}
     v = e.park_verify_off()
-    check("s67_2_verify_off_ok 六颗电源 0、失能、位置 = parked_q、park_id 7 parked → 过",
-          v["ok"] and v["power"] == {n: 0 for n in e.bus.order}, str(v)[:140])
-    q = e.motion.read_q()
-    e.bus.q["J1"] = float(q[0]) + 3.0
-    v = e.park_verify_off()
-    check("s67_2_verify_off_moved 臂被动过 3° → 不过", (not v["ok"]) and any("≥1°" in x for x in v["reasons"]),
-          str(v["reasons"])[:100])
-    e.bus.q["J1"] = float(q[0])
-    e.bus.lost = getattr(e.bus, "lost", set()) | {"J4"}
+    check("s67_2_verify_off_ok 六颗电源 0、失能、park_id 7 parked → 过（只这四样：不再看位置）",
+          v["ok"] and v["power"] == {n: 0 for n in e.bus.order} and v.get("q") is None
+          and v.get("diff_deg") is None, str(v)[:140])
+    # 68.1 第 5 条新例①：真机下六颗失能、位置全读不到（[None]*6），电源 0、其余三样都对 → verify_off 过、_park_ok 过
+    orig_read_all = e.bus.read_all
+    e.bus.read_all = lambda full=False, **k: {n: type("St", (), {"out_deg": None, "enabled": None})()
+                                              for n in e.bus.order}
+    try:
+        v = e.park_verify_off()
+        check("s67_68_1_black_q_read 位置全读不到时 /api/park/read_q 确实返回 [None]*6（和真机失能时一样）",
+              e.park_read_q_now()["q"] == [None] * 6 and not e.park_read_q_now()["ok"])
+        c0 = G2.Cycle(argparse.Namespace(mode="hw", auto=False, cycles=1, base="", port=0))
+        ok0, why0 = c0._park_ok(_FakeB(verify=v),
+                                {"park_id": 7, "park_result": "parked", "park_step": {"park_id": 7},
+                                 "I0": {"J2": 3}, "I1": {"J2": 1}, "q_before_disable": None,
+                                 "q_after_disable": None})
+        check("s67_68_1_black_q 真机六颗失能、位置全读不到（读回 [None]*6）：verify_off 过；"
+              "q_before/q_after 都是 None 时 _park_ok 也过（68.1 第 5 条新例①）",
+              v["ok"] and orig_read_all(full=False) is not None and ok0, f"{v.get('reasons')} / {why0}")
+    finally:
+        e.bus.read_all = orig_read_all
+    ok, why = c0._park_ok(_FakeB(verify=v),
+                          {"park_id": 7, "park_result": "parked", "park_step": {"park_id": 7},
+                           "I0": {"J2": 3}, "I1": {"J2": 1},
+                           "q_before_disable": [0, 0, 0, 0, 0, 0], "q_after_disable": [0, 0, 0, 2.5, 0, 0]})
+    check("s67_68_1_no_drift_check 失能前后位置差 2.5° 不再判不过（那一段去掉了，68.1 第 3 条）",
+          ok, why)
+    # 68.1 第 5 条新例②：有一颗电源读不到 → 不过
     orig_power = type(e.bus.motors["J4"]).power
     type(e.bus.motors["J4"]).power = lambda self, timeout=None, retries=None: (
         None if self.name == "J4" else orig_power(self, timeout, retries))
     try:
         v = e.park_verify_off()
-        check("s67_2_verify_off_unread 有一颗电源读不到（None）→ 不过",
-              (not v["ok"]) and "J4=None" in " ".join(v["reasons"]), str(v["reasons"])[:100])
+        ok4, why4 = c0._park_ok(_FakeB(verify=v),
+                                {"park_id": 7, "park_result": "parked", "park_step": {"park_id": 7},
+                                 "I0": {"J2": 3}, "I1": {"J2": 1}, "q_before_disable": None})
+        check("s67_2_verify_off_unread 有一颗电源读不到（None）→ verify_off 不过、_park_ok 不过（新例②）",
+              (not v["ok"]) and "J4=None" in " ".join(v["reasons"]) and not ok4 and "现读不过" in why4,
+              f"{str(v['reasons'])[:80]} / {why4}")
     finally:
         type(e.bus.motors["J4"]).power = orig_power
+    # /api/park/verify_off 不要控制权（68.1 第 2 条）：没人拿控制权的时候也能调
+    r_noauth = page.post("/api/park/verify_off", {})
+    check("s67_68_1_verify_off_no_control /api/park/verify_off 不要控制权也能调（没有 token 也能调，"
+          "返回 ok 字段不报 401/控制权错）", "ok" in r_noauth and "控制权" not in str(r_noauth.get("error") or ""),
+          str(r_noauth)[:120])
     e.park_step = {"park_id": 8, "park_result": "parked", "phase": "parked"}
-    v = e.park_verify_off()
-    v2 = dict(v, park_id=7)
-    check("s67_2_park_ok_wrong_id _park_ok：park_id 不是这一次的 → 不过、不写可以断电",
-          G2.Cycle(argparse.Namespace(mode="hw", auto=False, cycles=1, base="", port=0))._park_ok(
-              _FakeB(verify=v), {"park_id": 7, "park_result": "parked", "park_step": {"park_id": 7},
-                                 "I0": {"J2": 3}, "I1": {"J2": 1}})[0] is False)
+    v8 = e.park_verify_off()
     c = G2.Cycle(argparse.Namespace(mode="hw", auto=False, cycles=1, base="", port=0))
+    # park_id 不是这一次的 → 不过；park_id 对上 → 过
+    ok_wrong, why_wrong = c._park_ok(_FakeB(verify={"ok": True, "reasons": [], "park_id": 8,
+                                                    "park_result": "parked"}),
+                                     {"park_id": 7, "park_result": "parked",
+                                      "park_step": {"park_id": 7}, "I0": {"J2": 3}, "I1": {"J2": 1}})
+    ok_same, why_same = c._park_ok(_FakeB(verify={"ok": True, "reasons": [], "park_id": 8,
+                                                  "park_result": "parked"}),
+                                   {"park_id": 8, "park_result": "parked", "park_step": {"park_id": 8},
+                                    "I0": {"J2": 3}, "I1": {"J2": 1}, "q_before_disable": None})
+    check("s67_2_park_ok_wrong_id 断电前现读的 park_id 是 8、这一次是 7 → 不过（现读不过）；对上了就过",
+          (ok_wrong is False) and "现读不过" in why_wrong and "park_id" in why_wrong and ok_same is True,
+          f"ok_wrong={ok_wrong!r} why_wrong={why_wrong!r} / ok_same={ok_same!r} why_same={why_same!r}")
     ok, why = c._park_ok(_FakeB(verify={"ok": False, "reasons": ["电源不是 0：J2=1"]}),
                          {"park_id": 7, "park_result": "parked", "park_step": {"park_id": 7},
-                          "I0": {"J2": 3}, "I1": {"J2": 1},
-                          "q_before_disable": [0.0] * 6, "q_after_disable": [0.0] * 6})
+                          "I0": {"J2": 3}, "I1": {"J2": 1}})
     check("s67_2_park_ok_verify_fail 现读不过 → “断电前现读不过：…”，不算可以断电",
           (not ok) and "现读不过" in why and "J2=1" in why, why)
     ok, why = c._park_ok(_FakeB(verify={"ok": True, "reasons": []}),
                          {"park_id": 7, "park_result": "parked", "park_step": {"park_id": 7},
-                          "I0": {"J2": 3}, "I1": {"J2": 1},
-                          "q_before_disable": None, "q_after_disable": [0.0] * 6})
-    check("s67_2_park_ok_qbefore_none 真机下失能前位置没读到（q_before=None）→ 判据缺一项、不过",
-          (not ok) and "判据缺一项" in why, why)
-    ok, why = c._park_ok(_FakeB(verify={"ok": True, "reasons": []}),
-                         {"park_id": 7, "park_result": "parked", "park_step": {"park_id": 7},
-                          "I0": {"J2": 3}, "I1": {"J2": 1},
-                          "q_before_disable": [0, 0, 0, 0, 0, 0], "q_after_disable": [0, 0, 0, 2.5, 0, 0]})
-    check("s67_2_park_ok_drift 失能时有颗变了 2.5° → 不过", (not ok) and "变了" in why, why)
-    ok, why = c._park_ok(_FakeB(verify={"ok": True, "reasons": []}),
-                         {"park_id": 7, "park_result": "parked", "park_step": {"park_id": 7},
-                          "I0": {"J2": 3}, "I1": {"J2": 1},
-                          "q_before_disable": [0] * 6, "q_after_disable": [0] * 6,
-                          "parked_q_ok": True})
-    check("s67_2_park_ok_ok 全对 → 过", ok, why)
+                          "I0": {"J2": 3}, "I1": {"J2": 1}, "q_before_disable": None,
+                          "q_after_disable": None, "parked_q_ok": True})
+    check("s67_2_park_ok_ok 全对（q_before/q_after 都读不到）→ 过", ok, why)
 
 
 class _FakeB:
@@ -568,6 +606,51 @@ def unit_tests():
     out = r.j5j6_peak([str(d / "a.csv"), str(d / "b.csv")])
     check("s67_4_j5j6_peak_all_traces 两个文件、目标分两段：J5 = max(0.2, 0.05, 0.39) = 0.39、J6 = 0.3",
           out.get("J5") == 0.39 and out.get("J6") == 0.3 and len(out.get("traces") or []) == 2, str(out)[:120])
+
+    print("\n== 68.1 第 4 条：A8 的 NaN 写成 None（不是 500）==")
+    import struct as _struct
+    bad = _struct.pack(">f", float("nan")) + _struct.pack(">f", float("inf"))
+    e8 = Executor({"bind_host": "127.0.0.1", "bind_port": 0, "ecb_ip": "", "idle_park_s": 3600,
+                   "push_hz": 10, "state_push_hz": 10, "runs_dir": tempfile.mkdtemp(prefix="s67_a8_")})
+    e8.connect("mock")
+    ob = e8.bus
+    class _Link:                          # 真的链路：0x59 回 NaN、0x53 回 inf，别的无应答
+        @staticmethod
+        def read(mid, cmd, n, timeout=0.08, retries=2):
+            return bad if cmd == 0x59 else (bad[:2] if cmd == 0x53 else None)
+    ob.order = list(ob.order)
+    ob.link = _Link()
+    ob.motors = {n: type("M", (), {"mid": i + 1})() for i, n in enumerate(ob.order)}
+    ob.cfg = {n: e8.bus.cfg[n] for n in ob.order}
+    _real = EX.JointBus
+    EX.JointBus = type(ob)                 # 让执行器把 mock 当 JointBus → 走真读（ob.link）；只这一个对象
+    try:
+        r = e8.readonly_params()
+        row = (r.get("rows") or {}).get("J1") or {}
+        f53 = (row.get("电流满量程") or {}).get("float")
+        f59 = (row.get("电流限流") or {}).get("float")
+        try:
+            json.dumps(r, allow_nan=False)
+            dump_ok = True
+        except ValueError:
+            dump_ok = False
+        h59 = (row.get("电流限流") or {}).get("raw_hex") or ""
+        check("s67_68_1_a8_nan A8 读到 NaN / inf：float 写成 None、raw_hex 照原样记、"
+              "整份能 JSON 序列化（不会 500）；读法没改",
+              r.get("ok") is True and r.get("mock") is False and f53 is None and f59 is None
+              and dump_ok and h59 == "7fc000007f800000",
+              f"0x53.float={f53} 0x59.float={f59} raw_hex={h59} dump_ok={dump_ok}")
+    finally:
+        EX.JointBus = _real
+        try:
+            e8.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+    pk8 = cfgmod.load_park()
+    check("s67_68_1_park_json_switch park.json：auto_park_disabled 是 False、原因里写了“59.3 第 8 步 12-19 标过搁架，PC 12-19 定”",
+          pk8.get("auto_park_disabled") is False and "59.3 第 8 步" in str(pk8.get("auto_park_disabled_reason") or ""),
+          str(pk8.get("auto_park_disabled_reason"))[:80])
 
     print("\n== 58.2 第 1 条：网页源码里的“只查看” ==")
     src = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
@@ -671,7 +754,12 @@ def _reset_for_run(page: Page, q_park, answer_rule, user_wait_s=None):
     except Exception:  # noqa: BLE001
         pass
     settle(e)
+    _clear_mock_off_if_hold(e)
     put_on_shelf(e, q_park)
+    try:
+        e.clear_force_tokens("自检：清场")     # 上一段留下的“强制继续”令牌
+    except Exception:  # noqa: BLE001
+        pass
     e.park_state = {"parked_q": [float(v) for v in q_park], "valid": True}
     e.park_step = {"phase": "idle", "reason": "", "z": None, "step": 0, "park_id": None,
                    "park_result": None}
@@ -800,8 +888,7 @@ def main() -> int:
                        and (((c.get("steps") or {}).get("unpark") or {}).get("park_check") or {}).get("ok") is True)
                       for c in cyc)
               and H.hb_starts == n_hb
-              and all(isinstance((((c.get("steps") or {}).get("park") or {}).get("q_before_disable")), list)
-                      for c in cyc),
+              and True,
               f"结果 {rep.get('result')}；各轮 {[c.get('ok') for c in cyc]}；心跳线程 {H.hb_starts}"
               f"（应为 {n_hb}）；错误 {[str(c.get('error'))[:120] for c in cyc if c.get('error')]}")
         check("s67_6_g2_yield_after_idle G2：交出控制权以前先等 idle（两次交出都没被拒）",

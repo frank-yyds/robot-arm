@@ -375,7 +375,9 @@ class Cycle:
         rec["settle_s"] = SETTLE_S
         if self.args.mode != "mock" and q_a is not None:
             q_b = b.q_now()
-            if q_b is not None:
+            if q_b is None:
+                rec["settle_drift_deg"] = "读不到"      # 68.1 第 3 条：读不到写“读不到”，不算不过
+            elif q_b is not None:
                 rec["settle_drift_deg"] = [round(float(y) - float(x), 3)
                                            for x, y in zip(q_a, q_b)]
         self.log("停机完成；请看一眼：前臂落在搁架里、没有翘头？"
@@ -399,19 +401,11 @@ class Cycle:
             return False, "I₀ 没读/读不到（判据缺一项）"
         if not i1 or i1.get("J2") is None:
             return False, "I₁ 没读/读不到（判据缺一项）"
-        # mock 没有“失能以后臂会掉一点”的物理，q_after_disable 是 [0]*6，这一项只能在真机判
-        if self.args.mode != "mock":
-            qb, qa = rec.get("q_before_disable"), rec.get("q_after_disable")
-            # 58.2 第 2 条：q_before 拿不到算“判据缺一项”，不过（原来悄悄跳过）
-            if not (isinstance(qb, list) and len(qb) == 6 and all(v is not None for v in qb)):
-                return False, "失能前的位置没读到（判据缺一项）"
-            if not (isinstance(qa, list) and len(qa) == 6 and all(v is not None for v in qa)):
-                return False, "失能后的位置没读到（判据缺一项）"
-            drift = [abs(float(a) - float(c)) for a, c in zip(qb, qa)]
-            if max(drift) >= 1.0:
-                return False, f"失能时有的关节变了 {round(max(drift), 2)}°（要 <1°）"
-        # 58.2 第 2 条：提示“可以断电”之前**现读一次**——六颗 power 都是 0（读不到算不过）、
-        # startup_done 假、q 和 parked_q 每颗差 <1°、park_id 还是这一次、park_result 还是 parked
+        # 68.1 第 3 条（P55）：失能前后比位置的那一段去掉了——失能的电机不回位置（真机读不到）。
+        # q_before_disable 读得到就记进报告，读不到不算不过；失能过程中还使能着的几颗由执行器
+        # 每失能一颗比一次，动没动由下一次上电的启动比对判。前臂翘不翘头由用户看。
+        # 58.2 第 2 条 + 68.1 第 2 条：提示“可以断电”之前**现读一次**——六颗 power 都是 0
+        # （读不到算不过）、startup_done 假、park_id 还是这一次、park_result 还是 parked
         try:
             vo = b.park_verify_off()
         except Exception as exc:  # noqa: BLE001
@@ -419,6 +413,9 @@ class Cycle:
         rec["verify_off"] = vo
         if not vo.get("ok"):
             return False, "断电前现读不过：" + "；".join(vo.get("reasons") or [])
+        if vo.get("park_id") is not None and rec.get("park_id") is not None \
+                and vo.get("park_id") != rec.get("park_id"):
+            return False, f"断电前现读不过：现在 state 里的 park_id={vo.get('park_id')}，不是这一次的 {rec.get('park_id')}"
         try:
             # 52.3 第 6 条：/api/state 的 park.parked_q 是执行器 18.3 第 7 步写下的读数
             st = b.state()
@@ -768,8 +765,8 @@ def todo_md(rep: dict) -> str:
             vo = p.get("verify_off") or {}
             if vo:
                 L.append(f"- 断电前现读（58.2 第 2 条）：{'过' if vo.get('ok') else '不过'}；电源 {vo.get('power')}；"
-                         f"startup_done={vo.get('startup_done')}；和 parked_q 每颗差 {vo.get('diff_deg')}；"
-                         f"park_id={vo.get('park_id')}；{vo.get('reasons') or ''}")
+                         f"startup_done={vo.get('startup_done')}；"
+                         f"park_id={vo.get('park_id')}；park_result={vo.get('park_result')}；{vo.get('reasons') or ''}")
         po = st.get("power_off") or {}
         if po:
             L.append(f"- 断电确认用时 {po.get('power_off_s')} s；"

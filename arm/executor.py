@@ -733,8 +733,9 @@ class Executor:
     def park_verify_off(self) -> dict:
         """58.2 第 2 条：提示"可以断电"以前**现读一次**臂现在的样子。
 
-        六颗 `power()` 都是 0（读不到算不过）、`startup_done` 是假、q 和 parked_q
-        每颗差 < 1°、park_id 还是这一次、park_result 还是 parked。只读，不写电机。
+        68.1 第 2 条（P55）：失能的电机只回电源、不回位置，所以**不再比位置**（不比 parked_q）。
+        只看四样：六颗 `power()` 都是 0（读不到算不过）、`startup_done` 是假、
+        park_id 还是这一次、park_result 还是 parked。只读，不写电机。
         """
         names = list(self.robot.joint_names)
         out = {"power": {}, "q": None, "startup_done": None, "parked_q": None,
@@ -755,39 +756,16 @@ class Executor:
         out["startup_done"] = bool(getattr(self.bus, "startup_done", False))
         if out["startup_done"]:
             why.append("startup_done 还是真")
-        try:
-            st = self.bus.read_all(full=False)
-            q = [None if st.get(n) is None else st[n].out_deg for n in names]
-        except Exception:  # noqa: BLE001
-            q = [None] * 6
-        out["q"] = q
-        # 52.3 第 6 条：parked_q 以 18.3 第 7 步写进 park_state.json 的为准，没有再用 park.json 里“手放”的
-        parked = (self.park_state or {}).get("parked_q")
-        if not parked:
-            try:
-                parked = _parked_q_list(self.park_cfg)
-            except Exception:  # noqa: BLE001
-                parked = None
-        parked = [float(v) for v in parked] if parked else None
-        out["parked_q"] = parked
-        if not parked:
-            why.append("parked_q 没写")
-        elif any(v is None for v in q):
-            why.append("现在的位置读不到：" + "、".join(n for n, v in zip(names, q) if v is None))
-        else:
-            diffs = {n: round(abs(float(a) - float(b)), 3) for n, a, b in zip(names, q, parked)}
-            out["diff_deg"] = diffs
-            big = {n: d for n, d in diffs.items() if d >= 1.0}
-            if big:
-                why.append(f"现在的位置和 parked_q 差 ≥1°：{big}")
+        # 68.1 第 2 条：不再读位置、不再和 parked_q 比（失能的电机不回位置）
         ps = dict(self.park_step or {})
         out["park_id"] = ps.get("park_id")
-        out["park_result"] = ps.get("park_result")
+        out["park_result"] = ps.get("park_result") or ps.get("phase")
         if not ps.get("park_id"):
             why.append("state 里没有这一次的 park_id")
-        if ps.get("park_result") != "parked":
-            why.append(f"park_result 是 {ps.get('park_result')}（不是 parked）")
+        if out["park_result"] != "parked":
+            why.append(f"park_result 是 {ps.get('park_result') or ps.get('phase')}（不是 parked）")
         out["ok"] = not why
+        # 68.1：park_id 要由调用方（G2 的 _park_ok）和“这一次的 park_id”比，所以这里只给 state 里的值
         return out
 
     def _watchdog(self):
@@ -5622,9 +5600,11 @@ class Executor:
                     item["int32"] = raw
                     item["iq24"] = round(raw / (2.0 ** 24), 6)
                     try:
-                        item["float"] = round(struct.unpack(">f", d[:4])[0], 6)
+                        fv = round(struct.unpack(">f", d[:4])[0], 6)
                     except Exception:  # noqa: BLE001
-                        pass
+                        fv = None
+                    # 68.1 第 4 条：NaN / inf 写成 None（JSON 发不出去、接口会 500）；raw_hex 照原样记
+                    item["float"] = fv if (fv is not None and math.isfinite(fv)) else None
                 row[label] = item
             rows[name] = row
         if self.recorder:
@@ -6075,8 +6055,8 @@ class Handler(BaseHTTPRequestHandler):
                 # 58.2 第 2 条同类：现读一次位置（只读，不要控制权）
                 return self._json(200, EXEC.park_read_q_now())
             if p == "/api/park/verify_off":
-                # 58.2 第 2 条：断电前现读六颗电源 / 位置（只读）
-                EXEC.require_control(body)
+                # 58.2 第 2 条：断电前现读六颗电源（只读，不写电机）
+                # 68.1 第 2 条：去掉 require_control（只读；G1 收尾拿不回控制权时也要能现读）
                 return self._json(200, EXEC.park_verify_off())
             if p == "/api/hb_pause":
                 # 52.1 第 6 条：要控制方的 token；按 id 开始/结束，最多 5 s

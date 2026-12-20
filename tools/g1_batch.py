@@ -1925,10 +1925,9 @@ class G1Runner:
                                      "；".join(vo.get("reasons") or []))
                 self.notes.append(f"断电前现读（58.2 第 2 条）：六颗电源 {vo.get('power')}、"
                                   f"startup_done={vo.get('startup_done')}、"
-                                  f"和 parked_q 每颗差 {vo.get('diff_deg')}、"
                                   f"park_id={vo.get('park_id')}、park_result={vo.get('park_result')}"
                                   "：可以断电")
-                print("\n>>> 停机以后现读：六颗电源都是 0、失能着、位置和 parked_q 每颗 <1°、"
+                print("\n>>> 停机以后现读：六颗电源都是 0、失能着、"
                       "还是这一次的 parked：**可以断电**", flush=True)
                 return
         except Exception as exc:  # noqa: BLE001
@@ -1962,8 +1961,8 @@ class G1Runner:
             raise StopByRule("停机以后现读不过（臂可能还在保持，**不要断电**）", "收尾",
                              "；".join(vo.get("reasons") or []))
         self.notes.append(f"断电前现读（58.2 第 2 条）：六颗电源 {vo.get('power')}、"
-                          f"startup_done={vo.get('startup_done')}、和 parked_q 每颗差 {vo.get('diff_deg')}"
-                          f"：可以断电")
+                          f"startup_done={vo.get('startup_done')}、"
+                          f"park_id={vo.get('park_id')}、park_result={vo.get('park_result')}：可以断电")
 
     # ---- 汇总 ----
     def run(self):
