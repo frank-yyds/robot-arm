@@ -1284,9 +1284,11 @@ class Executor:
             st = states.get(n)
             if st is None:
                 continue
+            # 全量读的判据只用 temp_c / voltage_v（快读里这两个都是 None；**不能用 mode**：
+            # _status_tick 每 0.2 s 把 0x55 的 mode 写进快读状态，会被误判成全量读、把 keep 里的
+            # temp 冲成 None —— 12-22 23:28 第 1 批之后“温度读不到”就是这么来的）。
             got_full = (getattr(st, "temp_c", None) is not None
-                        or getattr(st, "voltage_v", None) is not None
-                        or getattr(st, "mode", None) is not None)
+                        or getattr(st, "voltage_v", None) is not None)
             if got_full:
                 self._full_keep[n] = {"temp_c": st.temp_c, "voltage_v": st.voltage_v,
                                       "mode": st.mode, "at": now}
@@ -3967,17 +3969,31 @@ class Executor:
 
     # ---------------- 18.3 停机 / 从停机启动 ----------------
     def _sample_currents(self, names, n=None, stop_event=None) -> dict:
+        """PC 12-22：只读要的那几颗（J2、J3）的电流——原来每次采样 read_all(full=True)
+        读六颗全部数据，20 次约 2.4 s（停机分步下降每格 3 s 的大头）。判法、步长、20 次平均不变。
+        真机：0x94（read_cvp_all，只读 names 这几颗；电流 = cur_raw/16384×满量程，和 full 读同一换算式）。
+        mock：MockJointBus.read_cvp_all 走 read_all(full=True)。"""
         n = int(n or self.park_cfg.get("sample_n") or 20)
+        names = [str(x).upper() for x in names]
         acc = {k: [] for k in names}
+        use_cvp = hasattr(self.bus, "read_cvp_all")
         for _ in range(n):
             if stop_event is not None and stop_event.is_set():
                 break
             shelf_I, shelf_t = self._mock_shelf_current(names)
-            st = self.bus.read_all(full=True)
-            for k in names:
-                v = getattr(st.get(k), "current_a", None)
-                if v is not None:
-                    acc[k].append(float(v) + shelf_I.get(k, 0.0))
+            if use_cvp:
+                cvp = self.bus.read_cvp_all(timeout=0.05, retries=1, names=names)
+                for k in names:
+                    row = cvp.get(k) or {}
+                    v = row.get("current_a") if row.get("ok") else None
+                    if v is not None:
+                        acc[k].append(float(v) + shelf_I.get(k, 0.0))
+            else:
+                st = self.bus.read_all(full=True)
+                for k in names:
+                    v = getattr(st.get(k), "current_a", None) if k in st else None
+                    if v is not None:
+                        acc[k].append(float(v) + shelf_I.get(k, 0.0))
             self._mock_shelf_advance(shelf_t)
             time.sleep(0.02)
         return {k: (round(sum(v) / len(v), 4) if v else None) for k, v in acc.items()}
@@ -4211,12 +4227,25 @@ class Executor:
         pk["park_taught_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         pk["park_taught_source"] = "web: current actual q"
         pk["park_side"] = -1 if float(q[0]) < 0 else 1
+        # PC 12-22：教停机位置时，名义接住高度按教的 J2 重算（141.6 + 206.6·cos q2），
+        # 写进 park.json 并留痕——以后用户只教位置，不用管接住高度。
+        try:
+            import math as _math
+            _nom_new = round(141.6 + 206.6 * _math.cos(_math.radians(float(q[1]))), 3)
+            old_nom = pk.get("nominal_contact_j4_z")
+            pk["nominal_contact_j4_z"] = _nom_new
+            pk["nominal_contact_j4_z_source"] = (
+                f"教停机位置时按教的 J2={float(q[1]):.4f}° 重算：141.6 + 206.6·cos(q2)"
+                f" = {_nom_new}（PC 12-22；原 {old_nom}）")
+        except Exception:  # noqa: BLE001
+            pass
         if not pk.get("version"):
             pk["version"] = "2026-11-12.1"
         if not getattr(self.bus, "is_mock", False):
             old_park = cfgmod.load_park()
             cfgmod.save_park(pk)
-            for key in ("poses.park", "park_taught", "park_taught_at", "park_side"):
+            for key in ("poses.park", "park_taught", "park_taught_at", "park_side",
+                        "nominal_contact_j4_z", "nominal_contact_j4_z_source"):
                 old_v = old_park.get("poses", {}).get("park") if key == "poses.park" \
                     else old_park.get(key)
                 new_v = pk.get("poses", {}).get("park") if key == "poses.park" \

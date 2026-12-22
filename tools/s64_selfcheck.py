@@ -100,6 +100,38 @@ def main() -> int:
     check("s64_3_park_json park.json：descent_min_j4_z = 146.0、名义接住高度 149.592",
           float(pk["descent_min_j4_z"]) == 146.0 and abs(float(pk["nominal_contact_j4_z"]) - 149.592) < 1e-6,
           f"下限 {pk.get('descent_min_j4_z')} h {pk.get('nominal_contact_j4_z')}")
+    # PC 12-22：教停机位置时 nominal_contact_j4_z 自动按教的 J2 重算（141.6 + 206.6·cos q2）并留痕
+    _e_t = new_exec()
+    _q_t = [-89.4013, 87.8428, 1.0809, 66.8524, 0.0006, 0.0043]
+    for _k, _v in zip(_e_t.bus.order, _q_t):
+        _e_t.bus.q[_k] = _v
+    _q_before_t = list(_e_t.motion.read_q())
+    _r_t = _e_t.teach_park()
+    _nom_t = _e_t.park_cfg.get("nominal_contact_j4_z")
+    _q_t_taught = _r_t.get("q") or []
+    _exp_t = round(141.6 + 206.6 * __import__("math").cos(__import__("math").radians(float(_q_t_taught[1]))), 3) if len(_q_t_taught) == 6 else None
+    check("s64_teach_nominal 教停机位置后 nominal_contact_j4_z 按教的 J2 重算（141.6+206.6·cos q2）、来源留痕",
+          _r_t.get("ok") is True and _nom_t is not None and _exp_t is not None and abs(float(_nom_t) - _exp_t) < 0.01
+          and abs(float(_nom_t) - 149.377) < 0.5
+          and "141.6 + 206.6" in str(_e_t.park_cfg.get("nominal_contact_j4_z_source") or ""),
+          f"nominal={_nom_t} 教的J2={_q_t_taught[1] if len(_q_t_taught)==6 else None} -> 期望 {_exp_t}")
+    _e_t.disconnect()
+    # PC 12-22：_sample_currents 只读要的那几颗（0x94 read_cvp_all(names=…)），不再 read_all(full=True)
+    _e_s = new_exec()
+    _seen = {}
+    _orig_cvp = _e_s.bus.read_cvp_all
+    def _cvp(names=None, **kw):
+        _seen["names"] = list(names or [])
+        return _orig_cvp(names=names)
+    _e_s.bus.read_cvp_all = _cvp
+    _orig_raw = _e_s.bus.read_all
+    _e_s.bus.read_all = lambda full=False, **kw: (_seen.__setitem__("full_read", full), _orig_raw(full=full))[1]
+    _cur = _e_s._sample_currents(["J2", "J3"], n=3)
+    check("s64_sample_currents_fast _sample_currents([J2,J3]) 走 0x94 只读这两颗、不调 read_all(full=True)、平均值有数",
+          sorted(_seen.get("names") or []) == ["J2", "J3"] and not _seen.get("full_read")
+          and set(_cur) == {"J2", "J3"} and _cur.get("J2") is not None,
+          f"names={_seen.get('names')} full={_seen.get('full_read')} cur={_cur}")
+    _e_s.disconnect()
     st = CAL.status()
     check("s64_1_gate 门槛照旧开着（calibration.state = calibrated、status.done 是真、门槛不重新关）",
           st["done"] and raw["calibration"].get("state") == "calibrated", f"done={st['done']} missing={st['missing']}")

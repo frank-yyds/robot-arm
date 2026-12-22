@@ -865,6 +865,18 @@ def temp_only_tests() -> int:
           all(v == 30.0 for v in t1.values()) and age1 is not None and age1 <= 1.0
           and all(v == 30.0 for v in t2.values()) and all(v == 24.0 for v in v2.values())
           and all(v == 6 for v in m2.values()), f"full={t1} age={age1} fast={t2}")
+    # 快读状态里 mode 被 _status_tick 填上（0x55 每 0.2 s 读）不能算“全量读”
+    e9._refresh()
+    for _st in e9.state().get("joints", []):
+        pass
+    st3 = e9.state()
+    st3b = e9._full_keep.get("J1") or {}
+    _state_fast = {"J1": type("X", (), {"temp_c": None, "voltage_v": None, "mode": 6, "temp_read_at": None})()}
+    e9._merge_full_keep(_state_fast, time.monotonic() + 0.01)
+    keep_after = e9._full_keep.get("J1") or {}
+    check("s67_68_1_mode_not_full 快读状态里 mode=6（_status_tick 写的）、temp/voltage 是 None → 不算全量读，keep 里的 temp 不被冲掉",
+          keep_after.get("temp_c") == 30.0 and _state_fast["J1"].temp_c == 30.0,
+          f"keep={keep_after.get('temp_c')} fast={_state_fast['J1'].temp_c}")
     r9 = G.G1Runner.__new__(G.G1Runner); r9.temp_log = []; r9._inv_none_since = {}
     r9.b = _TB({"motor": t2, "inverter": {"J1": 40.0, "J2": 40.0, "J3": 40.0, "J4": 40.0, "J5": 40.0, "J6": 40.0},
                 "full_age_s": 3.0}, inverter_age=1.0)

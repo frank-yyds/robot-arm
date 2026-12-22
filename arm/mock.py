@@ -711,11 +711,11 @@ class MockJointBus:
             return out
 
     # ---------------- 写 ----------------
-    def read_cvp_all(self, timeout=None, retries=None):
+    def read_cvp_all(self, timeout=None, retries=None, names=None):
         with self._lock:
             states = self.read_all(full=True)
             out = {}
-            for n in self.order:
+            for n in ([str(x).upper() for x in names] if names else self.order):
                 st = states[n]
                 # 52.5 第 6 条：sign 是空的（还没标定方向）就报原文，不要当成 +1。
                 # 例外：44.1 第 2 条那种“B 只做 FK、不碰电机”的自检会拿 sign=空 的配置直接
