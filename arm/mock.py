@@ -667,8 +667,14 @@ class MockJointBus:
                                else cur_a),
                     current_raw=int(round(cur_a / full_scale * (1 << 24))),
                     current_full_scale_a=full_scale,
-                    voltage_v=24.0, temp_c=30.0,
-                    mode=None if mode_lost else self.force_mode.get(
+                    # PC 12-22（G1 温度）：mock_full_only_telemetry=True 时模拟真机：快读
+                    # （full=False）的 temp_c / voltage_v 是 None、只有全量读（full=True）有值。
+                    voltage_v=(None if (not full and getattr(self, "mock_full_only_telemetry", False))
+                               else 24.0),
+                    temp_c=(None if (not full and getattr(self, "mock_full_only_telemetry", False))
+                            else 30.0),
+                    mode=None if mode_lost or (not full and getattr(
+                        self, "mock_full_only_telemetry", False)) else self.force_mode.get(
                         n, MODE_PROFILE_POSITION),
                     current_limit_a=self.current_limit_readback.get(n),
                     speed_limit_rpm=360.0,

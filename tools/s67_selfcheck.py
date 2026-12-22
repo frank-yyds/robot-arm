@@ -652,6 +652,8 @@ def unit_tests():
           pk8.get("auto_park_disabled") is False and "59.3 第 8 步" in str(pk8.get("auto_park_disabled_reason") or ""),
           str(pk8.get("auto_park_disabled_reason"))[:80])
 
+    temp_only_tests()
+
     print("\n== 58.2 第 1 条：网页源码里的“只查看” ==")
     src = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
     html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
@@ -843,12 +845,62 @@ def _ctrlc_after_first_batch(text: str):
     return ans
 
 
+def temp_only_tests() -> int:
+    print("\n== PC 12-22：G1 温度：执行器保留最近一次全量读的值、full_age_s ==")
+    e9 = Executor({"bind_host": "127.0.0.1", "bind_port": 0, "ecb_ip": "", "idle_park_s": 3600,
+                   "push_hz": 50, "state_push_hz": 50, "runs_dir": tempfile.mkdtemp(prefix="s67_full_")})
+    e9.connect("mock")
+    e9.bus.mock_full_only_telemetry = True
+    e9._last_full = 0.0
+    e9._refresh()
+    st_full = e9.state()
+    t1 = {j["name"]: j.get("temp_c") for j in st_full["joints"]}
+    age1 = st_full.get("full_age_s")
+    e9._refresh()
+    st_fast = e9.state()
+    t2 = {j["name"]: j.get("temp_c") for j in st_fast["joints"]}
+    v2 = {j["name"]: j.get("voltage_v") for j in st_fast["joints"]}
+    m2 = {j["name"]: j.get("mode") for j in st_fast["joints"]}
+    check("s67_68_1_full_retained 快读拍 temp_c/voltage_v/mode 是 None → state 用最近一次全量读的值填回来、full_age_s 有数",
+          all(v == 30.0 for v in t1.values()) and age1 is not None and age1 <= 1.0
+          and all(v == 30.0 for v in t2.values()) and all(v == 24.0 for v in v2.values())
+          and all(v == 6 for v in m2.values()), f"full={t1} age={age1} fast={t2}")
+    r9 = G.G1Runner.__new__(G.G1Runner); r9.temp_log = []; r9._inv_none_since = {}
+    r9.b = _TB({"motor": t2, "inverter": {"J1": 40.0, "J2": 40.0, "J3": 40.0, "J4": 40.0, "J5": 40.0, "J6": 40.0},
+                "full_age_s": 3.0}, inverter_age=1.0)
+    try:
+        r9.check_temp("x"); ok_fast = "ok"
+    except G.StopByRule as exc:
+        ok_fast = str(exc)
+    r9.b = _TB({"motor": {n: None for n in ("J1", "J2", "J3", "J4", "J5", "J6")},
+                "inverter": {"J1": 40.0, "J2": 40.0, "J3": 40.0, "J4": 40.0, "J5": 40.0, "J6": 40.0},
+                "full_age_s": 61.0}, inverter_age=1.0)
+    try:
+        r9.check_temp("x"); stale = "ok"
+    except G.StopByRule as exc:
+        stale = f"{exc.rule} {exc.detail}"
+    check("s67_68_1_full_age_60 快读拍 temp None 但 full_age_s=3 s → 过；full_age_s=61 s（全量读 60 s 没成功）→ 停",
+          ok_fast == "ok" and "温度读不到" in stale and "full_age_s=61.0" in stale, f"{ok_fast[:60]} / {stale[:90]}")
+    try:
+        e9.disconnect()
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--full", action="store_true",
                     help="再加 G1 整段走 HTTP（三段，约 1 小时；16.4a 的 runner 里只跑不带 --full 的）")
     ap.add_argument("--g2-cycles", type=int, default=2)
+    ap.add_argument("--temp-only", action="store_true",
+                    help="只跑 PC 12-22 温度改动的两例（快读 None → 全量值填回 + full_age_s；full_age_s>60 s → 停）")
     args = ap.parse_args()
+    if args.temp_only:
+        cfgmod.CONFIG_DIR = _TMP
+        rc = temp_only_tests()
+        print(f"\n结果：{len(FAILS)} 条没过" if FAILS else "\n结果：过（0 条没过）")
+        return 1 if FAILS else rc
     _install_hooks()
     # 不用起执行器的那几条先跑：它们会起自己的 mock 执行器、把 config 模块的目录指到别的临时目录，
     # 跑完要指回来，HTTP 那个执行器才用的是真机配置的副本（不然它一看“配置已变”就拒绝运动）。

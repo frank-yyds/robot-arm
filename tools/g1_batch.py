@@ -711,8 +711,10 @@ class Batcher:
         inv = {}
         if self.e is None:
             # 52.4 第 7 条：HTTP 模式也读逆变器温度（执行器每拍读一次放进 /api/state）
+            # PC 12-22：电机温度执行器每颗保留最近一次全量读到的值（快读不覆盖），
+            # full_age_s = 最近一次全量读读到数距今秒数；没有值或 >60 s 才算读不到
             got = s.get("inverter_temp") or {}
-            return {"motor": motor,
+            return {"motor": motor, "full_age_s": s.get("full_age_s"),
                     "inverter": {n: got.get(n) for n in
                                  ("J1", "J2", "J3", "J4", "J5", "J6")}}
         if self.e is not None and getattr(self.e, "bus", None) is not None:
@@ -1137,11 +1139,16 @@ class G1Runner:
                               "motor": t["motor"], "inverter": t["inverter"]})
         # 52.4 第 7 条：读不到（None）算“读不到”，停下（原来 None 直接放过 60 ℃ 判据）
         unread = {n: v for n, v in t["motor"].items() if v is None}
-        # 54.2 第 11 条：逆变器温度现在 1 Hz、只在空闲/保持里读，运动中读不到是正常的
-        # （不是故障）；只有"连续 10 s 都读不到"才停。电机温度照旧，None 就是读不到。
-        if unread:
-            raise StopByRule("温度读不到", where,
-                             f"电机温度 {list(unread)} 读不到")
+        # PC 12-22：真机执行器每颗保留最近一次全量读到的 temp_c（快读拍里也是这个值，
+        # 不再是 None）；full_age_s = 最近一次全量读读到数距今秒数。没有值、
+        # 或者 full_age_s > 60 s 才算读不到（60 ℃ 判据照旧）。mock 没有 full_age_s，照旧 None 即读不到。
+        age = t.get("full_age_s")
+        stale = age is not None and float(age) > 60.0
+        if unread or stale:
+            detail = f"电机温度 {list(unread)} 读不到"
+            if stale:
+                detail += f"（full_age_s={age}s > 60 s）"
+            raise StopByRule("温度读不到", where, detail)
         hot = {n: v for n, v in t["motor"].items()
                if v is not None and float(v) >= TEMP_LIMIT_C}
         inv = t.get("inverter") or {}

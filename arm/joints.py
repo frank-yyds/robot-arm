@@ -171,6 +171,7 @@ class JointState:
     current_full_scale_a: float | None = None
     voltage_v: float | None = None
     temp_c: float | None = None
+    temp_read_at: float | None = None      # PC 12-22：最近一次全量读读到 temp_c 的时刻（unix 时间）
     mode: int | None = None
     current_limit_a: float | None = None
     speed_limit_rpm: float | None = None

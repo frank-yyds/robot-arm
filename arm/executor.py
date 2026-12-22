@@ -157,6 +157,11 @@ class Executor:
         self._exec_thread = None
         self._exec_lock = threading.Lock()
         self._last_full = 0.0
+        # PC 12-22（G1 温度）：每颗保留最近一次全量读到的 temp_c / voltage_v / mode 和读到它的时刻；
+        # 快读（full=False）每拍新建状态、这些项是 None，不能把上次全量读到的值冲掉；
+        # state 里加 full_age_s（最近一次全量读“读到了数”距今多少秒）。
+        self._full_keep: dict[str, dict] = {}
+        self._full_ok_at: float | None = None
         self._last_states = {}
 
         # 20.3：停机线程自己的停止标志；park_active 覆盖整个停机流程
@@ -1031,6 +1036,9 @@ class Executor:
         return {**r, **tr.status()}
 
     def disconnect(self):
+        # PC 12-22：断开/重连以后上一次全量读到的值不算了（新连接从头读）
+        self._full_keep = {}
+        self._full_ok_at = None
         # 52.1 第 5 条：断开就清掉全部强制继续令牌
         self.clear_force_tokens("断开连接")
         # 54.4 第 7 条：ecb_allow_force 断开以后还挂着会让下一次连接又强制一次——断开就清
@@ -1221,6 +1229,12 @@ class Executor:
                 states = self.preview_bus.read_all()
                 q = [0.0] * 6
         now = time.monotonic()
+        # PC 12-22：快读的状态里 temp_c / voltage_v / mode 是 None（read_all(full=False) 每拍新建）；
+        # 保留最近一次全量读到的值，快读不覆盖（读到 NULL 时）。
+        try:
+            self._merge_full_keep(states, now)
+        except Exception:  # noqa: BLE001
+            pass
         pos_age = {}
         for n in self.robot.joint_names:
             st = states.get(n)
@@ -1261,6 +1275,35 @@ class Executor:
             pass
 
     # ---------------- 52.4 第 4、7 条：轨迹数据给 G1 脚本用 ----------------
+    def _merge_full_keep(self, states: dict, now: float) -> None:
+        """PC 12-22：全量读（full=True）拿到的 temp_c / voltage_v / mode 按颗记下来；
+        其它拍（full=False，或者读不到）这些项是 None，就把最近一次读到的值填回去。
+        只在真机/总线上有 JointState 的调用里用；mock 也一样（mock 的快读也给 temp，不受影响）。"""
+        names = list(self.robot.joint_names)
+        for n in names:
+            st = states.get(n)
+            if st is None:
+                continue
+            got_full = (getattr(st, "temp_c", None) is not None
+                        or getattr(st, "voltage_v", None) is not None
+                        or getattr(st, "mode", None) is not None)
+            if got_full:
+                self._full_keep[n] = {"temp_c": st.temp_c, "voltage_v": st.voltage_v,
+                                      "mode": st.mode, "at": now}
+                if st.temp_c is not None:
+                    st.temp_read_at = time.time()
+                    self._full_ok_at = now
+                continue
+            keep = self._full_keep.get(n)
+            if not keep:
+                continue
+            if getattr(st, "temp_c", None) is None and keep.get("temp_c") is not None:
+                st.temp_c = keep["temp_c"]
+            if getattr(st, "voltage_v", None) is None and keep.get("voltage_v") is not None:
+                st.voltage_v = keep["voltage_v"]
+            if getattr(st, "mode", None) is None and keep.get("mode") is not None:
+                st.mode = keep["mode"]
+
     def _collect_motion_metrics(self) -> None:
         """把本段“执行器自己算的跟踪落后”、按停回拉、逆变器温度放进 /api/state。
 
@@ -2309,6 +2352,9 @@ class Executor:
             # 55.3 第 5 条：执行器发出去的写命令总数（真机每条 +1；mock 用 MockJointBus.writes）
             "write_count": self.write_count_total(),
             # 54.2 第 11 条：G1 用最近一次读到的值；"连续 10 s 读不到"才停（脚本判）
+            # PC 12-22：最近一次全量读“读到了数”距今多少秒（G1 判 60 s 读不到）
+            "full_age_s": (None if getattr(self, "_full_ok_at", None) is None
+                           else round(time.monotonic() - self._full_ok_at, 2)),
             "inverter_temp_age_s": (None if not getattr(self, "_inv_temp_ok_at", None)
                                     else round(time.monotonic() - self._inv_temp_ok_at, 2)),
             "stop_backlash": self._backlash_last,
