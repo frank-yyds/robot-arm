@@ -73,10 +73,10 @@ SEG_GAP_S = 1.0             # 38.1 第 3 条：每段之间至少隔 1 s
 # 52.4 第 5 条：每批开头打印这一批要做什么，等用户输入“开始”
 BATCH_PLAN = {
     "0 摆位到零位": "从搁架启动以后，先（必要时）离开搁架，再摆到零位。",
-    "1 单关节 ±30° 各 3 遍": "J1…J6 一颗一颗：+30° → 0 → −30° → 0，各 3 遍。全程手在任何时候都能按停。",
+    "1 单关节 ±30° 各 1 遍": "J1…J6 一颗一颗：+30° → 0 → −30° → 0，各 1 遍（73.4 减量）。全程手在任何时候都能按停。",
     "2 同步到姿态 C": "六颗一起到姿态 C，再回零位。",
-    "3 零位↔收拢点 30 趟": "3 组 × 10 趟（去/回）；每组第 5 趟去程由脚本/网页按停一次。"
-                       "第 3 组走完请说一下六个关节是不是连续转、有没有异响。",
+    "3 零位↔收拢点 10 趟": "10 趟（去/回）；第 5 趟去程走到一半时用户在网页上点一次“停”（73.4 减量）。"
+                       "走完请说一下六个关节是不是连续转、有没有异响。",
     "4 点动": "六颗逐颗 +5° / −5°（网页同一个点动接口）。",
     "收尾 停机回搁架": "前提三项在网页上勾好，然后停机回搁架（等六颗按 J6→J1 失能）。",
 }
@@ -1166,9 +1166,16 @@ class G1Runner:
                 since.pop(n, None)
         lost = sorted(n for n, t1 in since.items() if now_t - t1 >= TEMP_INV_LOST_S)
         if lost:
-            raise StopByRule(f"逆变器温度连续 {TEMP_INV_LOST_S:.0f} s 读不到", where,
-                             f"{lost} 读不到：{ {n: inv.get(n) for n in lost} }；"
-                             f"已读不到 { {n: round(now_t - since[n], 1) for n in lost} } s")
+            # 73.1 第 1 条（P59）：逆变器温度读数缺失不算停止规则里的“电机温度 60 s 读不到”——
+            # 记下来、屏幕上提示，接着做（原来 58.2 第 4 条会 StopByRule）。
+            msg = (f"提示（不停）：逆变器温度连续 {TEMP_INV_LOST_S:.0f} s 读不到 "
+                   f"{lost}：{ {n: inv.get(n) for n in lost} }；"
+                   f"已读不到 { {n: round(now_t - since[n], 1) for n in lost} } s")
+            print("    " + msg, flush=True)
+            try:
+                self.notes.append(f"{where}：{msg}")
+            except Exception:  # noqa: BLE001
+                pass
         hot_inv = {n: v for n, v in inv.items()
                    if v is not None and float(v) >= TEMP_INV_LIMIT_C}
         if hot or hot_inv:
@@ -1551,13 +1558,14 @@ class G1Runner:
 
     # ---- 第 1 批：单关节 ----
     def batch1(self):
-        self.begin_batch("1 单关节 ±30° 各 3 遍")
+        # 73.4 C4（P59 减量）：每颗 0→+30°→0→−30°→0 各 **1 遍**（原 3 遍）
+        self.begin_batch("1 单关节 ±30° 各 1 遍")
         for i, n in enumerate(("J1", "J2", "J3", "J4", "J5", "J6")):
             base = self.b.q_actual()
             if base is None or max(abs(v) for v in base) > ZERO_TOL_DEG:
                 raise StopByRule("读数异常/不在零位", f"第1批 {n} 出发前",
                                  f"当前 {None if base is None else fmt_q(base)}")
-            for rnd in range(3):
+            for rnd in range(1):
                 for tgt in (+30.0, 0.0, -30.0, 0.0):
                     q = list(ZERO)
                     q[i] = tgt
@@ -1619,7 +1627,7 @@ class G1Runner:
         """
         where = f"第3批 第{group}组 第{trip}趟 {leg_name}"
         press_no = None
-        if leg_name == "去" and trip == 5 and group in (1, 2, 3):
+        if leg_name == "去" and trip == 5 and group in (1,):
             # 54.3 第 5 条：**默认让用户在网页上手按**；只有启动时明确给了 --press-sim
             # 才由脚本代按（原来反了：默认代按，给 --press-web 才让用户按）。
             press_no = "agent" if getattr(self.args, "press_sim", False) else "web"
@@ -1820,14 +1828,16 @@ class G1Runner:
             return False
 
     def batch3(self):
-        self.begin_batch("3 零位↔收拢点 30 趟")
-        for group in (1, 2, 3):
+        # 73.4 C4（P59 减量）：零位↔收拢点 **10 趟**（原 3 组×10=30 趟）。
+        # 第 5 趟去程走到一半时用户在网页上点一次“停”（只有这一次；不再另发两次 /api/stop）。
+        self.begin_batch("3 零位↔收拢点 10 趟")
+        for group in (1,):
             for trip in range(1, 11):
                 self.round_trip(group, trip)
-            if group < 3:
+            if group < 1:
                 self.check_temp(f"第3批 第{group}组 之后")
         # 第 3 组走完：请用户说顺不顺、有没有异响
-        print("\n>>> 第 3 批走完：请用户看六个关节是不是连续转、有没有一卡一卡、有没有异响")
+        print("\n>>> 第 3 批走完（10 趟）：请用户看六个关节是不是连续转、有没有一卡一卡、有没有异响")
         # 54.3 第 5 条：要**等**用户回答（原来只记一句"用户说：____"就过去了）
         _ans3 = ""
         if self.b.e is None and not getattr(self.args, "auto_go", False):

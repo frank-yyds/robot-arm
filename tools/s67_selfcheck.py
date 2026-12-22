@@ -563,6 +563,7 @@ def unit_tests():
     print("\n== 58.2 第 4 条：逆变器温度任何一颗 10 s 读不到就停 ==")
     r = G.G1Runner.__new__(G.G1Runner)
     r.temp_log = []
+    r.notes = []
     r.b = _TB({"motor": {n: 30.0 for n in ("J1", "J2", "J3", "J4", "J5", "J6")},
                "inverter": {"J1": 40.0, "J2": None, "J3": 40.0, "J4": 40.0, "J5": 40.0, "J6": 40.0}},
               inverter_age=1.0)
@@ -578,8 +579,10 @@ def unit_tests():
         stopped = ""
     except G.StopByRule as exc:
         stopped = f"{exc.rule} {exc.detail}"
-    check("s67_4_inv_temp_one_joint 刚读不到不停；J2 连续 10 s 读不到就停（原来要六颗全 None）",
-          first_ok and "逆变器温度连续 10 s 读不到" in stopped and "J2" in stopped, stopped[:90])
+    # 73.1 第 1 条（P59）：逆变器温度读不到 -> 记下来、提示，不停（原来 58.2 第 4 条会停）
+    _inv_notes = [n for n in getattr(r, "notes", []) if "逆变器温度连续 10 s 读不到" in str(n)]
+    check("s67_4_inv_temp_one_joint 刚读不到不停；J2 连续 10 s 读不到只提示、不停（73.1 第 1 条）",
+          first_ok and "温度读不到" not in stopped and any("J2" in x for x in _inv_notes), f"{stopped[:40]} / {_inv_notes[:1]}")
     r.b = _TB({"motor": {n: 30.0 for n in ("J1", "J2", "J3", "J4", "J5", "J6")},
                "inverter": {"J1": 40.0, "J2": 40.0, "J3": 40.0, "J4": 40.0, "J5": 40.0, "J6": 40.0}},
               inverter_age=1.0)
@@ -983,9 +986,9 @@ def main() -> int:
                                            "g1_report.json", "G1 正常（整段）")
             stop_ev = rep.get("stop_events") or []
             check("s67_g1_http G1 走真机那条路（HTTP + mock）从头到尾：结果“完成”；收尾停机 parked、"
-                  "断电前现读过；三次按停都是“按停（网页）”；备注里有“可以断电”",
+                  "断电前现读过；一次按停是“按停（网页）”（73.4 减量：10 趟、1 次手按）；备注里有“可以断电”",
                   str(rep.get("result")) == "完成" and (rep.get("verify_off") or {}).get("ok") is True
-                  and len(stop_ev) == 3 and all(x.get("stop_source_ok") for x in stop_ev)
+                  and len(stop_ev) == 1 and all(x.get("stop_source_ok") for x in stop_ev)
                   and any("可以断电" in n for n in rep.get("notes") or []),
                   f"结果 {rep.get('result')}；停止 {rep.get('stop')}；按停 "
                   f"{[(x.get('source'), x.get('pressed'), x.get('stop_source_ok')) for x in stop_ev]}；"

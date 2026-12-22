@@ -17,7 +17,7 @@
   4. **上电**：等用户合闸；握手有了 = 确认上电
   5. **从搁架启动**：执行器重新连接 → 启动序列 → 启动比对（和 parked_q 差 ≤2°）
      → 离开搁架（J2 单独抬到 30° → 收拢点）→ **点“确认抬回”那一步已由脚本确认**
-  6. 记这一轮成败、用时、每一步的关键数；5 轮全过 = G2 过
+  6. 记这一轮成败、用时、每一步的关键数；2 轮全过 = G2 过（73.4 减量；原 5 轮）
 
 停止规则（和 G1 一样）：编号报警 / 保持失效 / 读数异常 / 电源或模式掉了 / 中止。
 任何一轮失败就停在这里、照常写报告，后面的轮次不再跑。
@@ -787,7 +787,7 @@ def main(argv=None) -> int:
     ap.add_argument("--mode", choices=("hw", "mock"), default="hw")
     ap.add_argument("--port", type=int, default=8770)
     ap.add_argument("--base", default="")
-    ap.add_argument("--cycles", type=int, default=5)
+    ap.add_argument("--cycles", type=int, default=2)   # 73.4 C5（P59 减量）：G2 做 2 轮（原 5 轮）
     ap.add_argument("--auto", action="store_true",
                     help="不等回车、静置不真等 30 s（自检用）")
     ap.add_argument("--out", default="")
